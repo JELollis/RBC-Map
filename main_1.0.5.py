@@ -3328,10 +3328,6 @@ class RBCCommunityMap(QMainWindow):
 
         # Self-learning building cache
         self._seen_buildings: set[tuple[str, str, str]] = set()
-        # Digests of game pages already learned from this session. A page shown
-        # again (Back, or re-processing the current page) is identical, so it
-        # cannot restore a shop/guild location that has since moved.
-        self._processed_pages: set[bytes] = set()
 
         # Crowdsourced reporting prefs (populated by _init_reporting_prefs()).
         self.location_reporting_enabled = True
@@ -5815,11 +5811,11 @@ class RBCCommunityMap(QMainWindow):
             self.extract_coins_from_html(html)
             logging.debug("HTML processed successfully for coordinates and coin count.")
 
-            # Passive location learners (non-blocking). A page shown again (Back,
-            # or re-processing the current page) is skipped so it cannot restore
-            # a location that has moved since.
-            if self._is_replayed_page(html):
-                logging.debug("Replayed page; location learning skipped")
+            # Passive location learners (non-blocking). An older history page
+            # (after Back) is skipped so it cannot restore a location that has
+            # moved since.
+            if self._is_history_page():
+                logging.debug("Older history page; location learning skipped")
             else:
                 try:
                     self.learn_buildings_from_html(html)
@@ -6451,10 +6447,10 @@ class RBCCommunityMap(QMainWindow):
     ) -> tuple[bool, dict | None]:
         """Store a learned shop/guild location; return (map changed, report or None).
 
-        The newest sighting wins, as with page-learned buildings. Replayed pages
-        never get here (see ``_is_replayed_page``), so a page shown again with
-        Back cannot restore an older location, while a shop that really moves
-        back to an earlier spot is still followed.
+        The newest sighting wins, as with page-learned buildings. Older history
+        pages never get here (see ``_is_history_page``), so a page shown again
+        with Back cannot restore an older location, while a shop that really
+        moves back to an earlier spot is still followed.
 
         The returned report is not marked as sent: the caller marks it with
         ``_mark_reported`` only after the database commit succeeds, so a failed
@@ -6466,20 +6462,20 @@ class RBCCommunityMap(QMainWindow):
             return changed, None
         return changed, {"cls": kind, "name": name, "col": col, "row": row}
 
-    def _is_replayed_page(self, html: str) -> bool:
-        """Return True if this exact game page was already learned from this session.
+    def _is_history_page(self) -> bool:
+        """Return True when the browser is showing an older history entry.
 
-        Every fresh game page differs (at least its AP countdown), while Back or
-        re-processing shows the identical page, so an exact repeat is a replay.
+        After Back, the browser shows an entry that is not its newest one, and
+        that page may name a shop or guild location that has since moved. A
+        fresh visit, a reload, or a new action always shows the newest entry,
+        even when its HTML is identical to an earlier page (full AP stops the
+        countdown changing).
         """
-        digest = hashlib.sha256((html or "").encode("utf-8", "replace")).digest()
-        seen = getattr(self, "_processed_pages", None)
-        if seen is None:
-            seen = self._processed_pages = set()
-        if digest in seen:
-            return True
-        seen.add(digest)
-        return False
+        try:
+            history = self.website_frame.history()
+            return history.currentItemIndex() < history.count() - 1
+        except Exception:
+            return False
 
     def _mark_reported(self, reports: list[dict]) -> None:
         """Record committed discoveries so this session reports each one once."""

@@ -4,7 +4,6 @@ from standing on a hidden guild (AUD-072), and for location-reporting consent.""
 from __future__ import annotations
 
 import ast
-import hashlib
 import logging
 import re
 import sqlite3
@@ -26,7 +25,7 @@ MODULE_NAMES = {
 }
 MODULE_CONSTANTS = {"_QUOTE_FOLDS", "BARMAN_TIP_TABLES", "CITY_LIMIT_ALIASES", "HIDDEN_GUILD_RE", "REPORTING_CONSENT_TEXT", "GUILD_NAMES"}
 METHODS = (
-    "_upsert_mover", "_known_mover_names", "_pick_known_name", "_apply_learned_mover", "_mark_reported", "_is_replayed_page",
+    "_upsert_mover", "_known_mover_names", "_pick_known_name", "_apply_learned_mover", "_mark_reported", "_is_history_page",
     "learn_locations_from_barman_tips", "learn_guild_from_arrival", "extract_coordinates_from_html",
     "load_location_reporting_setting", "on_reporting_action_toggled",
 )
@@ -59,7 +58,7 @@ def _namespace(conn: sqlite3.Connection, connect=None) -> dict:
     ]
     assert len(nodes) == len(MODULE_NAMES) + len(MODULE_CONSTANTS), "barman tip helpers missing"
     namespace = {
-        "re": re, "hashlib": hashlib, "logging": logging, "BeautifulSoup": BeautifulSoup, "DB_PATH": None, "QMessageBox": Mock(),
+        "re": re, "logging": logging, "BeautifulSoup": BeautifulSoup, "DB_PATH": None, "QMessageBox": Mock(),
         "sqlite3": SimpleNamespace(connect=connect or (lambda _: conn), Error=sqlite3.Error),
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MAIN), "exec"), namespace)
@@ -249,41 +248,59 @@ def check_seeded_guild_names_before_sync() -> None:
             )
 
 
-def _tavern_page(name: str, col: str, row: str, countdown: int) -> str:
-    """A tavern page; the AP countdown differs on every fresh load."""
-    return f'<input name="tm2" value="{countdown}"><p>The closest shop to here is {name}, right by {col} and {row}.</p>'
+class _Browser:
+    """Minimal stand-in for the web view's navigation history."""
+
+    def __init__(self):
+        self.pages: list[str] = []
+        self.index = -1
+
+    def history(self):
+        return SimpleNamespace(currentItemIndex=lambda: self.index, count=lambda: len(self.pages))
+
+    def visit(self, html: str) -> str:  # a new page: forward entries are dropped
+        self.pages = self.pages[: self.index + 1] + [html]
+        self.index += 1
+        return html
+
+    def back(self) -> str:
+        self.index -= 1
+        return self.pages[self.index]
+
+    def reload(self) -> str:
+        return self.pages[self.index]
 
 
-def check_replayed_pages() -> None:
+def check_history_pages() -> None:
     conn = _db()
     window = _window(_namespace(conn))
+    browser = window.website_frame = _Browser()
 
-    def visit(html: str) -> None:  # what process_html does
-        if not window._is_replayed_page(html):
+    def show(html: str) -> None:  # what process_html does after each page load
+        if not window._is_history_page():
             window.learn_locations_from_barman_tips(html)
 
-    at_a = _tavern_page("Checkers Pawn Shop", "Vexation", "16th", 1719)
-    visit(at_a)
-    visit(_tavern_page("Checkers Pawn Shop", "Umbrella", "27th", 1500))
-    visit(at_a)  # Back to the older page: identical, so skipped
-    assert _locations(conn, "shops")["Checkers Pawn Shop"] == ("Umbrella", "27th"), "a replayed page must not win"
+    at_a = _tip("Checkers Pawn Shop", "Vexation", "16th")
+    at_b = _tip("Checkers Pawn Shop", "Umbrella", "27th")
+    show(browser.visit(at_a))
+    show(browser.visit(at_b))
+    show(browser.back())  # the older tip page
+    assert _locations(conn, "shops")["Checkers Pawn Shop"] == ("Umbrella", "27th"), "Back must not restore A"
 
-    # A shop that really moves back to an earlier spot is still followed.
-    visit(_tavern_page("Checkers Pawn Shop", "Vexation", "16th", 900))
+    # A fresh tip at the earlier spot (even with identical HTML) is followed.
+    show(browser.visit(at_a))
     assert _locations(conn, "shops")["Checkers Pawn Shop"] == ("Vexation", "16th"), "a fresh sighting at A wins"
 
-    # A newer sighting from the page learner is not undone by Back to an old tip page.
-    old_tip = _tavern_page("Scrolls R Us", "Anguish", "71st", 1200)
-    visit(old_tip)
-    conn.execute("UPDATE shops SET `Column` = 'Umbrella', Row = '27th' WHERE Name = 'Scrolls R Us'")  # seen on the map
-    visit(old_tip)
-    assert _locations(conn, "shops")["Scrolls R Us"] == ("Umbrella", "27th")
+    # A reload of the newest page is learned again, e.g. after Update Data cleared it.
+    conn.execute("UPDATE shops SET `Column` = 'NA', Row = 'NA' WHERE Name = 'Checkers Pawn Shop'")
+    show(browser.reload())
+    assert _locations(conn, "shops")["Checkers Pawn Shop"] == ("Vexation", "16th"), "an identical reload is fresh"
 
-    # process_html gates every location learner on the replay check.
+    # process_html gates every location learner on the history check.
     process = ast.unparse(_class_methods("process_html")[0])
-    gate = process.index("_is_replayed_page")
+    gate = process.index("_is_history_page")
     for learner in ("learn_buildings_from_html", "learn_locations_from_barman_tips", "learn_guild_from_arrival"):
-        assert process.index(learner) > gate, f"{learner} must run only for pages that are not replays"
+        assert process.index(learner) > gate, f"{learner} must not run for older history pages"
 
 
 def check_hidden_guild_arrival() -> None:
@@ -366,7 +383,7 @@ def main() -> None:
     check_safeguards()
     check_quotes_and_city_limits()
     check_seeded_guild_names_before_sync()
-    check_replayed_pages()
+    check_history_pages()
     check_hidden_guild_arrival()
     check_reporting_consent()
     print("barman-tip, guild-arrival and reporting-consent checks passed")
