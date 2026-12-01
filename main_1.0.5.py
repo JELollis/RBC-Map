@@ -811,8 +811,14 @@ if TYPE_CHECKING:
 
         columns: dict[str, int]
         rows: dict[str, int]
+        guilds_coordinates: dict[str, tuple[int | None, int | None]]
+        column_start: int
+        row_start: int
+        zoom_level: int
 
         def apply_custom_css(self, css: str) -> None: ...
+        def calculate_ap_cost(self, start, end) -> int: ...
+        def set_map_destination(self, character_id: int, coords: tuple[int, int]) -> None: ...
         def update_minimap(self) -> None: ...
 
 # -----------------------
@@ -5502,6 +5508,24 @@ class RBCCommunityMap(QMainWindow):
             self.selected_character = None
             logging.warning("No characters available to set as default.")
 
+    def set_map_destination(self, character_id: int, coords: tuple[int, int]) -> None:
+        """Save a destination and refresh the route shown on the main map."""
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO destinations (character_id, col, row, timestamp)
+                VALUES (?, ?, ?, datetime('now'))
+                """,
+                (character_id, *coords),
+            )
+
+        self.selected_route_label = None
+        self.manual_route_selection = False
+        self.save_to_recent_destinations(character_id, *coords)
+        self.load_last_destination_for_character(character_id)
+        self.update_minimap()
+        logging.info("Set destination for character %s to %s", character_id, coords)
+
     def load_last_destination_for_character(self, character_id: int) -> None:
         """Load the last destination from the destinations table."""
         try:
@@ -8958,9 +8982,6 @@ class SetDestinationDialog(QDialog):
             self.show_error_dialog("No Character", "Please select a character first.")
             return
 
-        self.parent.selected_route_label = None
-        self.parent.manual_route_selection = False
-
         coords = self.get_selected_destination()
         if not coords:
             self.show_error_dialog("No Destination", "Please select a valid destination.")
@@ -8969,29 +8990,7 @@ class SetDestinationDialog(QDialog):
         character_id = self.parent.selected_character["id"]
 
         try:
-            with sqlite3.connect(DB_PATH) as conn:
-                cursor = conn.cursor()
-                cursor.execute(
-                    """
-                    INSERT OR REPLACE INTO destinations (character_id, col, row, timestamp)
-                    VALUES (?, ?, ?, datetime('now'))
-                    """,
-                    (character_id, coords[0], coords[1]),
-                )
-                conn.commit()
-
-            # Save to recent (parent implements)
-            if hasattr(self.parent, "save_to_recent_destinations"):
-                self.parent.save_to_recent_destinations(character_id, coords[0], coords[1])
-
-            # Reload destination (parent implements)
-            if hasattr(self.parent, "load_last_destination_for_character"):
-                self.parent.load_last_destination_for_character(character_id)
-            else:
-                self.parent.destination = coords
-
-            self.parent.update_minimap()
-            logging.info(f"Set destination for character {character_id} to {coords}")
+            self.parent.set_map_destination(character_id, coords)
             self.accept()
 
         except sqlite3.Error as e:
@@ -10150,59 +10149,28 @@ class PowersDialog(QDialog):
             self.set_destination_button.setEnabled(False)
             return
 
-        cursor = self.db_connection.cursor()
-        cursor.execute(
-            """
-            SELECT c.Coordinate, r.Coordinate
-            FROM guilds g
-            JOIN columns c ON g.Column = c.Name
-            JOIN rows r ON g.Row = r.Name
-            WHERE g.Name = ?
-            """,
-            (guild,),
-        )
-
-        if row := cursor.fetchone():
-            self._configure_destination_button(guild, row[0], row[1])
+        # Power descriptions use an apostrophe that the map's mission names omit.
+        if guild.startswith("Peacekeeper's Mission "):
+            guild = guild.replace("Peacekeeper's", "Peacekeepers", 1)
+        if coords := self.parent.guilds_coordinates.get(guild):
+            self._configure_destination_button(guild, *coords)
         else:
             self.set_destination_button.setEnabled(False)
 
     def _enable_nearest_peacekeeper_mission(self) -> None:
-        try:
-            cursor = self.db_connection.cursor()
-            cursor.execute(
-                """
-                SELECT c.Coordinate, r.Coordinate
-                FROM columns c
-                JOIN rows r
-                WHERE (c.Name = 'Emerald' AND r.Name IN ('67th', '33rd'))
-                   OR (c.Name = 'Unicorn' AND r.Name = '33rd')
-                """
-            )
-            missions = cursor.fetchall()
-
-            if missions:
-                closest = min(
-                    missions,
-                    key=lambda m: max(
-                        abs(m[0] - self.character_x),
-                        abs(m[1] - self.character_y),
-                    ),
-                )
-                self._configure_destination_button(
-                    "Peacekeeper's Mission",
-                    closest[0],
-                    closest[1],
-                )
-            else:
-                self.set_destination_button.setEnabled(False)
-
-        except sqlite3.Error as exc:
-            logging.error(
-                "Failed to find Peacekeeper's Mission: %s",
-                exc,
-            )
+        missions = [
+            (name, (col, row))
+            for name, (col, row) in self.parent.guilds_coordinates.items()
+            if name.startswith("Peacekeepers Mission ") and col is not None and row is not None
+        ]
+        if not missions:
             self.set_destination_button.setEnabled(False)
+            return
+
+        offset = self.parent.zoom_level // 2
+        current = (self.parent.column_start + offset, self.parent.row_start + offset)
+        name, coords = min(missions, key=lambda mission: self.parent.calculate_ap_cost(current, mission[1]))
+        self._configure_destination_button(name, *coords)
 
     def _configure_destination_button(
             self,
@@ -10231,7 +10199,7 @@ class PowersDialog(QDialog):
         col = self.set_destination_button.property("Column")
         row = self.set_destination_button.property("Row")
 
-        if not guild or not self.parent.selected_character:
+        if not self.set_destination_button.isEnabled() or not guild or not self.parent.selected_character:
             QMessageBox.warning(
                 self,
                 "Error",
@@ -10242,20 +10210,7 @@ class PowersDialog(QDialog):
         character_id = self.parent.selected_character["id"]
 
         try:
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute(
-                    """
-                    INSERT OR REPLACE INTO destinations
-                    (character_id, col, row, timestamp)
-                    VALUES (?, ?, ?, datetime('now'))
-                    """,
-                    (character_id, col, row),
-                )
-                conn.commit()
-
-            self.parent.destination = (col, row)
-            self.parent.update_minimap()
+            self.parent.set_map_destination(character_id, (col, row))
 
             QMessageBox.information(
                 self,
