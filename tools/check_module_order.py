@@ -36,6 +36,18 @@ class _Loads(ast.NodeVisitor):
         # runs when (and if) something iterates it.
         self.visit(node.generators[0].iter)
 
+    def visit_Call(self, node):
+        # A generator passed straight to a call (tuple(...), list(...), sum(...))
+        # is consumed by that call now, so its whole body runs at import time.
+        self.visit(node.func)
+        for arg in node.args:
+            if isinstance(arg, ast.GeneratorExp):
+                self._comprehension(arg)
+            else:
+                self.visit(arg)
+        for keyword in node.keywords:
+            self.visit(keyword.value)
+
     def _comprehension(self, node):
         outer = set(self.local)
         for gen in node.generators:
@@ -90,18 +102,19 @@ def _simple_loads(node) -> list[tuple[str, int]]:
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return _loads(*_def_time_parts(node))
     if isinstance(node, ast.ClassDef):
-        found = _loads(*node.bases, *(k.value for k in node.keywords), *node.decorator_list)
-        class_names: set[str] = set()
-        for stmt in node.body:  # the class body runs now, in order
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                found += [(n, line) for n, line in _loads(*_def_time_parts(stmt)) if n not in class_names]
-            else:
-                found += [(n, line) for n, line in _simple_loads(stmt) if n not in class_names]
-            class_names |= _bound_by(stmt)
-        return found
+        # The class body itself is checked by _check_block (it runs now, in order).
+        return _loads(*node.bases, *(k.value for k in node.keywords), *node.decorator_list)
     if isinstance(node, (ast.Import, ast.ImportFrom)):
         return []
     return _loads(node)
+
+
+def _cannot_raise_binding(stmt) -> set[str]:
+    """Names bound by `x = <constant>` statements, which cannot raise."""
+    if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Constant):
+        if all(isinstance(target, ast.Name) for target in stmt.targets):
+            return {target.id for target in stmt.targets}
+    return set()
 
 
 def _check_block(stmts, bound: set[str], problems: list[str]) -> set[str]:
@@ -121,16 +134,25 @@ def _check_block(stmts, bound: set[str], problems: list[str]) -> set[str]:
             bound |= after_body | after_else
         elif isinstance(node, ast.Try) or type(node).__name__ == "TryStar":
             after_body = _check_block(node.body, bound, problems)
-            # A handler may run after any part of the body; only earlier names are safe.
+            # A handler may run after any part of the body: trust only names bound
+            # before the try, plus constant fallbacks set at the top of the body
+            # (`x = None`), which run before anything that can raise.
+            safe = set()
+            for stmt in node.body:
+                constant_names = _cannot_raise_binding(stmt)
+                if not constant_names:
+                    break
+                safe |= constant_names
             for handler in node.handlers:
                 need(_loads(handler.type))
-                handler_bound = bound | ({handler.name} if handler.name else set())
+                handler_bound = bound | safe | ({handler.name} if handler.name else set())
                 bound |= _check_block(handler.body, handler_bound, problems)
             bound |= _check_block(node.orelse, after_body, problems)
             bound |= after_body
             bound |= _check_block(node.finalbody, bound, problems)
         elif isinstance(node, (ast.For, ast.AsyncFor)):
             need(_loads(node.iter))
+            need(_loads(node.target))  # e.g. `values` in `for values[0] in ...`
             loop_bound = bound | _bound_by(node.target)
             bound |= _check_block(node.body, loop_bound, problems) | _bound_by(node.target)
             bound |= _check_block(node.orelse, bound, problems)
@@ -142,8 +164,13 @@ def _check_block(stmts, bound: set[str], problems: list[str]) -> set[str]:
             for item in node.items:
                 need(_loads(item.context_expr))
                 if item.optional_vars is not None:
+                    need(_loads(item.optional_vars))
                     bound |= _bound_by(item.optional_vars)
             bound |= _check_block(node.body, bound, problems)
+        elif isinstance(node, ast.ClassDef):
+            need(_simple_loads(node))
+            _check_block(node.body, bound, problems)  # class-scope names stay in the class
+            bound.add(node.name)
         else:
             need(_simple_loads(node))
             bound |= _bound_by(node)
@@ -164,6 +191,9 @@ def check_detector() -> None:
         "call before an import in the same block": "try:\n    setup()\n    from lib import setup\nexcept ImportError:\n    pass\n",
         "if-block use before its import": "if True:\n    run()\n    from lib import run\n",
         "generator's outer iterable": "VALUES = (x for x in later())\ndef later():\n    return []\n",
+        "generator consumed by a call": "NAMES = tuple(make(n) for n in range(3))\ndef make(n):\n    return n\n",
+        "read inside a loop target": "for values[0] in [1]:\n    pass\nvalues = [0]\n",
+        "class body use before its import": "class C:\n    X = helper()\n    from lib import helper\n",
     }
     for label, source in reported.items():
         assert unbound_at_import(ast.parse(source)), f"must report: {label}"
@@ -177,6 +207,8 @@ def check_detector() -> None:
         "try:\n    import json\nexcept ImportError:\n    json = None\n"
         "def build(n):\n    return n\n"
         "if __name__ == '__main__':\n    f()\n"
+        "try:\n    fallback = None\n    import yaml\nexcept ImportError:\n    yaml = fallback\n"
+        "class D:\n    if True:\n        from json import dumps\n    ENCODE = dumps\n"
     )
     assert not unbound_at_import(ast.parse(clean)), unbound_at_import(ast.parse(clean))
 
