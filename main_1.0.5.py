@@ -3665,24 +3665,40 @@ class RBCCommunityMap(QMainWindow):
                 conn.commit()
                 upcoming = next_move_time(conn, now)
         except sqlite3.Error as e:
-            logging.warning(f"Move-time expiry skipped: {e}")
+            # e.g. the database stayed locked: try again in a minute rather
+            # than leaving the single-shot timer unarmed.
+            logging.warning(f"Move-time expiry skipped; retrying shortly: {e}")
+            self._schedule_move_expiry(None, retry=True)
             return
         if cleared:
             logging.info("Shops/guilds moved; cleared their old locations")
+        # Reload the map after a clear, or if an earlier reload failed, so the
+        # in-memory map (used by Power Reference) never keeps cleared spots.
+        if cleared or getattr(self, "_move_expiry_refresh_owed", False):
             try:
                 self.refresh_map_data_from_db()
+                self._move_expiry_refresh_owed = False
             except Exception as e:
-                logging.warning(f"Map refresh after move-time expiry skipped: {e}")
-        self._schedule_move_expiry(upcoming)
+                self._move_expiry_refresh_owed = True
+                logging.warning(f"Map refresh after move-time expiry failed; will retry: {e}")
+        retry = getattr(self, "_move_expiry_refresh_owed", False)
+        self._schedule_move_expiry(upcoming, retry=retry)
 
-    def _schedule_move_expiry(self, upcoming: str | None) -> None:
-        """Fire expire_moved_locations_now just after the next move time."""
+    def _schedule_move_expiry(self, upcoming: str | None, retry: bool = False) -> None:
+        """Fire expire_moved_locations_now just after the next move time.
+
+        ``retry`` re-checks after MOVE_EXPIRY_RECHECK_MS even without a known
+        move time, after a database error or a failed map reload.
+        """
         timer = getattr(self, "_move_expiry_timer", None)
         if timer is None:
             timer = self._move_expiry_timer = QTimer(self)
             timer.setSingleShot(True)
             timer.timeout.connect(self.expire_moved_locations_now)
         timer.stop()
+        if retry:
+            timer.start(MOVE_EXPIRY_RECHECK_MS)
+            return
         if not upcoming:
             return
         try:

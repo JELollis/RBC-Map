@@ -186,7 +186,7 @@ def check_timer_and_refresh() -> None:
     methods = [_class_method("expire_moved_locations_now"), _class_method("_schedule_move_expiry")]
     exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), ns)
     window = SimpleNamespace(refresh_map_data_from_db=Mock())
-    window._schedule_move_expiry = lambda upcoming: ns["_schedule_move_expiry"](window, upcoming)
+    window._schedule_move_expiry = lambda *a, **k: ns["_schedule_move_expiry"](window, *a, **k)
     window.expire_moved_locations_now = lambda: ns["expire_moved_locations_now"](window)
     ns["expire_moved_locations_now"](window)
     window.refresh_map_data_from_db.assert_called_once()
@@ -200,6 +200,21 @@ def check_timer_and_refresh() -> None:
     assert timers[0].started == 60_000, "waits re-check the wall clock every minute (sleep-safe)"
     ns["_schedule_move_expiry"](window, None)
     assert timers[0].started is None
+
+    # A database error (e.g. a long lock) re-arms a retry instead of stopping.
+    ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.OperationalError("locked")), Error=sqlite3.Error)
+    ns["expire_moved_locations_now"](window)
+    assert timers[0].started == 60_000, "a failed expiry check retries in a minute"
+
+    # A failed map reload is retried on the next pass even if nothing new is cleared.
+    conn2 = _db()
+    ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn2, Error=sqlite3.Error)
+    window.refresh_map_data_from_db = Mock(side_effect=[RuntimeError("reload failed"), None])
+    ns["expire_moved_locations_now"](window)  # clears, reload fails
+    assert window._move_expiry_refresh_owed is True and timers[0].started == 60_000
+    ns["expire_moved_locations_now"](window)  # nothing new to clear, reload owed
+    assert window.refresh_map_data_from_db.call_count == 2, "the owed reload is retried"
+    assert window._move_expiry_refresh_owed is False
 
 
 def check_sync_takes_write_lock() -> None:
