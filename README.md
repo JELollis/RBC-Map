@@ -140,9 +140,11 @@ in CI it is required, and GitHub-hosted runners include `pwsh`.
 
 ## Code signing
 
-Windows releases are signed with Azure Artifact Signing: both the application
-and the NSIS installer carry a timestamped signature, which the release workflow
-verifies before publishing. See
+Windows builds made by the release workflow after version 1.0.5 are signed with
+Azure Artifact Signing: both the application and the NSIS installer carry a
+timestamped signature, which the workflow verifies before publishing. Installers
+published before signing was added may be unsigned, so Windows SmartScreen can
+warn when you run one. See
 [`tools/packaging/README.md`](tools/packaging/README.md) for the setup. macOS
 builds are currently unsigned, so Gatekeeper may warn the first time you open
 one; the release notes explain how to continue.
