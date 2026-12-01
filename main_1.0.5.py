@@ -6448,6 +6448,10 @@ class RBCCommunityMap(QMainWindow):
         session. Such a sighting is ignored, so it cannot overwrite the newer
         location. Seeing the current location again still re-applies it (for
         example after a data refresh cleared it).
+
+        The returned report is not marked as sent: the caller marks it with
+        ``_mark_reported`` only after the database commit succeeds, so a failed
+        write is reported on the next sighting.
         """
         latest = getattr(self, "_latest_mover_locations", None)
         if latest is None:
@@ -6461,8 +6465,12 @@ class RBCCommunityMap(QMainWindow):
         latest[(kind, name)] = (col, row)
         if sig in self._seen_buildings:
             return changed, None
-        self._seen_buildings.add(sig)
         return changed, {"cls": kind, "name": name, "col": col, "row": row}
+
+    def _mark_reported(self, reports: list[dict]) -> None:
+        """Record committed discoveries so this session reports each one once."""
+        for r in reports:
+            self._seen_buildings.add((r["cls"], r["name"], f"{r['col']}|{r['row']}"))
 
     def learn_guild_from_arrival(self, html: str) -> None:
         """Learn a guild's location when standing on it (AUD-072).
@@ -6471,14 +6479,22 @@ class RBCCommunityMap(QMainWindow):
         them. Standing on one shows "You have come upon a hidden guild!" and the
         guild's name in bold. The guild is in the player's own cell, which maps
         to streets the same way as any building in that cell
-        (``character_x/y + 1``). Only known guild names count.
+        (``character_x/y + 1``). Only known guild names count. The position is
+        read from this same page, never from an earlier one.
         """
         match = HIDDEN_GUILD_RE.search(html or "")
-        if not match or self.character_x is None or self.character_y is None:
+        if not match:
+            return
+        try:
+            x, y = self.extract_coordinates_from_html(html)
+        except Exception as e:
+            logging.debug(f"Hidden guild position unreadable: {e}")
+            return
+        if x is None or y is None:
             return
         seen = fold_quotes(BeautifulSoup(match["name"], "html.parser").get_text(" "))
-        col = canonical_street_names_by_coordinate(self.columns or {}).get(self.character_x + 1)
-        row = canonical_street_names_by_coordinate(self.rows or {}).get(self.character_y + 1)
+        col = canonical_street_names_by_coordinate(self.columns or {}).get(x + 1)
+        row = canonical_street_names_by_coordinate(self.rows or {}).get(y + 1)
         if not seen or not col or not row:
             return
         col, row = canonical_street_label(col), canonical_street_label(row)
@@ -6498,6 +6514,7 @@ class RBCCommunityMap(QMainWindow):
             return
 
         if report:
+            self._mark_reported([report])
             self._flush_reports([report])
         if map_data_changed:
             try:
@@ -6521,7 +6538,8 @@ class RBCCommunityMap(QMainWindow):
         reporting.
         """
         text = fold_quotes(BeautifulSoup(html, "html.parser").get_text(" "))
-        if "right by" not in text and "right next to" not in text:
+        lowered = text.casefold()
+        if "right by" not in lowered and "right next to" not in lowered:
             return
         match_text = strip_quotes(text)
         columns = {canonical_street_label(name) for name in (self.columns or {})}
@@ -6555,6 +6573,7 @@ class RBCCommunityMap(QMainWindow):
             return
 
         if pending_reports:
+            self._mark_reported(pending_reports)
             self._flush_reports(pending_reports)
         if map_data_changed:
             try:

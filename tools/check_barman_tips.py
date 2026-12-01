@@ -24,7 +24,7 @@ MODULE_NAMES = {
 }
 MODULE_CONSTANTS = {"_QUOTE_FOLDS", "BARMAN_TIP_TABLES", "CITY_LIMIT_ALIASES", "HIDDEN_GUILD_RE", "REPORTING_CONSENT_TEXT", "GUILD_NAMES"}
 METHODS = (
-    "_upsert_mover", "_known_mover_names", "_pick_known_name", "_apply_learned_mover",
+    "_upsert_mover", "_known_mover_names", "_pick_known_name", "_apply_learned_mover", "_mark_reported",
     "learn_locations_from_barman_tips", "learn_guild_from_arrival", "extract_coordinates_from_html",
     "load_location_reporting_setting", "on_reporting_action_toggled",
 )
@@ -139,6 +139,50 @@ def check_learning() -> None:
     window.refresh_map_data_from_db.assert_not_called()
 
 
+def check_uppercase_tip() -> None:
+    conn = _db()
+    window = _window(_namespace(conn))
+    window.learn_locations_from_barman_tips("<p>THE CLOSEST SHOP TO HERE IS CHECKERS PAWN SHOP, RIGHT BY Vexation AND 16th.</p>")
+    assert _locations(conn, "shops")["Checkers Pawn Shop"] == ("Vexation", "16th"), "the phrase check is case-insensitive"
+
+
+class _FlakyCommit:
+    """sqlite3 connection whose first commit fails, like a locked database."""
+
+    def __init__(self, conn):
+        self.conn, self.failures = conn, 1
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, *_):
+        if exc_type:
+            self.conn.rollback()
+
+    def cursor(self):
+        return self.conn.cursor()
+
+    def commit(self):
+        if self.failures:
+            self.failures -= 1
+            raise sqlite3.OperationalError("database is locked")
+        self.conn.commit()
+
+
+def check_failed_commit_is_reported_later() -> None:
+    conn = _db()
+    conn.commit()
+    flaky = _FlakyCommit(conn)
+    window = _window(_namespace(conn, connect=lambda _: flaky))
+    tip = _tip("Checkers Pawn Shop", "Vexation", "16th")
+    window.learn_locations_from_barman_tips(tip)  # commit fails and rolls back
+    window._flush_reports.assert_not_called()
+    assert _locations(conn, "shops")["Checkers Pawn Shop"] == ("NA", "NA")
+    window.learn_locations_from_barman_tips(tip)  # next sighting succeeds
+    assert _locations(conn, "shops")["Checkers Pawn Shop"] == ("Vexation", "16th")
+    window._flush_reports.assert_called_once()
+
+
 def check_safeguards() -> None:
     conn = _db()
     window = _window(_namespace(conn))
@@ -211,9 +255,10 @@ def check_hidden_guild_arrival() -> None:
     conn = _db()
     window = _window(_namespace(conn))
     html = FIXTURE.read_text(encoding="utf-8")
-    # Use the app's own parser for the player's position on this real page.
-    window.character_x, window.character_y = window.extract_coordinates_from_html(html)
-    assert (window.character_x, window.character_y) == (109, 55), (window.character_x, window.character_y)
+    # The app's own parser reads the player's position from this real page.
+    assert window.extract_coordinates_from_html(html) == (109, 55)
+    # A stale stored position must not be used.
+    window.character_x, window.character_y = 3, 3
     window.learn_guild_from_arrival(html)
     assert _locations(conn, "guilds")["Allurists Guild 1"] == ("Cobalt", "28th")
     window._flush_reports.assert_called_once_with(
@@ -226,10 +271,14 @@ def check_hidden_guild_arrival() -> None:
     window.learn_guild_from_arrival(html)
     window._flush_reports.assert_not_called()
 
-    # Unknown guild names and pages without the arrival text learn nothing.
+    # Unknown guild names, pages without the arrival text, and pages whose own
+    # position can't be read (even with a stored one) learn nothing.
     before = _locations(conn, "guilds")
     window.learn_guild_from_arrival(html.replace("Allurists Guild 1", "Imaginary Guild 9"))
     window.learn_guild_from_arrival("<p>Nothing here.</p>")
+    window.learn_guild_from_arrival(
+        "<p>You have come upon a hidden guild!<BR /><B>Travellers Guild 1</B></p>"
+    )
     assert _locations(conn, "guilds") == before
 
 
@@ -277,6 +326,8 @@ def check_reporting_consent() -> None:
 def main() -> None:
     check_pattern()
     check_learning()
+    check_uppercase_tip()
+    check_failed_commit_is_reported_later()
     check_safeguards()
     check_quotes_and_city_limits()
     check_seeded_guild_names_before_sync()
