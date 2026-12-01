@@ -1187,3 +1187,10 @@ were never released separately; their changes ship here as 1.0.5.
   pages update them, so an older page can't overwrite your current balance.
 - Every coin event line on a page now counts: if you were robbed (or given
   coins) several times while idle, each one is applied, not just the first.
+- Shop and guild locations are cleared when their scheduled move time passes
+  (at launch if it passed while the app was closed, and by a timer while it
+  runs), so the map no longer shows pre-move locations. Peacekeepers Missions
+  are not affected.
+- Shop and guild locations you find in game (map, barman tip, or standing on
+  a guild) are time-stamped. A data update keeps any you found after the
+  update's snapshot was taken, instead of resetting them.

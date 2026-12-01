@@ -24,6 +24,7 @@ RBC Community Map is a Python desktop companion for **Vampires! The Dark Alleywa
 - Synchronize guild and shop movements and community-supplied buildings, points of interest, arenas, alchemy locations, lairs, and halls.
 - Optionally enable **Contribute Discovered Locations** to report newly discovered locations, including where shops and guilds currently are, anonymously. You can turn this setting off at any time.
 - Newly learned locations are reflected on the minimap immediately during the current session.
+- Shop and guild locations are cleared from the map when their scheduled move time passes, so the map never shows a location from before a move. Fresh locations arrive at launch, when you click **Update Data**, or as you find them in game. A location you find yourself after a data update is kept when the next update runs.
 - Shop and guild locations are also learned from a tavern barman's tip ("The closest shop to here is…", "…is right next to … today") and from standing on a hidden guild. Only shop and guild names the app already knows are accepted.
 - Continue using previously synchronized local location data when the update service is unavailable.
 

@@ -8,6 +8,7 @@ import logging
 import re
 import sqlite3
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
@@ -22,9 +23,9 @@ MAIN = main_path()
 TREE = ast.parse(MAIN.read_text(encoding="utf-8"))
 MODULE_NAMES = {
     "fold_quotes", "strip_quotes", "barman_tip_pattern", "canonical_street_label",
-    "canonical_street_names_by_coordinate", "is_history_navigation",
+    "canonical_street_names_by_coordinate", "is_history_navigation", "utc_now_text",
 }
-MODULE_CONSTANTS = {"_QUOTE_FOLDS", "BARMAN_TIP_TABLES", "CITY_LIMIT_ALIASES", "HIDDEN_GUILD_RE", "REPORTING_CONSENT_TEXT", "REPORTING_TERMS_VERSION", "GUILD_NAMES"}
+MODULE_CONSTANTS = {"_QUOTE_FOLDS", "BARMAN_TIP_TABLES", "CITY_LIMIT_ALIASES", "HIDDEN_GUILD_RE", "REPORTING_CONSENT_TEXT", "REPORTING_TERMS_VERSION", "GUILD_NAMES", "MOVE_TIME_FORMAT"}
 METHODS = (
     "_upsert_mover", "_known_mover_names", "_pick_known_name", "_apply_learned_mover", "_mark_reported",
     "learn_locations_from_barman_tips", "learn_guild_from_arrival", "extract_coordinates_from_html",
@@ -60,7 +61,7 @@ def _namespace(conn: sqlite3.Connection, connect=None) -> dict:
     ]
     assert len(nodes) == len(MODULE_NAMES) + len(MODULE_CONSTANTS), "barman tip helpers missing"
     namespace = {
-        "re": re, "logging": logging, "QWebEnginePage": QWebEnginePage, "BeautifulSoup": BeautifulSoup, "DB_PATH": None, "QMessageBox": Mock(),
+        "re": re, "logging": logging, "datetime": datetime, "timezone": timezone, "QWebEnginePage": QWebEnginePage, "BeautifulSoup": BeautifulSoup, "DB_PATH": None, "QMessageBox": Mock(),
         "sqlite3": SimpleNamespace(connect=connect or (lambda _: conn), Error=sqlite3.Error),
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MAIN), "exec"), namespace)
@@ -71,8 +72,8 @@ def _namespace(conn: sqlite3.Connection, connect=None) -> dict:
 def _db() -> sqlite3.Connection:
     conn = sqlite3.connect(":memory:")
     conn.executescript("""
-        CREATE TABLE shops (ID INTEGER PRIMARY KEY, Name TEXT UNIQUE, `Column` TEXT, Row TEXT);
-        CREATE TABLE guilds (ID INTEGER PRIMARY KEY, Name TEXT UNIQUE, `Column` TEXT, Row TEXT);
+        CREATE TABLE shops (ID INTEGER PRIMARY KEY, Name TEXT UNIQUE, `Column` TEXT, Row TEXT, learned_at TEXT);
+        CREATE TABLE guilds (ID INTEGER PRIMARY KEY, Name TEXT UNIQUE, `Column` TEXT, Row TEXT, learned_at TEXT);
         INSERT INTO shops (Name, `Column`, Row) VALUES
             ('Checkers Pawn Shop', 'NA', 'NA'),
             ('Scrolls R Us', 'Steel', '2nd'),
@@ -235,6 +236,9 @@ def check_seeded_guild_names_before_sync() -> None:
             ensure_credential_namespace=lambda _conn: None, migrate_schema=lambda _conn: None,
             ensure_location_indexes=lambda _conn: None, insert_initial_data=lambda _conn: None,
             seed_packaged_css_profiles=lambda _conn: None,
+            ensure_mover_learned_at=lambda _conn: None,
+            expire_moved_locations=lambda _conn, _now: False,
+            utc_now_text=lambda: "2026-01-01 00:00:00",
         )
         exec(compile(ast.Module(body=startup, type_ignores=[]), str(MAIN), "exec"), init_ns)
         assert init_ns["initialize_database"](db_path), "a fresh database initializes"

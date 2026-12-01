@@ -244,6 +244,59 @@ GUILD_NAMES = tuple(
     for number in (1, 2, 3)
 )
 
+# Tables whose rows move on the bot's schedule (AUD-057).
+MOVER_TABLES = ("shops", "guilds")
+MOVE_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"  # UTC, as stored in next_update
+
+
+def utc_now_text() -> str:
+    """Current UTC time in the stored move-time format (sorts chronologically)."""
+    return datetime.now(timezone.utc).strftime(MOVE_TIME_FORMAT)
+
+
+def ensure_mover_learned_at(conn: sqlite3.Connection) -> None:
+    """Add the learned_at column to existing shops/guilds tables."""
+    for table in MOVER_TABLES:
+        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if columns and "learned_at" not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN learned_at TIMESTAMP DEFAULT NULL")
+
+
+def table_move_time(conn: sqlite3.Connection, table: str) -> str | None:
+    """The table's move time from the last sync (every synced row shares it)."""
+    (move_at,) = conn.execute(f"SELECT MAX(next_update) FROM {table}").fetchone()
+    return str(move_at) if move_at else None
+
+
+def expire_moved_locations(conn: sqlite3.Connection, now: str) -> bool:
+    """Clear shop/guild locations once their move time has passed (AUD-057).
+
+    Every shop (or guild) moves at the time the bot reports, so after it any
+    location seen before then is stale. Locations seen after the move
+    (``learned_at``) are kept, and Peacekeepers Missions never move. Returns
+    True if anything was cleared.
+    """
+    cleared = False
+    for table in MOVER_TABLES:
+        move_at = table_move_time(conn, table)
+        if not move_at or move_at > now:
+            continue
+        missions = " AND Name NOT LIKE 'Peacekeepers Mission%'" if table == "guilds" else ""
+        cur = conn.execute(
+            f"UPDATE {table} SET `Column` = 'NA', Row = 'NA' "
+            f"WHERE (`Column` <> 'NA' OR Row <> 'NA') AND (learned_at IS NULL OR learned_at < ?){missions}",
+            (move_at,),
+        )
+        cleared = cleared or cur.rowcount > 0
+    return cleared
+
+
+def next_move_time(conn: sqlite3.Connection, now: str) -> str | None:
+    """The soonest shop/guild move time still in the future, if known."""
+    upcoming = [m for m in (table_move_time(conn, t) for t in MOVER_TABLES) if m and m > now]
+    return min(upcoming) if upcoming else None
+
+
 # Standing on a guild: "You have come upon a hidden guild!<BR /><B>Allurists Guild 1</B>".
 HIDDEN_GUILD_RE = re.compile(
     r"come upon a hidden guild!\s*(?:<br\s*/?>\s*)*<b>(?P<name>[^<]{1,80})</b>",
@@ -1488,7 +1541,8 @@ def create_tables(conn: sqlite3.Connection) -> None:
             `Column` TEXT NOT NULL,
             Row TEXT NOT NULL,
             next_update TIMESTAMP DEFAULT NULL,
-            last_scraped TIMESTAMP DEFAULT NULL
+            last_scraped TIMESTAMP DEFAULT NULL,
+            learned_at TIMESTAMP DEFAULT NULL
         )""",
         """CREATE TABLE IF NOT EXISTS last_active_character (
             character_id INTEGER,
@@ -1540,7 +1594,8 @@ def create_tables(conn: sqlite3.Connection) -> None:
             `Column` TEXT NOT NULL,
             Row TEXT NOT NULL,
             next_update TIMESTAMP DEFAULT NULL,
-            last_scraped TIMESTAMP DEFAULT NULL
+            last_scraped TIMESTAMP DEFAULT NULL,
+            learned_at TIMESTAMP DEFAULT NULL
         )""",
         """CREATE TABLE IF NOT EXISTS taverns (
             ID INTEGER PRIMARY KEY,
@@ -2458,6 +2513,7 @@ def initialize_database(db_path: str = DB_PATH) -> bool:
             # Location indexes must be created after migration: rebuilding
             # shops/guilds drops any indexes created beforehand.
             ensure_location_indexes(conn)
+            ensure_mover_learned_at(conn)
             insert_initial_data(conn)                 # THEN populate defaults
             seed_packaged_css_profiles(conn)
             conn.execute(
@@ -2474,6 +2530,8 @@ def initialize_database(db_path: str = DB_PATH) -> bool:
                 "INSERT OR IGNORE INTO guilds (Name, `Column`, Row) VALUES (?, 'NA', 'NA')",
                 [(name,) for name in GUILD_NAMES],
             )
+            if expire_moved_locations(conn, utc_now_text()):
+                logging.info("Cleared shop/guild locations past their move time")
             logging.info(f"Database initialized successfully at {db_path}")
             return True
     except sqlite3.Error as e:
@@ -3380,7 +3438,9 @@ class RBCCommunityMap(QMainWindow):
         self._init_ui_components()
         self._finalize_setup()
 
-        # Kick off background map update AFTER UI is shown
+        # Clear anything that moved while the app was closed and arm the timer
+        # for the next move, then fetch fresh locations in the background.
+        self.expire_moved_locations_now()
         self._start_startup_update()
 
     # -----------------------
@@ -3591,6 +3651,44 @@ class RBCCommunityMap(QMainWindow):
         if hasattr(self, "_navigation_resize_timer"):
             self._navigation_resize_timer.start(75)
 
+    def expire_moved_locations_now(self) -> None:
+        """Clear locations past their move time, then time the next expiry."""
+        now = utc_now_text()
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                cleared = expire_moved_locations(conn, now)
+                conn.commit()
+                upcoming = next_move_time(conn, now)
+        except sqlite3.Error as e:
+            logging.warning(f"Move-time expiry skipped: {e}")
+            return
+        if cleared:
+            logging.info("Shops/guilds moved; cleared their old locations")
+            try:
+                self.refresh_map_data_from_db()
+            except Exception as e:
+                logging.warning(f"Map refresh after move-time expiry skipped: {e}")
+        self._schedule_move_expiry(upcoming)
+
+    def _schedule_move_expiry(self, upcoming: str | None) -> None:
+        """Fire expire_moved_locations_now just after the next move time."""
+        timer = getattr(self, "_move_expiry_timer", None)
+        if timer is None:
+            timer = self._move_expiry_timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self.expire_moved_locations_now)
+        timer.stop()
+        if not upcoming:
+            return
+        try:
+            move_at = datetime.strptime(upcoming, MOVE_TIME_FORMAT).replace(tzinfo=timezone.utc)
+        except ValueError:
+            logging.warning("Unreadable move time %r; expiry timer not set", upcoming)
+            return
+        delay_ms = int((move_at - datetime.now(timezone.utc)).total_seconds() * 1000) + 1000
+        # QTimer takes a 32-bit interval; a later move re-arms when this fires.
+        timer.start(max(1000, min(delay_ms, 2_000_000_000)))
+
     def _on_startup_update_finished(self, ok: bool, msg: str):
         # Refresh any UI that depends on DB state (no heavy work here)
         try:
@@ -3600,6 +3698,8 @@ class RBCCommunityMap(QMainWindow):
             # crowdsourced buildings appear without a restart (runs on UI thread).
             if ok:
                 self.refresh_map_data_from_db()
+            # The sync may carry a new move time; re-arm the expiry timer.
+            self.expire_moved_locations_now()
         except Exception as e:
             logging.warning(f"Post-startup refresh error: {e}")
         self._set_status(("✅ " if ok else "❌ ") + msg)
@@ -6458,17 +6558,28 @@ class RBCCommunityMap(QMainWindow):
 
     @staticmethod
     def _upsert_mover(cur: sqlite3.Cursor, table: str, name: str, col: str, row: str) -> str | None:
-        """Insert or move a shop/guild keyed by name; return "inserted", "updated" or None."""
+        """Insert or move a shop/guild keyed by name; return "inserted", "updated" or None.
+
+        Every sighting stamps ``learned_at`` so the location survives a sync
+        taken before it and expires at the next move time (AUD-057).
+        """
         singular = table[:-1]
+        seen_at = utc_now_text()
         cur.execute(f"SELECT `Column`, Row FROM {table} WHERE Name=?", (name,))
         row0 = cur.fetchone()
         if row0 is None:
-            cur.execute(f"INSERT INTO {table} (Name, `Column`, Row) VALUES (?, ?, ?)", (name, col, row))
+            cur.execute(
+                f"INSERT INTO {table} (Name, `Column`, Row, learned_at) VALUES (?, ?, ?, ?)",
+                (name, col, row, seen_at),
+            )
             logging.debug(f"Inserted {singular}: {name} @ {col} & {row}")
             return "inserted"
         existing_col, existing_row = row0
+        cur.execute(
+            f"UPDATE {table} SET `Column`=?, Row=?, learned_at=? WHERE Name=?",
+            (col, row, seen_at, name),
+        )
         if (existing_col, existing_row) != (col, row):
-            cur.execute(f"UPDATE {table} SET `Column`=?, Row=? WHERE Name=?", (col, row, name))
             logging.debug(f"Updated {singular} coords: {name} -> {col} & {row}")
             return "updated"
         return None
@@ -7919,6 +8030,7 @@ class RBCCommunityMap(QMainWindow):
             # cooldown, so always pull them; then refresh the map in one pass.
             self.fetch_and_merge_community_buildings(timeout=5)
             self.refresh_map_data_from_db()
+            self.expire_moved_locations_now()  # re-arm for the new move time
             return True
 
         except requests.exceptions.RequestException as e:
@@ -7943,6 +8055,18 @@ class RBCCommunityMap(QMainWindow):
                 guilds_next = data.get("guilds_next_update")
                 shops_next = data.get("shops_next_update")
                 server_last_updated = data.get("last_updated")
+
+                # Locations learned in game after this snapshot was scraped are
+                # newer than it; re-apply them after the reset below (AUD-057).
+                learned_after_snapshot = {}
+                if server_last_updated:
+                    cutoff = str(server_last_updated)[:19]
+                    for table in MOVER_TABLES:
+                        learned_after_snapshot[table] = cursor.execute(
+                            f"SELECT Name, `Column`, Row, learned_at FROM {table} "
+                            "WHERE learned_at > ? AND `Column` <> 'NA' AND Row <> 'NA'",
+                            (cutoff,),
+                        ).fetchall()
 
                 # Clear old locations except Peacekeepers
                 cursor.execute("""
@@ -7978,6 +8102,22 @@ class RBCCommunityMap(QMainWindow):
                         VALUES (?, ?, ?, ?, ?)""",
                                    (name, col, row, shops_next, scrape_timestamp)
                                    )
+
+                for table, rows in learned_after_snapshot.items():
+                    next_time = guilds_next if table == "guilds" else shops_next
+                    for name, col, row, learned_at in rows:
+                        cursor.execute(
+                            f"UPDATE {table} SET `Column` = ?, Row = ?, learned_at = ? WHERE Name = ?",
+                            (col, row, learned_at, name),
+                        )
+                        if cursor.rowcount == 0:
+                            cursor.execute(
+                                f"INSERT INTO {table} (Name, `Column`, Row, next_update, last_scraped, learned_at) "
+                                "VALUES (?, ?, ?, ?, ?, ?)",
+                                (name, col, row, next_time, scrape_timestamp, learned_at),
+                            )
+                    if rows:
+                        logging.info("Kept %d %s location(s) learned after the snapshot", len(rows), table)
 
                 # All building locations, including curated POIs, are
                 # server-owned in 0.14.0. Reconcile the complete snapshot.

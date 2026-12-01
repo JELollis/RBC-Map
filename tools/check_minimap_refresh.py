@@ -47,6 +47,7 @@ def _load_methods(names):
         "BeautifulSoup": BeautifulSoup,
         "BUILDING_CLASS_MAP": building_map,
         "datetime": datetime,
+        "utc_now_text": lambda: "2026-01-01 00:00:00",
         "logging": logging,
         "re": re,
         "sqlite3": sqlite3,
@@ -70,7 +71,7 @@ def _load_function(name):
 
 
 def _make_db(conn) -> None:
-    conn.execute('CREATE TABLE shops (Name TEXT PRIMARY KEY, "Column" TEXT, Row TEXT)')
+    conn.execute('CREATE TABLE shops (Name TEXT PRIMARY KEY, "Column" TEXT, Row TEXT, learned_at TEXT)')
     conn.commit()
 
 
