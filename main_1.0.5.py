@@ -244,29 +244,6 @@ GUILD_NAMES = tuple(
     for number in (1, 2, 3)
 )
 
-class NavigationTrackingPage(QWebEnginePage):
-    """Web page that records how the latest main-frame document was reached.
-
-    Location learning must skip pages shown again from history (Back/Forward),
-    which can name a shop or guild location that has since moved, but must
-    still learn from reloads, links and form submissions.
-    """
-
-    def __init__(self, profile, parent=None):
-        super().__init__(profile, parent)
-        self.last_main_frame_navigation = None
-
-    def acceptNavigationRequest(self, url, navigation_type, is_main_frame):  # noqa: N802 (Qt override)
-        if is_main_frame:
-            self.last_main_frame_navigation = navigation_type
-        return super().acceptNavigationRequest(url, navigation_type, is_main_frame)
-
-
-def is_history_navigation(navigation_type) -> bool:
-    """True for a Back/Forward traversal to a previously shown page."""
-    return navigation_type == QWebEnginePage.NavigationType.NavigationTypeBackForward
-
-
 # Standing on a guild: "You have come upon a hidden guild!<BR /><B>Allurists Guild 1</B>".
 HIDDEN_GUILD_RE = re.compile(
     r"come upon a hidden guild!\s*(?:<br\s*/?>\s*)*<b>(?P<name>[^<]{1,80})</b>",
@@ -509,6 +486,33 @@ from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtNetwork import QNetworkCookie
+
+
+# -----------------------
+# Web page navigation tracking
+# -----------------------
+
+class NavigationTrackingPage(QWebEnginePage):
+    """Web page that records how the latest main-frame document was reached.
+
+    Location learning must skip pages shown again from history (Back/Forward),
+    which can name a shop or guild location that has since moved, but must
+    still learn from reloads, links and form submissions.
+    """
+
+    def __init__(self, profile, parent=None):
+        super().__init__(profile, parent)
+        self.last_main_frame_navigation = None
+
+    def acceptNavigationRequest(self, url, navigation_type, is_main_frame):  # noqa: N802 (Qt override)
+        if is_main_frame:
+            self.last_main_frame_navigation = navigation_type
+        return super().acceptNavigationRequest(url, navigation_type, is_main_frame)
+
+
+def is_history_navigation(navigation_type) -> bool:
+    """True for a Back/Forward traversal to a previously shown page."""
+    return navigation_type == QWebEnginePage.NavigationType.NavigationTypeBackForward
 
 
 # -----------------------
