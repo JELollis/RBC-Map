@@ -8094,10 +8094,12 @@ class RBCCommunityMap(QMainWindow):
                 learned_after_snapshot = {}
                 if server_last_updated:
                     cutoff = str(server_last_updated)[:19]
+                    # Both clocks record whole seconds. Prefer a local sighting
+                    # on a tie so a later observation in that second survives.
                     for table in MOVER_TABLES:
                         learned_after_snapshot[table] = cursor.execute(
                             f"SELECT Name, `Column`, Row, learned_at FROM {table} "
-                            "WHERE learned_at > ? AND `Column` <> 'NA' AND Row <> 'NA'",
+                            "WHERE learned_at >= ? AND `Column` <> 'NA' AND Row <> 'NA'",
                             (cutoff,),
                         ).fetchall()
 
@@ -10852,6 +10854,15 @@ class PowersDialog(QDialog):
         # A guild can move (or its location expire) while this window is open.
         # Use the map's current location; missions never move.
         if guild and not str(guild).startswith("Peacekeepers Mission"):
+            if getattr(self.parent, "_move_expiry_refresh_owed", False):
+                self.parent.expire_moved_locations_now()
+                if self.parent._move_expiry_refresh_owed:
+                    QMessageBox.warning(
+                        self,
+                        "Location Refresh Pending",
+                        "Guild locations could not be refreshed. Try again shortly.",
+                    )
+                    return
             current = self.parent.guilds_coordinates.get(guild)
             if current is None:
                 QMessageBox.warning(

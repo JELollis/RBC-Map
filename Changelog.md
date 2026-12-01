@@ -1194,3 +1194,5 @@ were never released separately; their changes ship here as 1.0.5.
 - Shop and guild locations you find in game (map, barman tip, or standing on
   a guild) are time-stamped. A data update keeps any you found after the
   update's snapshot was taken, instead of resetting them.
+- Local sightings also survive equal-second snapshot timestamps. Power Reference
+  waits for an owed expiry reload before saving a moving guild's destination.

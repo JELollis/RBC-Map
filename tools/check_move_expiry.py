@@ -138,6 +138,10 @@ def check_sync_keeps_newer_learned_locations() -> None:
     conn.execute(
         "INSERT INTO shops (Name, `Column`, Row, learned_at) VALUES ('Only Learned', 'Chagrin', '29th', ?)", (AFTER,)
     )
+    conn.execute(
+        "INSERT INTO shops (Name, `Column`, Row, learned_at) "
+        "VALUES ('Same Second', 'Ivy', '1st', '2026-12-02 03:50:00')"
+    )
     conn.commit()  # the app's sync always starts on a fresh connection
     snapshot = {
         "last_updated": "2026-12-02 03:50:00 UTC",
@@ -156,6 +160,7 @@ def check_sync_keeps_newer_learned_locations() -> None:
     assert shops["Seen Before Move"] == ("Cobalt", "29th"), "a sighting older than the snapshot loses"
     assert shops["Seen After Move"] == ("Anguish", "71st"), "a sighting newer than the snapshot is kept"
     assert shops["Only Learned"] == ("Chagrin", "29th"), "a newer sighting the feed lacks is kept"
+    assert shops["Same Second"] == ("Ivy", "1st"), "local sightings win second-precision ties"
     (kept_next,) = conn.execute("SELECT next_update FROM shops WHERE Name = 'Only Learned'").fetchone()
     assert kept_next == "2026-12-02 09:40:00", "kept rows expire at the new move time"
 
@@ -270,7 +275,7 @@ def check_first_pass_with_nothing_to_clear() -> None:
 def check_sync_takes_write_lock() -> None:
     sync = ast.unparse(_class_method("update_database_with_json"))
     lock = sync.index("BEGIN IMMEDIATE")
-    assert lock < sync.index("learned_at > ?"), "the write lock is taken before sightings are read"
+    assert lock < sync.index("learned_at >= ?"), "the write lock is taken before sightings are read"
     assert lock < sync.index("SET `Column` = 'NA'"), "and before the reset"
 
 
@@ -417,6 +422,32 @@ def check_power_reference_uses_current_location() -> None:
     unchanged = dialog({"Thieves Guild 1": (111, 51)})
     ns["set_destination"](unchanged)
     unchanged.parent.set_map_destination.assert_called_once_with(1, (111, 51))
+
+    pending = dialog({"Thieves Guild 1": (111, 51)})
+    pending.parent._move_expiry_refresh_owed = True
+    pending.parent.expire_moved_locations_now = Mock()
+    ns["set_destination"](pending)
+    pending.parent.expire_moved_locations_now.assert_called_once()
+    pending.parent.set_map_destination.assert_not_called()
+
+    def refresh_successfully():
+        pending.parent._move_expiry_refresh_owed = False
+        pending.parent.guilds_coordinates = {"Thieves Guild 1": (120, 60)}
+
+    pending.parent.expire_moved_locations_now.side_effect = refresh_successfully
+    ns["set_destination"](pending)
+    pending.parent.set_map_destination.assert_called_once_with(1, (120, 60))
+
+    expired_after_retry = dialog({"Thieves Guild 1": (111, 51)})
+    expired_after_retry.parent._move_expiry_refresh_owed = True
+
+    def refresh_expired():
+        expired_after_retry.parent._move_expiry_refresh_owed = False
+        expired_after_retry.parent.guilds_coordinates = {}
+
+    expired_after_retry.parent.expire_moved_locations_now = refresh_expired
+    ns["set_destination"](expired_after_retry)
+    expired_after_retry.parent.set_map_destination.assert_not_called()
 
 
 def check_wiring() -> None:
