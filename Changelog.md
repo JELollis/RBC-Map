@@ -1165,3 +1165,13 @@ were never released separately; their changes ship here as 1.0.5.
   are not drawn as map buildings the page learner can see.
 - Both are reported once per session, like other discovered locations, when
   **Contribute Discovered Locations** is on.
+- Location reporting is now off until you opt in: before the first-start
+  prompt is answered, and if the saved choice can't be read, nothing is sent.
+  The first-start prompt and turning reporting on in Settings both show the
+  same terms, and Settings requires **I Agree**. The terms and README now say
+  that a report can show roughly where your character was, since a building
+  is reported where you find it.
+- The 15 guild names are seeded at startup, so barman tips and hidden guilds
+  are recognised before the first data sync. Tip matching ignores apostrophes,
+  and a page replayed with Back can no longer restore an older shop or guild
+  location learned earlier in the session.

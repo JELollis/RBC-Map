@@ -167,7 +167,9 @@ On Linux, the keyring needs an available, unlocked Secret Service collection. If
 
 After confirming your characters, settings, and sign-in work in the new data folder, consider deleting the old copies in `sessions/` or `testing/sessions/` next to the old installation and any `rbc_map_data.db.pre-migration` backup in the new sessions folder. These backups may contain plaintext passwords or session cookies. Keep them if you still need rollback, and protect any copies you retain.
 
-The documented community reporting feature (**Contribute Discovered Locations**) is **opt-in** and sends only discovered building locations (kind, name, streets, an anonymous client ID and the app version), never login credentials, character details or your position. Review the application's settings before enabling reporting, and protect your local database and device as you would other stored credentials.
+The community reporting feature (**Contribute Discovered Locations**) is **opt-in**. Nothing is sent until you agree, either at the first-start prompt or when you turn it on under Settings, which shows the same terms. Each report contains only a discovered building's kind, name and streets, an anonymous ID for your installation and the app version. It never includes login credentials, your character, or coins.
+
+Building locations are only sent while you are opted in. Because a building is reported where you find it, including a guild you are standing on, a report can show roughly where your character was at that time. You can turn reporting off at any time. Protect your local database and device as you would other stored credentials.
 
 ## Versions and branches
 

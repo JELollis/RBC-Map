@@ -235,6 +235,15 @@ _QUOTE_FOLDS = str.maketrans({
 # Movers a barman tip can name, as (report kind, table).
 BARMAN_TIP_TABLES = (("shop", "shops"), ("guild", "guilds"))
 
+# Exact guild names as the game and the location feed spell them. Seeded so
+# guilds are recognised before the first data sync. Peacekeepers Missions are
+# fixed locations with their own fallback and are not seeded here.
+GUILD_NAMES = tuple(
+    f"{kind} Guild {number}"
+    for kind in ("Allurists", "Empaths", "Immolators", "Thieves", "Travellers")
+    for number in (1, 2, 3)
+)
+
 # Standing on a guild: "You have come upon a hidden guild!<BR /><B>Allurists Guild 1</B>".
 HIDDEN_GUILD_RE = re.compile(
     r"come upon a hidden guild!\s*(?:<br\s*/?>\s*)*<b>(?P<name>[^<]{1,80})</b>",
@@ -247,10 +256,19 @@ def fold_quotes(text: str | None) -> str:
     return re.sub(r"\s+", " ", (text or "").translate(_QUOTE_FOLDS)).strip()
 
 
+def strip_quotes(text: str | None) -> str:
+    """Fold quotes, then drop apostrophes and double quotes entirely.
+
+    Catalog names drop apostrophes ("Hermans Scrolls") that the game prints
+    ("Herman's Scrolls"), so matching ignores them on both sides.
+    """
+    return re.sub(r"['\"]", "", fold_quotes(text))
+
+
 def barman_tip_pattern(name: str) -> re.Pattern:
-    """Match '<name>[,] [is] right by|next to <column> and <row>[ today].'"""
+    """Match '<name>[,] [is] right by|next to <column> and <row>[ today].' in strip_quotes() text."""
     return re.compile(
-        rf"(?<!\w){re.escape(fold_quotes(name))},? (?:is )?right (?:by|next to) "
+        rf"(?<!\w){re.escape(strip_quotes(name))},? (?:is )?right (?:by|next to) "
         r"(?P<col>[^.,]+?) and (?P<row>[^.,]+?)(?: today)?\.",
         re.IGNORECASE,
     )
@@ -298,6 +316,22 @@ REFRESH_POLL_INTERVAL_SECONDS = 1.5
 # failure is logged, never fatal. The endpoint is provided by the deployed
 # report-back service.
 REPORT_LOCATION_URL = "https://lollis-home.ddns.net/api/report-location"
+
+# Shown at the first-run prompt and whenever reporting is turned on in Settings.
+# Keep in step with README "Data and privacy".
+REPORTING_CONSENT_TEXT = (
+    "While this is on, the app shares the shop, guild, and other building "
+    "locations you find with the map's update bot, so everyone's map stays "
+    "current between reveal cycles.\n\n"
+    "Each report contains only the building's kind, name, and streets, an "
+    "anonymous ID for this installation, and the app version. It never "
+    "includes your character, coins, or login details.\n\n"
+    "Because a building is reported where you find it, including a guild you "
+    "are standing on, a report can show roughly where your character was at "
+    "that time.\n\n"
+    "Nothing is sent unless you turn this on. You can turn it off anytime under "
+    "Settings → “Contribute Discovered Locations”."
+)
 
 # Timeout (seconds) for the report POST. Kept short so a slow/down endpoint
 # never delays page processing.
@@ -2401,6 +2435,12 @@ def initialize_database(db_path: str = DB_PATH) -> bool:
                 WHERE shop_name IS NOT NULL AND TRIM(shop_name) <> ''
                 """
             )
+            # Guild names are otherwise only known after the first data sync;
+            # the guild learners need them before that (AUD-058/072).
+            conn.executemany(
+                "INSERT OR IGNORE INTO guilds (Name, `Column`, Row) VALUES (?, 'NA', 'NA')",
+                [(name,) for name in GUILD_NAMES],
+            )
             logging.info(f"Database initialized successfully at {db_path}")
             return True
     except sqlite3.Error as e:
@@ -3287,6 +3327,9 @@ class RBCCommunityMap(QMainWindow):
 
         # Self-learning building cache
         self._seen_buildings: set[tuple[str, str, str]] = set()
+        # Latest location learned this session per (kind, name), so a page
+        # replayed with Back cannot restore a superseded shop/guild location.
+        self._latest_mover_locations: dict[tuple[str, str], tuple[str, str]] = {}
 
         # Crowdsourced reporting prefs (populated by _init_reporting_prefs()).
         self.location_reporting_enabled = True
@@ -4739,7 +4782,7 @@ class RBCCommunityMap(QMainWindow):
             'Contribute Discovered Locations', self, checkable=True
         )
         self.reporting_action.setChecked(bool(self.location_reporting_enabled))
-        self.reporting_action.toggled.connect(self.toggle_location_reporting)
+        self.reporting_action.toggled.connect(self.on_reporting_action_toggled)
         settings_menu.addAction(self.reporting_action)
 
         zoom_in_action = PySide6.QtGui.QAction('Zoom In', self)
@@ -6368,6 +6411,59 @@ class RBCCommunityMap(QMainWindow):
             return "updated"
         return None
 
+    def _known_mover_names(self, cur: sqlite3.Cursor) -> dict[tuple[str, str], list[tuple[str, str]]]:
+        """Known shop/guild names grouped by (kind, quote-free folded name).
+
+        Each group lists ``(table, name)`` in ID order. Guild names are seeded at
+        startup (``GUILD_NAMES``), so guilds are recognised before the first
+        data sync. Spellings that differ only by quotes share a group (see
+        AUD-059).
+        """
+        groups: dict[tuple[str, str], list[tuple[str, str]]] = {}
+        for kind, table in BARMAN_TIP_TABLES:
+            cur.execute(f"SELECT Name FROM {table} ORDER BY ID")
+            for (name,) in cur.fetchall():
+                if not name:
+                    continue
+                group = groups.setdefault((kind, strip_quotes(name).casefold()), [])
+                if all(existing != name for _table, existing in group):
+                    group.append((table, name))
+        return groups
+
+    @staticmethod
+    def _pick_known_name(candidates: list[tuple[str, str]], seen_text: str) -> tuple[str, str]:
+        """Prefer the spelling (quotes included) that appears in the page text."""
+        folded = fold_quotes(seen_text).casefold()
+        return next(
+            (c for c in candidates if fold_quotes(c[1]).casefold() in folded),
+            candidates[0],
+        )
+
+    def _apply_learned_mover(
+            self, cur: sqlite3.Cursor, kind: str, table: str, name: str, col: str, row: str,
+    ) -> tuple[bool, dict | None]:
+        """Store a learned shop/guild location; return (map changed, report or None).
+
+        A page replayed with Back can show a location already superseded this
+        session. Such a sighting is ignored, so it cannot overwrite the newer
+        location. Seeing the current location again still re-applies it (for
+        example after a data refresh cleared it).
+        """
+        latest = getattr(self, "_latest_mover_locations", None)
+        if latest is None:
+            latest = self._latest_mover_locations = {}
+        sig = (kind, name, f"{col}|{row}")
+        previous = latest.get((kind, name))
+        if sig in self._seen_buildings and previous not in (None, (col, row)):
+            logging.debug("Ignoring replayed %s %s at %s & %s; newer location %s", kind, name, col, row, previous)
+            return False, None
+        changed = bool(self._upsert_mover(cur, table, name, col, row))
+        latest[(kind, name)] = (col, row)
+        if sig in self._seen_buildings:
+            return changed, None
+        self._seen_buildings.add(sig)
+        return changed, {"cls": kind, "name": name, "col": col, "row": row}
+
     def learn_guild_from_arrival(self, html: str) -> None:
         """Learn a guild's location when standing on it (AUD-072).
 
@@ -6375,34 +6471,27 @@ class RBCCommunityMap(QMainWindow):
         them. Standing on one shows "You have come upon a hidden guild!" and the
         guild's name in bold. The guild is in the player's own cell, which maps
         to streets the same way as any building in that cell
-        (``character_x/y + 1``). Only names already in the guilds table count.
+        (``character_x/y + 1``). Only known guild names count.
         """
         match = HIDDEN_GUILD_RE.search(html or "")
         if not match or self.character_x is None or self.character_y is None:
             return
-        seen = fold_quotes(BeautifulSoup(match["name"], "html.parser").get_text(" ")).casefold()
+        seen = fold_quotes(BeautifulSoup(match["name"], "html.parser").get_text(" "))
         col = canonical_street_names_by_coordinate(self.columns or {}).get(self.character_x + 1)
         row = canonical_street_names_by_coordinate(self.rows or {}).get(self.character_y + 1)
         if not seen or not col or not row:
             return
         col, row = canonical_street_label(col), canonical_street_label(row)
 
-        map_data_changed = False
-        report = None
         try:
             with sqlite3.connect(DB_PATH) as conn:
                 cur = conn.cursor()
-                cur.execute("SELECT Name FROM guilds")
-                name = next((n for (n,) in cur.fetchall() if n and fold_quotes(n).casefold() == seen), None)
-                if name is None:
-                    logging.debug("Hidden guild %r is not a known guild; not learned", match["name"])
+                candidates = self._known_mover_names(cur).get(("guild", strip_quotes(seen).casefold()))
+                if not candidates:
+                    logging.debug("Hidden guild %r is not a known guild; not learned", seen)
                     return
-                if self._upsert_mover(cur, "guilds", name, col, row):
-                    map_data_changed = True
-                sig = ("guild", name, f"{col}|{row}")
-                if sig not in self._seen_buildings:
-                    self._seen_buildings.add(sig)
-                    report = {"cls": "guild", "name": name, "col": col, "row": row}
+                table, name = self._pick_known_name(candidates, seen)
+                map_data_changed, report = self._apply_learned_mover(cur, "guild", table, name, col, row)
                 conn.commit()
         except sqlite3.Error as e:
             logging.warning(f"Guild arrival learning skipped: {e}")
@@ -6426,14 +6515,15 @@ class RBCCommunityMap(QMainWindow):
         that intersection, which is exactly how buildings are stored, so the
         street pair maps straight onto the row's Column/Row.
 
-        Only names already in the shops/guilds tables are matched (quotes and
-        case folded), and both streets must be known, so a misread tip cannot
-        invent a building or a street. Updates reuse the page learner's
-        once-per-session reporting.
+        Only known shop/guild names are matched (quotes ignored, case folded),
+        and both streets must be known, so a misread tip cannot invent a
+        building or a street. Updates reuse the page learner's once-per-session
+        reporting.
         """
         text = fold_quotes(BeautifulSoup(html, "html.parser").get_text(" "))
         if "right by" not in text and "right next to" not in text:
             return
+        match_text = strip_quotes(text)
         columns = {canonical_street_label(name) for name in (self.columns or {})}
         rows = {canonical_street_label(name) for name in (self.rows or {})}
         if not columns or not rows:
@@ -6444,25 +6534,20 @@ class RBCCommunityMap(QMainWindow):
         try:
             with sqlite3.connect(DB_PATH) as conn:
                 cur = conn.cursor()
-                known = []
-                for kind, table in BARMAN_TIP_TABLES:
-                    cur.execute(f"SELECT Name FROM {table}")
-                    known += [(kind, table, name) for (name,) in cur.fetchall() if name]
-                for kind, table, name in known:
-                    match = barman_tip_pattern(name).search(text)
+                for (kind, _key), candidates in self._known_mover_names(cur).items():
+                    match = barman_tip_pattern(candidates[0][1]).search(match_text)
                     if not match:
                         continue
                     col = canonical_street_label(match["col"].strip())
                     row = canonical_street_label(match["row"].strip())
                     if col not in columns or row not in rows:
-                        logging.debug("Barman tip for %s names unknown streets %r/%r", name, col, row)
+                        logging.debug("Barman tip for %s names unknown streets %r/%r", candidates[0][1], col, row)
                         continue
-                    if self._upsert_mover(cur, table, name, col, row):
-                        map_data_changed = True
-                    sig = (kind, name, f"{col}|{row}")
-                    if sig not in self._seen_buildings:
-                        self._seen_buildings.add(sig)
-                        pending_reports.append({"cls": kind, "name": name, "col": col, "row": row})
+                    table, name = self._pick_known_name(candidates, text)
+                    changed, report = self._apply_learned_mover(cur, kind, table, name, col, row)
+                    map_data_changed = map_data_changed or changed
+                    if report:
+                        pending_reports.append(report)
                     logging.info("Barman tip: %s %s at %s & %s", kind, name, col, row)
                 conn.commit()
         except sqlite3.Error as e:
@@ -8013,14 +8098,35 @@ class RBCCommunityMap(QMainWindow):
                 ).fetchone()
             if row is None or row[0] is None:
                 self._reporting_pref_was_unset = True
-                self.location_reporting_enabled = True  # provisional until the user chooses
+                # Nothing is sent until the user opts in at the first-run prompt.
+                self.location_reporting_enabled = False
             else:
                 self._reporting_pref_was_unset = False
                 self.location_reporting_enabled = bool(int(row[0]))
         except (sqlite3.Error, ValueError, TypeError) as e:
-            logging.warning(f"Could not read reporting preference; defaulting ON: {e}")
+            logging.warning(f"Could not read reporting preference; defaulting OFF: {e}")
             self._reporting_pref_was_unset = False
-            self.location_reporting_enabled = True
+            self.location_reporting_enabled = False
+
+    def on_reporting_action_toggled(self, checked: bool) -> None:
+        """Settings menu toggle: opting in requires agreeing to the privacy terms."""
+        if checked:
+            box = QMessageBox(self)
+            box.setWindowTitle("Contribute Discovered Locations")
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setText("Agree to share discovered locations?")
+            box.setInformativeText(REPORTING_CONSENT_TEXT)
+            agree = box.addButton("I Agree", QMessageBox.ButtonRole.AcceptRole)
+            box.addButton(QMessageBox.StandardButton.Cancel)
+            box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+            box.exec()
+            if box.clickedButton() is not agree:
+                # Not agreed: leave reporting off and un-tick the menu item.
+                self.reporting_action.blockSignals(True)
+                self.reporting_action.setChecked(False)
+                self.reporting_action.blockSignals(False)
+                return
+        self.toggle_location_reporting(checked)
 
     def toggle_location_reporting(self, enabled: bool) -> None:
         """Enable/disable sharing discovered locations with the bot; persist it.
@@ -8057,14 +8163,7 @@ class RBCCommunityMap(QMainWindow):
         box.setWindowTitle("Contribute Discovered Locations?")
         box.setIcon(QMessageBox.Icon.Question)
         box.setText("Help keep the community map current?")
-        box.setInformativeText(
-            "As you explore, this app can share the guild, shop, and building "
-            "locations you walk past with the map's update bot, so everyone's "
-            "map stays current between reveal cycles.\n\n"
-            "Only building names and coordinates are ever sent — never your "
-            "character, position, or coins. You can change this anytime under "
-            "Settings → “Contribute Discovered Locations”."
-        )
+        box.setInformativeText(REPORTING_CONSENT_TEXT)
         box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         box.setDefaultButton(QMessageBox.StandardButton.Yes)
         choice = box.exec()

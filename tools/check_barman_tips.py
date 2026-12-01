@@ -1,5 +1,5 @@
-"""Regression checks for learning shop/guild locations from barman tips (AUD-058)
-and from standing on a hidden guild (AUD-072)."""
+"""Regression checks for learning shop/guild locations from barman tips (AUD-058),
+from standing on a hidden guild (AUD-072), and for location-reporting consent."""
 
 from __future__ import annotations
 
@@ -18,10 +18,18 @@ from entry_point import main_path
 
 MAIN = main_path()
 TREE = ast.parse(MAIN.read_text(encoding="utf-8"))
-MODULE_NAMES = {"fold_quotes", "barman_tip_pattern", "canonical_street_label", "canonical_street_names_by_coordinate"}
-MODULE_CONSTANTS = {"_QUOTE_FOLDS", "BARMAN_TIP_TABLES", "CITY_LIMIT_ALIASES", "HIDDEN_GUILD_RE"}
-METHODS = ("_upsert_mover", "learn_locations_from_barman_tips", "learn_guild_from_arrival", "extract_coordinates_from_html")
+MODULE_NAMES = {
+    "fold_quotes", "strip_quotes", "barman_tip_pattern", "canonical_street_label",
+    "canonical_street_names_by_coordinate",
+}
+MODULE_CONSTANTS = {"_QUOTE_FOLDS", "BARMAN_TIP_TABLES", "CITY_LIMIT_ALIASES", "HIDDEN_GUILD_RE", "REPORTING_CONSENT_TEXT", "GUILD_NAMES"}
+METHODS = (
+    "_upsert_mover", "_known_mover_names", "_pick_known_name", "_apply_learned_mover",
+    "learn_locations_from_barman_tips", "learn_guild_from_arrival", "extract_coordinates_from_html",
+    "load_location_reporting_setting", "on_reporting_action_toggled",
+)
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "hidden_guild.html"
+CURLY_SCROLLS = "Scrolls ‘n’ Stuff"
 
 SHOP_TIP = "The closest shop to here is Checkers Pawn Shop, right by Vexation and 16th."
 SHOP_TIP_2 = (
@@ -34,22 +42,26 @@ GUILD_TIP = (
 )
 
 
-def _namespace(conn: sqlite3.Connection) -> dict:
+def _class_methods(*names: str) -> list[ast.FunctionDef]:
+    cls = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == "RBCCommunityMap")
+    methods = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in names]
+    assert len(methods) == len(names), f"missing methods: {set(names) - {m.name for m in methods}}"
+    return methods
+
+
+def _namespace(conn: sqlite3.Connection, connect=None) -> dict:
     nodes = [n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name in MODULE_NAMES]
     nodes += [
         n for n in TREE.body
         if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) and n.targets[0].id in MODULE_CONSTANTS
     ]
     assert len(nodes) == len(MODULE_NAMES) + len(MODULE_CONSTANTS), "barman tip helpers missing"
-    cls = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == "RBCCommunityMap")
-    methods = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in METHODS]
-    assert len(methods) == len(METHODS), "barman tip methods missing"
     namespace = {
-        "re": re, "logging": logging, "BeautifulSoup": BeautifulSoup, "DB_PATH": None,
-        "sqlite3": SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error),
+        "re": re, "logging": logging, "BeautifulSoup": BeautifulSoup, "DB_PATH": None, "QMessageBox": Mock(),
+        "sqlite3": SimpleNamespace(connect=connect or (lambda _: conn), Error=sqlite3.Error),
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MAIN), "exec"), namespace)
-    exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), namespace)
+    exec(compile(ast.Module(body=_class_methods(*METHODS), type_ignores=[]), str(MAIN), "exec"), namespace)
     return namespace
 
 
@@ -61,9 +73,11 @@ def _db() -> sqlite3.Connection:
         INSERT INTO shops (Name, `Column`, Row) VALUES
             ('Checkers Pawn Shop', 'NA', 'NA'),
             ('Scrolls R Us', 'Steel', '2nd'),
-            ('Scrolls ‘n’ Stuff', 'NA', 'NA');
+            ('Scrolls n Stuff', 'NA', 'NA'),
+            ('Hermans Scrolls', 'NA', 'NA');
         INSERT INTO guilds (Name, `Column`, Row) VALUES ('Travellers Guild 1', 'NA', 'NA'), ('Allurists Guild 1', 'NA', 'NA');
     """)
+    conn.execute("INSERT INTO shops (Name, `Column`, Row) VALUES (?, 'NA', 'NA')", (CURLY_SCROLLS,))
     return conn
 
 
@@ -86,22 +100,26 @@ def _locations(conn, table):
     return {name: (col, row) for name, col, row in conn.execute(f"SELECT Name, `Column`, Row FROM {table}")}
 
 
+def _tip(name: str, col: str, row: str) -> str:
+    return f"<p>The closest shop to here is {name}, right by {col} and {row}.</p>"
+
+
 def check_pattern() -> None:
     conn = _db()
-    pattern = _namespace(conn)["barman_tip_pattern"]
-    m = pattern("Checkers Pawn Shop").search(SHOP_TIP)
+    ns = _namespace(conn)
+    pattern, strip = ns["barman_tip_pattern"], ns["strip_quotes"]
+    m = pattern("Checkers Pawn Shop").search(strip(SHOP_TIP))
     assert (m["col"], m["row"]) == ("Vexation", "16th")
-    m = pattern("Travellers Guild 1").search(GUILD_TIP)
+    m = pattern("Travellers Guild 1").search(strip(GUILD_TIP))
     assert (m["col"], m["row"]) == ("Anguish", "71st"), "guild wording with 'today'"
-    m = pattern("Scrolls R Us").search(SHOP_TIP_2)
+    m = pattern("Scrolls R Us").search(strip(SHOP_TIP_2))
     assert (m["col"], m["row"]) == ("Umbrella", "27th"), "flavour sentence must not be captured"
     assert not pattern("Travellers Guild 1").search("Travellers Guild 10 is right next to Anguish and 71st today.")
 
 
 def check_learning() -> None:
     conn = _db()
-    ns = _namespace(conn)
-    window = _window(ns)
+    window = _window(_namespace(conn))
     html = f"<html><body><p>{SHOP_TIP}</p><p>{GUILD_TIP}</p><p>{SHOP_TIP_2}</p></body></html>"
     window.learn_locations_from_barman_tips(html)
     assert _locations(conn, "shops")["Checkers Pawn Shop"] == ("Vexation", "16th")
@@ -125,13 +143,13 @@ def check_safeguards() -> None:
     conn = _db()
     window = _window(_namespace(conn))
     before = (_locations(conn, "shops"), _locations(conn, "guilds"))
-    for text in (
-        "The closest shop to here is Imaginary Emporium, right by Vexation and 16th.",  # unknown name
-        "The closest shop to here is Checkers Pawn Shop, right by Nowhere and 16th.",   # unknown street
-        "The closest shop to here is Checkers Pawn Shop, right by 16th and Vexation.",  # swapped axes
-        "Nothing to see here.",
+    for html in (
+        _tip("Imaginary Emporium", "Vexation", "16th"),  # unknown name
+        _tip("Checkers Pawn Shop", "Nowhere", "16th"),   # unknown street
+        _tip("Checkers Pawn Shop", "16th", "Vexation"),  # swapped axes
+        "<p>Nothing to see here.</p>",
     ):
-        window.learn_locations_from_barman_tips(f"<p>{text}</p>")
+        window.learn_locations_from_barman_tips(html)
     assert (_locations(conn, "shops"), _locations(conn, "guilds")) == before
     window._flush_reports.assert_not_called()
 
@@ -139,12 +157,54 @@ def check_safeguards() -> None:
 def check_quotes_and_city_limits() -> None:
     conn = _db()
     window = _window(_namespace(conn))
-    window.learn_locations_from_barman_tips(
-        "<p>The closest shop to here is SCROLLS 'N' STUFF, right by Western City Limits and Northern City Limits.</p>"
+    window.learn_locations_from_barman_tips(_tip("SCROLLS 'N' STUFF", "Western City Limits", "Northern City Limits"))
+    assert _locations(conn, "shops")[CURLY_SCROLLS] == ("WCL", "NCL"), (
+        "the spelling with quotes matches, and city limits are stored canonically"
     )
-    assert _locations(conn, "shops")["Scrolls ‘n’ Stuff"] == ("WCL", "NCL"), (
-        "curly-quote DB names match straight quotes, and city limits are stored canonically"
+    assert _locations(conn, "shops")["Scrolls n Stuff"] == ("NA", "NA"), "only the spelling in the tip is updated"
+
+    # Catalog names drop apostrophes that the game prints.
+    window.learn_locations_from_barman_tips(_tip("Herman's Scrolls", "Umbrella", "27th"))
+    assert _locations(conn, "shops")["Hermans Scrolls"] == ("Umbrella", "27th")
+
+
+def check_seeded_guild_names_before_sync() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.executescript("""
+        CREATE TABLE shops (ID INTEGER PRIMARY KEY, Name TEXT UNIQUE, `Column` TEXT, Row TEXT);
+        CREATE TABLE guilds (ID INTEGER PRIMARY KEY, Name TEXT UNIQUE, `Column` TEXT, Row TEXT);
+    """)
+    ns = _namespace(conn)
+    names = ns["GUILD_NAMES"]
+    # Exact spellings used by the game and the location feed (not the Powers
+    # catalog's "Thievery Guild" or "Empaths Guild (ALL)").
+    assert len(names) == 15 and "Thieves Guild 2" in names and "Allurists Guild 1" in names
+    assert not any("Peacekeepers" in name for name in names)
+    init = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "initialize_database")
+    assert "GUILD_NAMES" in ast.unparse(init), "initialize_database must seed GUILD_NAMES"
+    conn.executemany("INSERT OR IGNORE INTO guilds (Name, `Column`, Row) VALUES (?, 'NA', 'NA')", [(n,) for n in names])
+
+    window = _window(ns)
+    window.learn_locations_from_barman_tips("<p>Pssst. Thieves Guild 2 is right next to Vexation and 16th today.</p>")
+    assert _locations(conn, "guilds")["Thieves Guild 2"] == ("Vexation", "16th"), (
+        "a seeded guild is learned before the first data sync"
     )
+
+
+def check_stale_replay() -> None:
+    conn = _db()
+    window = _window(_namespace(conn))
+    old = _tip("Checkers Pawn Shop", "Vexation", "16th")
+    new = _tip("Checkers Pawn Shop", "Umbrella", "27th")
+    window.learn_locations_from_barman_tips(old)
+    window.learn_locations_from_barman_tips(new)
+    window.learn_locations_from_barman_tips(old)  # Back to the older page
+    assert _locations(conn, "shops")["Checkers Pawn Shop"] == ("Umbrella", "27th"), "a replayed old tip must not win"
+
+    # Seeing the current location again re-applies it, e.g. after a data refresh cleared it.
+    conn.execute("UPDATE shops SET `Column` = 'NA', Row = 'NA' WHERE Name = 'Checkers Pawn Shop'")
+    window.learn_locations_from_barman_tips(new)
+    assert _locations(conn, "shops")["Checkers Pawn Shop"] == ("Umbrella", "27th")
 
 
 def check_hidden_guild_arrival() -> None:
@@ -173,13 +233,57 @@ def check_hidden_guild_arrival() -> None:
     assert _locations(conn, "guilds") == before
 
 
+def check_reporting_consent() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE settings (setting_name TEXT PRIMARY KEY, setting_value BLOB)")
+    ns = _namespace(conn)
+    text = ns["REPORTING_CONSENT_TEXT"]
+    assert "roughly where your character was" in text and "Nothing is sent unless you turn this on" in text
+
+    window = _window(ns)
+    window.load_location_reporting_setting()
+    assert window.location_reporting_enabled is False and window._reporting_pref_was_unset is True, (
+        "nothing is reported before the user opts in"
+    )
+    broken_ns = _namespace(conn, connect=Mock(side_effect=sqlite3.Error("unreadable")))
+    broken = _window(broken_ns)
+    broken.load_location_reporting_setting()
+    assert broken.location_reporting_enabled is False, "an unreadable preference must default to off"
+
+    # Opting in from Settings requires agreeing to the same terms.
+    for agreed in (True, False):
+        box = Mock()
+        agree_button = object()
+        box.addButton.side_effect = [agree_button, None]
+        box.clickedButton.return_value = agree_button if agreed else None
+        ns["QMessageBox"] = Mock(return_value=box)
+        window.toggle_location_reporting = Mock()
+        window.reporting_action = Mock()
+        window.on_reporting_action_toggled(True)
+        assert box.setInformativeText.call_args.args[0] == text
+        if agreed:
+            window.toggle_location_reporting.assert_called_once_with(True)
+        else:
+            window.toggle_location_reporting.assert_not_called()
+            window.reporting_action.setChecked.assert_called_once_with(False)
+
+    # Turning it off needs no agreement.
+    window.toggle_location_reporting = Mock()
+    ns["QMessageBox"] = Mock(side_effect=AssertionError("no dialog when opting out"))
+    window.on_reporting_action_toggled(False)
+    window.toggle_location_reporting.assert_called_once_with(False)
+
+
 def main() -> None:
     check_pattern()
     check_learning()
     check_safeguards()
     check_quotes_and_city_limits()
+    check_seeded_guild_names_before_sync()
+    check_stale_replay()
     check_hidden_guild_arrival()
-    print("barman-tip and guild-arrival checks passed")
+    check_reporting_consent()
+    print("barman-tip, guild-arrival and reporting-consent checks passed")
 
 
 if __name__ == "__main__":
