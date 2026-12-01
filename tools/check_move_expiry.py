@@ -5,7 +5,10 @@ from __future__ import annotations
 import ast
 import logging
 import sqlite3
+import tempfile
+import threading
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -206,6 +209,107 @@ def check_sync_takes_write_lock() -> None:
     assert lock < sync.index("SET `Column` = 'NA'"), "and before the reset"
 
 
+def check_sync_preserves_concurrent_sighting() -> None:
+    """Run the sync and an in-game sighting on two real connections at once.
+
+    The sync is paused just after it takes its write lock. A second connection
+    then saves a sighting, which must wait for the sync and land afterwards,
+    so it is neither read too early nor wiped by the reset.
+    """
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        db_path = str(Path(tmp) / "race.db")
+        setup = sqlite3.connect(db_path)
+        setup.executescript(f"""
+            CREATE TABLE shops (ID INTEGER PRIMARY KEY, Name TEXT UNIQUE, `Column` TEXT, Row TEXT,
+                                next_update TEXT, last_scraped TEXT, learned_at TEXT);
+            CREATE TABLE guilds (ID INTEGER PRIMARY KEY, Name TEXT UNIQUE, `Column` TEXT, Row TEXT,
+                                 next_update TEXT, last_scraped TEXT, learned_at TEXT);
+            CREATE TABLE settings (setting_name TEXT PRIMARY KEY, setting_value TEXT);
+            INSERT INTO shops (Name, `Column`, Row, next_update) VALUES ('Raced Shop', 'Vexation', '16th', '{MOVE}');
+        """)
+        setup.commit()
+        setup.close()
+
+        locked, proceed = threading.Event(), threading.Event()
+
+        class PausingCursor:
+            def __init__(self, cursor):
+                self._cursor = cursor
+
+            def execute(self, sql, *args):
+                self._cursor.execute(sql, *args)
+                if sql.strip() == "BEGIN IMMEDIATE":
+                    locked.set()
+                    assert proceed.wait(10), "test timed out"
+                return self
+
+            def __getattr__(self, name):
+                return getattr(self._cursor, name)
+
+        class PausingConnection:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                result = self._conn.__exit__(*exc)
+                self._conn.close()
+                return result
+
+            def cursor(self):
+                return PausingCursor(self._conn.cursor())
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+        ns = _namespace(DB_PATH=db_path)
+        ns["sqlite3"] = SimpleNamespace(connect=lambda path: PausingConnection(sqlite3.connect(path)), Error=sqlite3.Error)
+        exec(compile(ast.Module(body=[_class_method("update_database_with_json")], type_ignores=[]), str(MAIN), "exec"), ns)
+        snapshot = {
+            "last_updated": "2026-12-02 03:50:00 UTC",
+            "shops_next_update": "2026-12-02 09:40:00",
+            "guilds_next_update": "2026-12-06 00:00:00",
+            "shops": {"a": {"display": "Raced Shop", "column": "Cobalt", "row": "28th"}},
+            "guilds": {},
+        }
+        errors = []
+
+        def run_sync():
+            try:
+                ns["update_database_with_json"](SimpleNamespace(), snapshot)
+            except Exception as e:  # surfaced by the assertions below
+                errors.append(e)
+
+        def save_sighting():  # what _upsert_mover does from the UI thread
+            try:
+                with sqlite3.connect(db_path, timeout=10) as conn:
+                    conn.execute(
+                        "UPDATE shops SET `Column` = 'Anguish', Row = '71st', learned_at = ? WHERE Name = 'Raced Shop'",
+                        (AFTER,),
+                    )
+            except Exception as e:
+                errors.append(e)
+
+        sync = threading.Thread(target=run_sync)
+        sync.start()
+        assert locked.wait(10), "the sync must take its write lock before reading sightings"
+        sighting = threading.Thread(target=save_sighting)
+        sighting.start()
+        sighting.join(0.5)
+        assert sighting.is_alive(), "a sighting must wait while the sync holds the lock"
+        proceed.set()
+        sync.join(10)
+        sighting.join(10)
+        assert not errors, errors
+
+        check = sqlite3.connect(db_path)
+        (col, row), = check.execute("SELECT `Column`, Row FROM shops WHERE Name = 'Raced Shop'").fetchall()
+        check.close()
+        assert (col, row) == ("Anguish", "71st"), "the concurrent sighting lands after the sync and survives"
+
+
 class _Button:
     def __init__(self, **props):
         self.props, self.enabled = dict(props), True
@@ -268,6 +372,7 @@ def main() -> None:
     check_sync_keeps_newer_learned_locations()
     check_timer_and_refresh()
     check_sync_takes_write_lock()
+    check_sync_preserves_concurrent_sighting()
     check_power_reference_uses_current_location()
     check_wiring()
     print("move-expiry checks passed")
