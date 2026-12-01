@@ -1184,3 +1184,5 @@ were never released separately; their changes ship here as 1.0.5.
 - Pocket coins: a balance shown on the page is no longer adjusted again by
   a theft, gift, find, deposit or withdrawal on the same page, and minimap
   zoom or Back/Forward no longer apply the same coin event twice.
+- Every coin event line on a page now counts: if you were robbed (or given
+  coins) several times while idle, each one is applied, not just the first.

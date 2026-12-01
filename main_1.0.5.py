@@ -6169,9 +6169,10 @@ class RBCCommunityMap(QMainWindow):
             # In "<name> gave you N coins" and "<name> stole N coins from you"
             # the first group is the vampire's name; the amount is group 2.
             amount_group = {'given_coins': 2, 'getting_robbed': 2}
+            # Every event line counts: an idle player can be robbed (or given
+            # coins) several times before the next page, which lists each one.
             for action, pattern in actions.items():
-                match = re.search(pattern, html)
-                if match:
+                for match in re.finditer(pattern, html):
                     coin_count = int(match.group(amount_group.get(action, 1)))
                     if action == 'getting_robbed':
                         vamp_name = match.group(1)
@@ -6180,7 +6181,6 @@ class RBCCommunityMap(QMainWindow):
                     else:
                         pocket_events.append(("UPDATE coins SET pocket = pocket + ? WHERE character_id = ?", (coin_count, character_id)))
                         logging.info(f"Gained {coin_count} coins from {action}.")
-                    break
 
             if pocket_match or transit_match:
                 pocket_events = []  # the page's own balance already includes them

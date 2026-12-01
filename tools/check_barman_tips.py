@@ -327,6 +327,17 @@ def check_theft_message_and_coin_isolation() -> None:
     ns["extract_coins_from_html"](window, "<p>Bob gave you 10 coins.</p>")
     assert conn.execute("SELECT pocket FROM coins").fetchone() == (98,)
 
+    # Idle and robbed several times: every rob line on the page counts,
+    # including a repeat by the same vampire.
+    conn.execute("UPDATE coins SET pocket = 100")
+    ns["extract_coins_from_html"](
+        window,
+        "<p>Alice stole 5 coins from you.</p><p>Map Thrall 1 stole 7 coins from you.</p>"
+        "<p>Alice stole 5 coins from you.</p><p>Bob gave you 2 coins.</p>",
+    )
+    assert conn.execute("SELECT pocket FROM coins").fetchone() == (85,), "all rob lines (and the gift) count"
+    conn.execute("UPDATE coins SET pocket = 98")
+
     # A pocket balance shown on the page wins; the theft is already in it.
     ns["extract_coins_from_html"](window, "<p>Alice stole 5 coins from you.</p><p>You have 93 coins.</p>")
     assert conn.execute("SELECT pocket FROM coins").fetchone() == (93,), "no double count"
