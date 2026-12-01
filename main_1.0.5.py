@@ -2242,6 +2242,81 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
             conn.rollback()
             raise
 
+# -----------------------
+# CSS Profiles
+# -----------------------
+
+CSS_DIR = APP_DIR / "css"
+CSS_PROFILE_FILE_PREFIX = "css_profile_file:"
+CSS_SEEDED_PREFIX = "css_seeded:"
+# Bundled themes offered as available (not active) profiles. Each maps to a
+# bare filename inside CSS_DIR and is read from disk, so updates to the shipped
+# file reach users who have not edited the theme.
+PACKAGED_CSS_PROFILES = {"Fern": "fern.css"}
+
+
+def read_packaged_css(filename: object) -> str | None:
+    """Read a bundled theme from CSS_DIR, or return None (logged) if unusable."""
+    name = str(filename or "").strip()
+    if not name or name in {".", ".."} or "/" in name or "\\" in name or Path(name).name != name:
+        logging.warning("Ignoring CSS profile file %r: only bare filenames inside the css folder are allowed", name)
+        return None
+    try:
+        return (CSS_DIR / name).read_text(encoding="utf-8")
+    except OSError as e:
+        logging.warning("CSS profile file %s is unavailable (%s); falling back to stored rules", name, e)
+        return None
+
+
+def css_profile_file(conn: sqlite3.Connection, profile: str) -> str | None:
+    """Return the bundled filename a profile points to, if any."""
+    row = conn.execute(
+        "SELECT setting_value FROM settings WHERE setting_name = ?",
+        (CSS_PROFILE_FILE_PREFIX + profile,),
+    ).fetchone()
+    return str(row[0]) if row and row[0] else None
+
+
+def resolve_css_profile(conn: sqlite3.Connection, profile: str) -> str:
+    """Return a profile's CSS: its bundled file if mapped and readable, else its stored rules.
+
+    Stored rules are read in insertion order (``ORDER BY rowid``) so ``@import``
+    statements and later overrides keep their original position (AUD-056).
+    """
+    filename = css_profile_file(conn, profile)
+    if filename:
+        css = read_packaged_css(filename)
+        if css is not None:
+            return css
+    rules = conn.execute(
+        "SELECT element, value FROM custom_css WHERE profile_name = ? ORDER BY rowid",
+        (profile,),
+    ).fetchall()
+    return "\n".join(f"{element} {{ {value} }}" for element, value in rules)
+
+
+def seed_packaged_css_profiles(conn: sqlite3.Connection) -> None:
+    """Offer bundled themes once each, without activating or overwriting anything.
+
+    An existing profile with the same name is left alone, and a seeded theme the
+    user later deletes is not recreated.
+    """
+    for profile, filename in PACKAGED_CSS_PROFILES.items():
+        marker = CSS_SEEDED_PREFIX + profile
+        if conn.execute("SELECT 1 FROM settings WHERE setting_name = ?", (marker,)).fetchone():
+            continue
+        if not (CSS_DIR / filename).is_file():
+            continue  # Try again on a later launch if the file ships then.
+        exists = conn.execute("SELECT 1 FROM css_profiles WHERE profile_name = ?", (profile,)).fetchone()
+        if not exists:
+            conn.execute("INSERT INTO css_profiles (profile_name) VALUES (?)", (profile,))
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (setting_name, setting_value) VALUES (?, ?)",
+                (CSS_PROFILE_FILE_PREFIX + profile, filename),
+            )
+        conn.execute("INSERT OR REPLACE INTO settings (setting_name, setting_value) VALUES (?, '1')", (marker,))
+
+
 def initialize_database(db_path: str = DB_PATH) -> bool:
     """
     Initialize the SQLite database with the required schema and data.
@@ -2262,6 +2337,7 @@ def initialize_database(db_path: str = DB_PATH) -> bool:
             # shops/guilds drops any indexes created beforehand.
             ensure_location_indexes(conn)
             insert_initial_data(conn)                 # THEN populate defaults
+            seed_packaged_css_profiles(conn)
             conn.execute(
                 """
                 INSERT OR IGNORE INTO shops (Name, `Column`, Row)
@@ -3416,8 +3492,7 @@ class RBCCommunityMap(QMainWindow):
                 cursor.execute("SELECT setting_value FROM settings WHERE setting_name = 'css_profile'")
                 result = cursor.fetchone()
                 profile = result[0] if result else "Default"
-                cursor.execute("SELECT element, value FROM custom_css WHERE profile_name = ?", (profile,))
-                return "\n".join(f"{elem} {{ {val} }}" for elem, val in cursor.fetchall())
+                return resolve_css_profile(conn, profile)
         except sqlite3.Error as e:
             logging.error(f"Failed to load CSS: {e}")
             return ""
@@ -5567,25 +5642,21 @@ class RBCCommunityMap(QMainWindow):
         if css is None:
             try:
                 with sqlite3.connect(DB_PATH) as conn:
-                    cursor = conn.cursor()
-                    cursor.execute("SELECT element, value FROM custom_css WHERE profile_name = ?",
-                                   (self.current_css_profile,))
-                    css_rules = cursor.fetchall()
+                    css = resolve_css_profile(conn, self.current_css_profile)
             except sqlite3.Error as e:
                 logging.error(f"Failed to load CSS rules for profile '{self.current_css_profile}': {e}")
                 return
 
-            if not css_rules:
+            if not css:
                 logging.warning(f"No CSS rules found for profile '{self.current_css_profile}'")
                 return
 
-            css = "\n".join(f"{element} {{{value}}}" for element, value in css_rules)
-
-        # Inject the CSS into the web page
+        # Inject the CSS as a JSON string literal: backticks, ${...} and
+        # backslashes in a theme must not break or execute as page script.
         script = f"""
             var style = document.createElement('style');
             style.type = 'text/css';
-            style.innerHTML = `{css}`;
+            style.textContent = {json.dumps(css)};
             document.head.appendChild(style);
         """
         self.website_frame.page().runJavaScript(script)
@@ -8448,29 +8519,38 @@ class CSSCustomizationDialog(QDialog):
         try:
             with sqlite3.connect(DB_PATH) as conn:
                 cur = conn.cursor()
+                unchanged = css == (self._original_css or "").strip()
+                if unchanged and css_profile_file(conn, self.current_profile):
+                    # Applying a bundled theme as-is keeps it pointing at the
+                    # shipped file, so later app updates to that file apply.
+                    css = resolve_css_profile(conn, self.current_profile)
+                else:
+                    # An edited bundled theme becomes an ordinary stored profile.
+                    cur.execute(
+                        "DELETE FROM settings WHERE setting_name = ?",
+                        (CSS_PROFILE_FILE_PREFIX + self.current_profile,),
+                    )
+                    cur.execute(
+                        "DELETE FROM custom_css WHERE profile_name = ?",
+                        (self.current_profile,),
+                    )
 
-                # Clear existing rules
-                cur.execute(
-                    "DELETE FROM custom_css WHERE profile_name = ?",
-                    (self.current_profile,),
-                )
+                    rules = re.findall(
+                        r"([^{]+){([^}]+)}",
+                        css,
+                        re.DOTALL,
+                    )
 
-                rules = re.findall(
-                    r"([^{]+){([^}]+)}",
-                    css,
-                    re.DOTALL,
-                )
-
-                cur.executemany(
-                    """
-                    INSERT INTO custom_css (profile_name, element, value)
-                    VALUES (?, ?, ?)
-                    """,
-                    [
-                        (self.current_profile, sel.strip(), body.strip())
-                        for sel, body in rules
-                    ],
-                )
+                    cur.executemany(
+                        """
+                        INSERT INTO custom_css (profile_name, element, value)
+                        VALUES (?, ?, ?)
+                        """,
+                        [
+                            (self.current_profile, sel.strip(), body.strip())
+                            for sel, body in rules
+                        ],
+                    )
 
                 cur.execute(
                     """
@@ -8593,6 +8673,12 @@ class CSSCustomizationDialog(QDialog):
                     "DELETE FROM custom_css WHERE profile_name = ?",
                     (profile,),
                 )
+                # Drop any bundled-file mapping. The seeded marker stays, so a
+                # deleted bundled theme is not recreated on the next launch.
+                cur.execute(
+                    "DELETE FROM settings WHERE setting_name = ?",
+                    (CSS_PROFILE_FILE_PREFIX + profile,),
+                )
                 conn.commit()
             self._load_profiles()
             self.profile_dropdown.setCurrentText("Default")
@@ -8608,15 +8694,7 @@ class CSSCustomizationDialog(QDialog):
     def _load_css_from_db(self, profile: str) -> str:
         try:
             with sqlite3.connect(DB_PATH) as conn:
-                cur = conn.cursor()
-                cur.execute(
-                    "SELECT element, value FROM custom_css WHERE profile_name = ?",
-                    (profile,),
-                )
-                return "\n".join(
-                    f"{sel} {{ {val} }}"
-                    for sel, val in cur.fetchall()
-                )
+                return resolve_css_profile(conn, profile)
         except sqlite3.Error:
             return ""
 
