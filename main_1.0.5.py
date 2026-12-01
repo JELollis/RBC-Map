@@ -5290,12 +5290,13 @@ class RBCCommunityMap(QMainWindow):
                 self.pending_character_id_for_map = character_id
                 self._queue_password_login(name)
                 self.destination = None
-                self.update_minimap()
 
                 logging.debug(f"New character '{name}' added and selected. Logging out current user...")
 
                 # 🚪 Force logout and prepare for JS login
                 self.website_frame.setUrl(QUrl('https://quiz.ravenblack.net/blood.pl?action=logout'))
+                # Redraw after starting logout so a redraw failure cannot strand the old session.
+                self.update_minimap()
 
                 # The load-finished handler retries until the login form is ready.
 
@@ -5522,7 +5523,8 @@ class RBCCommunityMap(QMainWindow):
         self.selected_route_label = None
         self.manual_route_selection = False
         self.save_to_recent_destinations(character_id, *coords)
-        self.load_last_destination_for_character(character_id)
+        # Show the committed coordinates; a failed reread must not leave the old route.
+        self.destination = tuple(coords)
         self.update_minimap()
         logging.info("Set destination for character %s to %s", character_id, coords)
 
