@@ -3665,24 +3665,28 @@ class RBCCommunityMap(QMainWindow):
                 conn.commit()
                 upcoming = next_move_time(conn, now)
         except sqlite3.Error as e:
-            # e.g. the database stayed locked: try again in a minute rather
-            # than leaving the single-shot timer unarmed.
+            # e.g. the database stayed locked. The clear may already have been
+            # committed, so the map reload is owed too; try again shortly
+            # rather than leaving the single-shot timer unarmed.
             logging.warning(f"Move-time expiry skipped; retrying shortly: {e}")
+            self._move_expiry_refresh_owed = True
             self._schedule_move_expiry(None, retry=True)
             return
         if cleared:
             logging.info("Shops/guilds moved; cleared their old locations")
         # Reload the map after a clear, or if an earlier reload failed, so the
         # in-memory map (used by Power Reference) never keeps cleared spots.
+        # The reload stays owed until one actually succeeds.
         if cleared or getattr(self, "_move_expiry_refresh_owed", False):
             try:
-                self.refresh_map_data_from_db()
-                self._move_expiry_refresh_owed = False
+                reloaded = self.refresh_map_data_from_db() is not False
             except Exception as e:
-                self._move_expiry_refresh_owed = True
-                logging.warning(f"Map refresh after move-time expiry failed; will retry: {e}")
-        retry = getattr(self, "_move_expiry_refresh_owed", False)
-        self._schedule_move_expiry(upcoming, retry=retry)
+                logging.warning(f"Map refresh after move-time expiry failed: {e}")
+                reloaded = False
+            self._move_expiry_refresh_owed = not reloaded
+            if not reloaded:
+                logging.warning("Map still shows cleared locations; retrying the reload shortly")
+        self._schedule_move_expiry(upcoming, retry=self._move_expiry_refresh_owed)
 
     def _schedule_move_expiry(self, upcoming: str | None, retry: bool = False) -> None:
         """Fire expire_moved_locations_now just after the next move time.
@@ -3696,21 +3700,21 @@ class RBCCommunityMap(QMainWindow):
             timer.setSingleShot(True)
             timer.timeout.connect(self.expire_moved_locations_now)
         timer.stop()
-        if retry:
-            timer.start(MOVE_EXPIRY_RECHECK_MS)
+        delay_ms = None
+        if upcoming:
+            try:
+                move_at = datetime.strptime(upcoming, MOVE_TIME_FORMAT).replace(tzinfo=timezone.utc)
+                delay_ms = int((move_at - datetime.now(timezone.utc)).total_seconds() * 1000) + 1000
+            except ValueError:
+                logging.warning("Unreadable move time %r; expiry timer not set", upcoming)
+        if delay_ms is None and not retry:
             return
-        if not upcoming:
-            return
-        try:
-            move_at = datetime.strptime(upcoming, MOVE_TIME_FORMAT).replace(tzinfo=timezone.utc)
-        except ValueError:
-            logging.warning("Unreadable move time %r; expiry timer not set", upcoming)
-            return
-        delay_ms = int((move_at - datetime.now(timezone.utc)).total_seconds() * 1000) + 1000
         # Qt timers count awake time only (a sleeping laptop pauses them), so
         # re-check the wall clock at least every minute rather than waiting the
-        # whole interval; each check re-arms the timer.
-        timer.start(max(1000, min(delay_ms, MOVE_EXPIRY_RECHECK_MS)))
+        # whole interval; each check re-arms the timer. A retry waits at most a
+        # minute, or less if a move is due sooner.
+        wait = MOVE_EXPIRY_RECHECK_MS if delay_ms is None else min(delay_ms, MOVE_EXPIRY_RECHECK_MS)
+        timer.start(max(1000, wait))
 
     def _on_startup_update_finished(self, ok: bool, msg: str):
         # Refresh any UI that depends on DB state (no heavy work here)
@@ -8268,13 +8272,16 @@ class RBCCommunityMap(QMainWindow):
             logging.info("Merged %d crowdsourced building(s) from community data", inserted)
         return inserted
 
-    def refresh_map_data_from_db(self) -> None:
+    def refresh_map_data_from_db(self) -> bool:
         """Reload building/coordinate mappings from the DB and redraw the map.
 
         Run on the UI thread after an update writes new rows (locations and/or
         community buildings). Reuses :func:`load_data` in map-only mode so an
         in-session refresh does not read credentials or disturb the active
         character or destination.
+
+        Returns False if the database could not be read, in which case the
+        in-memory map still holds its previous data.
         """
         try:
             (
@@ -8297,12 +8304,13 @@ class RBCCommunityMap(QMainWindow):
             self.apply_minimap_colors_from_css(textures=False)
         except sqlite3.Error as e:
             logging.warning(f"Could not reload map data from DB: {e}")
-            return
+            return False
         try:
             if self.character_x is not None and self.character_y is not None:
                 self.update_minimap()
         except Exception as e:
             logging.debug(f"Minimap redraw after refresh skipped: {e}")
+        return True
 
     def get_locations_last_updated(self) -> str | None:
         """Return the server ``last_updated`` value stored at our last write.

@@ -206,15 +206,32 @@ def check_timer_and_refresh() -> None:
     ns["expire_moved_locations_now"](window)
     assert timers[0].started == 60_000, "a failed expiry check retries in a minute"
 
-    # A failed map reload is retried on the next pass even if nothing new is cleared.
+    assert window._move_expiry_refresh_owed is True, "after a DB error the clear may have committed"
+
+    # The real map reload swallows database errors; it must report the failure
+    # so the reload stays owed and is retried, even if nothing new is cleared.
     conn2 = _db()
     ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn2, Error=sqlite3.Error)
-    window.refresh_map_data_from_db = Mock(side_effect=[RuntimeError("reload failed"), None])
-    ns["expire_moved_locations_now"](window)  # clears, reload fails
-    assert window._move_expiry_refresh_owed is True and timers[0].started == 60_000
-    ns["expire_moved_locations_now"](window)  # nothing new to clear, reload owed
-    assert window.refresh_map_data_from_db.call_count == 2, "the owed reload is retried"
-    assert window._move_expiry_refresh_owed is False
+    window._move_expiry_refresh_owed = False
+    reads = Mock(side_effect=[sqlite3.OperationalError("database is locked"), (None,) * 14])
+    refresh_ns = dict(ns, load_data=reads)
+    exec(compile(ast.Module(body=[_class_method("refresh_map_data_from_db")], type_ignores=[]), str(MAIN), "exec"),
+         refresh_ns)
+    window.apply_minimap_colors_from_css = Mock()
+    window.update_minimap = Mock()
+    window.character_x = window.character_y = None
+    window.refresh_map_data_from_db = lambda: refresh_ns["refresh_map_data_from_db"](window)
+    ns["expire_moved_locations_now"](window)  # clears; the real reload hits a locked DB
+    assert window._move_expiry_refresh_owed is True, "a failed reload stays owed"
+    assert timers[0].started <= 60_000
+    ns["expire_moved_locations_now"](window)  # nothing new to clear; the owed reload runs
+    assert reads.call_count == 2, "the owed reload is retried"
+    assert window._move_expiry_refresh_owed is False, "only a successful reload clears the debt"
+
+    # A retry waits less than a minute when a move is due sooner.
+    soon = (datetime.now(timezone.utc) + timedelta(seconds=20)).strftime("%Y-%m-%d %H:%M:%S")
+    ns["_schedule_move_expiry"](window, soon, retry=True)
+    assert timers[0].started <= 22_000, timers[0].started
 
 
 def check_sync_takes_write_lock() -> None:
