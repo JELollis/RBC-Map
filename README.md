@@ -138,22 +138,21 @@ checksum-writing PowerShell lines and checks the bytes they produce. It uses
 either, the byte test is skipped locally and the remaining checks still run;
 in CI it is required, and GitHub-hosted runners include `pwsh`.
 
-## Code signing policy
+## Code signing
 
-Windows release artifacts may use the SignPath Foundation open-source signing
-program. **Free code signing provided by SignPath.io, certificate by SignPath
-Foundation.** Until acceptance is confirmed, Windows and macOS artifacts are
-unsigned and their release notes document the SmartScreen or Gatekeeper steps.
+Windows builds made by the release workflow after version 1.0.5 are signed with
+Azure Artifact Signing: both the application and the NSIS installer carry a
+timestamped signature, which the workflow verifies before publishing. Installers
+published before signing was added may be unsigned, so Windows SmartScreen can
+warn when you run one. See
+[`tools/packaging/README.md`](tools/packaging/README.md) for the setup. macOS
+builds are currently unsigned, so Gatekeeper may warn the first time you open
+one; the release notes explain how to continue.
 
-- Committers and reviewers: authorized RBC-Map GitHub collaborators, with
-  changes reviewed through pull requests.
-- Approver: Jonathan Lollis (`JELollis`), the repository owner, approves each
-  signing request and release artifact.
-- Privacy: apart from loading the RavenBlack game website and downloading
-  public map data from the community update service, the program does not
-  transfer information to other networked systems unless the user enables
-  **Contribute Discovered Locations**. That feature is opt-in and disclosed
-  below.
+Apart from loading the RavenBlack game website and downloading public map data
+from the community update service, the program does not transfer information to
+other networked systems unless you enable **Contribute Discovered Locations**.
+That feature is opt-in and described below.
 
 ## Data and privacy
 
