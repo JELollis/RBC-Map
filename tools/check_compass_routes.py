@@ -103,7 +103,7 @@ def update_minimap_recalculates_compass_when_destination_set():
     refreshes.clear()
     app.destination = None
     namespace["update_minimap"](app)
-    assert refreshes == [], "no destination means no compass recalculation"
+    assert refreshes == [True], "a missing destination must clear compass state before drawing"
 
 
 if __name__ == "__main__":

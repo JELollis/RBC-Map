@@ -6,8 +6,11 @@ import ast
 import json
 import logging
 import shutil
+import sqlite3
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -136,6 +139,52 @@ def check_pending_map_state_initialized(tree: ast.Module) -> None:
     assert "pending_character_id_for_map" in assigned
 
 
+def check_new_character_clears_route(tree: ast.Module) -> None:
+    db = sqlite3.connect(":memory:")
+    db.executescript("""
+        CREATE TABLE characters (id INTEGER PRIMARY KEY, name, password);
+        CREATE TABLE coins (character_id, pocket, bank);
+        CREATE TABLE destinations (character_id, col, row);
+        INSERT INTO characters VALUES (1, 'Existing', NULL);
+        INSERT INTO destinations VALUES (1, 135, 109);
+    """)
+    dialog = Mock()
+    dialog.exec.return_value = True
+    dialog.name_edit.text.return_value = "New Character"
+    dialog.password_edit.text.return_value = "fixture"
+    namespace = dict(
+        logging=logging, sqlite3=SimpleNamespace(connect=lambda _: db, Error=sqlite3.Error),
+        DB_PATH=None, SQLITE_CREDENTIAL_STORAGE=False, CharacterDialog=Mock(return_value=dialog),
+        store_character_secret=Mock(), QListWidgetItem=Mock(), Qt=Mock(), QUrl=str,
+    )
+    names = ("add_new_character", "update_minimap", "refresh_compass_state")
+    methods = [class_method(tree, name) for name in names]
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), namespace)
+    window = type("Window", (), {name: namespace[name] for name in names})()
+    window.destination, window.selected_route_path = (135, 109), [(134, 108), (135, 109)]
+    window.characters, window.character_list = [], Mock()
+    window.character_list.count.return_value = 2
+    window.save_last_active_character, window._queue_password_login = Mock(), Mock()
+    window.website_frame, window.ap_direction_label = Mock(), Mock()
+    window.is_updating_minimap = False
+    window.compass_overlay = Mock()
+    window.compass_overlay.isVisible.side_effect = lambda: not window.compass_overlay.close.called
+    window.show_compass_overlay, window.update_info_frame = Mock(), Mock()
+
+    def draw_minimap():
+        assert window.selected_route_path is None
+        window.compass_overlay.close.assert_called_once()
+
+    window.draw_minimap = Mock(side_effect=draw_minimap)
+    window.add_new_character()
+    assert window.destination is None and window.pending_character_id_for_map == 2
+    window._queue_password_login.assert_called_once_with("New Character")
+    window.draw_minimap.assert_called_once()
+    window.show_compass_overlay.assert_not_called()
+    assert db.execute("SELECT * FROM destinations").fetchall() == [(1, 135, 109)]
+    db.close()
+
+
 def main() -> int:
     tree = ast.parse(MAIN.read_text(encoding="utf-8"))
     check_rejected_cookie_queues_password(tree)
@@ -144,6 +193,7 @@ def main() -> int:
     check_login_detector_matches_injector(tree)
     check_login_finder_behavior(tree)
     check_pending_map_state_initialized(tree)
+    check_new_character_clears_route(tree)
     print("auto-login checks passed")
     return 0
 

@@ -812,9 +812,6 @@ if TYPE_CHECKING:
         columns: dict[str, int]
         rows: dict[str, int]
         guilds_coordinates: dict[str, tuple[int | None, int | None]]
-        column_start: int
-        row_start: int
-        zoom_level: int
 
         def apply_custom_css(self, css: str) -> None: ...
         def calculate_ap_cost(self, start, end) -> int: ...
@@ -2468,7 +2465,7 @@ def load_data(load_session: bool = True) -> tuple:
                             SELECT col, row
                             FROM destinations
                             WHERE character_id = ?
-                            ORDER BY timestamp DESC
+                            ORDER BY timestamp DESC, id DESC
                             LIMIT 1
                             """,
                             (character_id,),
@@ -5031,7 +5028,7 @@ class RBCCommunityMap(QMainWindow):
         self.pending_character_id_for_map = character_id
         self._queue_password_login(character_name)
         self.save_last_active_character(character_id)
-        self.load_last_destination_for_character(character_id)
+        self.destination = coords
         self.update_minimap()
 
         # Inject cookie and trigger page reload
@@ -5535,7 +5532,7 @@ class RBCCommunityMap(QMainWindow):
             with sqlite3.connect(DB_PATH) as conn:
                 cursor = conn.cursor()
                 cursor.execute(
-                    "SELECT col, row FROM destinations WHERE character_id = ? ORDER BY timestamp DESC LIMIT 1",
+                    "SELECT col, row FROM destinations WHERE character_id = ? ORDER BY timestamp DESC, id DESC LIMIT 1",
                     (character_id,)
                 )
                 result = cursor.fetchone()
@@ -5662,6 +5659,8 @@ class RBCCommunityMap(QMainWindow):
             self.selected_route_description = None
             self.selected_route_path = None
             self.manual_route_selection = False
+            if hasattr(self, "compass_overlay") and self.compass_overlay.isVisible():
+                self.compass_overlay.close()
             return
 
         direct_route, transit_route = self.get_compass_routes()
@@ -6760,8 +6759,7 @@ class RBCCommunityMap(QMainWindow):
 
             # Recalculate automatic routes as the player moves or learned
             # locations change. Manual overlay selections remain sticky.
-            if self.destination:
-                self.refresh_compass_state()
+            self.refresh_compass_state()
 
             self.draw_minimap()
             self.update_info_frame()
@@ -6876,7 +6874,10 @@ class RBCCommunityMap(QMainWindow):
         """Retrieve the latest destination for the selected character."""
         with sqlite3.connect(DB_PATH) as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT col, row FROM destinations WHERE character_id = ? ORDER BY timestamp DESC LIMIT 1", (character_id,))
+            cursor.execute(
+                "SELECT col, row FROM destinations WHERE character_id = ? ORDER BY timestamp DESC, id DESC LIMIT 1",
+                (character_id,),
+            )
             result = cursor.fetchone()
             return (result[0], result[1]) if result else None
 
@@ -10161,19 +10162,27 @@ class PowersDialog(QDialog):
             self.set_destination_button.setEnabled(False)
 
     def _enable_nearest_peacekeeper_mission(self) -> None:
-        missions = [
-            (name, (col, row))
+        missions = {
+            name: (col, row)
             for name, (col, row) in self.parent.guilds_coordinates.items()
             if name.startswith("Peacekeepers Mission ") and col is not None and row is not None
-        ]
+        }
         if not missions:
+            # Keep Battle Cloak usable before the first guild feed refresh.
+            for number, (street, avenue) in enumerate(
+                (("Emerald", "67th"), ("Unicorn", "33rd"), ("Emerald", "33rd")), start=1
+            ):
+                col, row = self.parent.columns.get(street), self.parent.rows.get(avenue)
+                if col is not None and row is not None:
+                    missions[f"Peacekeepers Mission {number}"] = (col + 1, row + 1)
+
+        if not missions or self.character_x is None or self.character_y is None:
             self.set_destination_button.setEnabled(False)
             return
 
-        offset = self.parent.zoom_level // 2
-        current = (self.parent.column_start + offset, self.parent.row_start + offset)
-        name, coords = min(missions, key=lambda mission: self.parent.calculate_ap_cost(current, mission[1]))
-        self._configure_destination_button(name, *coords)
+        current = (self.character_x + 1, self.character_y + 1)
+        name = min(missions, key=lambda mission: self.parent.calculate_ap_cost(current, missions[mission]))
+        self._configure_destination_button(name, *missions[name])
 
     def _configure_destination_button(
             self,
