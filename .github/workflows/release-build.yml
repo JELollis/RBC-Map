@@ -17,7 +17,28 @@ env:
 jobs:
   windows:
     runs-on: windows-latest
+    environment: windows-release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      WINDOWS_APP: build/windows/main_1.0.5.dist/RBC Community Map.exe
     steps:
+      - name: Check Windows signing configuration
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+        run: |
+          $missing = @(
+            'AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID',
+            'AZURE_SIGNING_ENDPOINT', 'AZURE_SIGNING_ACCOUNT', 'AZURE_SIGNING_PROFILE'
+          ) | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) }
+          if ($missing) { throw "Configure windows-release environment settings: $($missing -join ', ')" }
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -70,9 +91,25 @@ jobs:
           $negProcess = Start-Process -FilePath $exe -ArgumentList "--self-check-gui=negative" -PassThru
           if (-not $negProcess.WaitForExit(60000)) { Stop-Process -Id $negProcess.Id -Force; throw "Negative render self-check timed out" }
           if ($negProcess.ExitCode -ne 0) { throw "Negative render self-check failed ($($negProcess.ExitCode))" }
+      - name: Azure login
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign Windows application
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}/${{ env.WINDOWS_APP }}
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
       - name: Install NSIS
         run: choco install nsis --yes --no-progress
-      - name: Build unsigned NSIS installer
+      - name: Build NSIS installer
         shell: pwsh
         run: |
           $makensisPath = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
@@ -82,6 +119,27 @@ jobs:
           if (-not $makensisPath) { throw "NSIS compiler not found after installation" }
           & $makensisPath /DVERSION=${{ env.RELEASE_VERSION }} /DDIST="${{ github.workspace }}\build\windows\main_1.0.5.dist" "tools/packaging/RBC Community Map.nsi"
           if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
+      - name: Sign Windows installer
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}/tools/packaging/RBC-Map-Installer-${{ env.RELEASE_VERSION }}.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Verify Windows signatures
+        shell: pwsh
+        env:
+          WINDOWS_INSTALLER: tools/packaging/RBC-Map-Installer-${{ env.RELEASE_VERSION }}.exe
+        run: |
+          foreach ($path in @($env:WINDOWS_APP, $env:WINDOWS_INSTALLER)) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $path
+            if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
+              throw "Expected a valid timestamped signature on '$path': $($signature.StatusMessage)"
+            }
+          }
       - name: Hash Windows installer
         shell: pwsh
         run: |
