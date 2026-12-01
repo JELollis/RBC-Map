@@ -119,7 +119,10 @@ the selected backend (for example, Windows Credential Locker) is included and
 available at runtime. The release workflow builds Windows with Nuitka and NSIS,
 and Linux/macOS artifacts with platform-appropriate onedir packaging. Every
 frozen artifact runs a self-check for its version, resource directories, and
-keyring backend before it is uploaded.
+keyring backend before it is uploaded. The release version is set once, as
+`RELEASE_VERSION` in `.github/workflows/release-build.yml`; it must match the
+`main_<version>.py` filename and `VERSION_NUMBER`, which
+`tools/check_release_version.py` verifies in CI.
 
 ### Run the auto-login regression checks
 
