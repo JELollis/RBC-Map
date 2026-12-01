@@ -1618,8 +1618,11 @@ def insert_initial_data(conn: sqlite3.Connection) -> None:
             ('101', 'Zinc', '198'),
             ('102', 'Zestless', '200')
         ]),
-        ("REPLACE INTO css_profiles (profile_name) VALUES (?)", [("Default",)]),
-        ("REPLACE INTO custom_css (profile_name, element, value) VALUES (?, ?, ?)", [
+        ("INSERT OR IGNORE INTO css_profiles (profile_name) VALUES (?)", [("Default",)]),
+        # Seeded only while Default has no rules (see the loop below): stored
+        # rules are read in insertion order, so re-inserting these on every
+        # launch would move them after, and overwrite, the user's own edits.
+        ("INSERT OR IGNORE INTO custom_css (profile_name, element, value) VALUES (?, ?, ?)", [
             ("Default", "BODY", "background-color:#000000;"),
             ("Default", "H1,DIV,BODY,P,A", "font-family:Verdana,Arial,sans-serif;"),
             ("Default", "BODY,H1", "text-align:center;"),
@@ -2074,6 +2077,10 @@ def insert_initial_data(conn: sqlite3.Connection) -> None:
         ])
     ]
     for query, data in initial_data:
+        if " INTO custom_css " in query and cursor.execute(
+            "SELECT 1 FROM custom_css WHERE profile_name = 'Default' LIMIT 1"
+        ).fetchone():
+            continue  # Keep the user's Default rules and their order.
         try:
             cursor.executemany(query, data)
             logging.debug(f"Inserted initial data into: {query.split('INTO ')[1].split(' ')[0]}")
@@ -2263,7 +2270,7 @@ def read_packaged_css(filename: object) -> str | None:
         return None
     try:
         return (CSS_DIR / name).read_text(encoding="utf-8")
-    except OSError as e:
+    except (OSError, UnicodeDecodeError) as e:
         logging.warning("CSS profile file %s is unavailable (%s); falling back to stored rules", name, e)
         return None
 
@@ -8679,9 +8686,26 @@ class CSSCustomizationDialog(QDialog):
                     "DELETE FROM settings WHERE setting_name = ?",
                     (CSS_PROFILE_FILE_PREFIX + profile,),
                 )
+                # Deleting the active profile switches the app back to Default;
+                # otherwise every page load would ask for a profile that no
+                # longer exists and get no stylesheet.
+                cur.execute(
+                    "UPDATE settings SET setting_value = 'Default' "
+                    "WHERE setting_name = 'css_profile' AND setting_value = ?",
+                    (profile,),
+                )
+                was_active = cur.rowcount > 0
                 conn.commit()
             self._load_profiles()
             self.profile_dropdown.setCurrentText("Default")
+            if was_active and self.parent:
+                parent = cast("MainWindowType", self.parent)
+                parent.current_css_profile = "Default"
+                parent.apply_minimap_colors_from_css()
+                if parent.character_x is not None and parent.character_y is not None:
+                    parent.update_minimap()
+                # Reload so the deleted theme's injected stylesheet is dropped.
+                parent.website_frame.reload()
         except sqlite3.Error as e:
             QMessageBox.critical(self, "Error", str(e))
 

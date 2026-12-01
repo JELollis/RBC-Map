@@ -132,22 +132,81 @@ def check_dialog_apply_and_delete(ns: dict) -> None:
     assert _setting(conn, "css_profile_file:Fern") == "fern.css", "unchanged Apply keeps the file pointer"
     assert not conn.execute("SELECT 1 FROM custom_css WHERE profile_name = 'Fern'").fetchone()
 
-    dialog._working_css = fern_css + "\nBODY.extra { color: lime; }"
+    edited = fern_css + "\nBODY.extra { color: lime; }"
+    dialog._working_css = edited
     methods["_apply_changes"](dialog)
     assert _setting(conn, "css_profile_file:Fern") is None, "an edited theme drops the pointer"
     stored = ns["resolve_css_profile"](conn, "Fern")
-    assert "BODY.extra { color: lime; }" in stored
+    # Every rule the dialog split from the edited text comes back, in order and
+    # unchanged, including the header comment that contains a brace.
+    split = re.compile(r"([^{]+){([^}]+)}", re.DOTALL)
+    expected = [(sel.strip(), body.strip()) for sel, body in split.findall(edited.strip())]
+    assert [(sel.strip(), body.strip()) for sel, body in split.findall(stored)] == expected
+    for line in fern_css.splitlines():
+        if line.startswith("@import"):
+            assert line.strip() in stored, f"edited Fern lost {line.strip()}"
     assert stored.index("@import") < stored.index("BODY.extra"), "imports stay ahead of later rules"
 
-    conn.execute("INSERT OR REPLACE INTO settings VALUES ('css_profile_file:Fern', 'fern.css')")
     namespace["QMessageBox"].question.return_value = namespace["QMessageBox"].StandardButton.Yes
-    dropdown = Mock()
-    dropdown.currentText.return_value = "Fern"
-    deleter = SimpleNamespace(profile_dropdown=dropdown, _load_profiles=Mock())
-    methods["_delete_profile"](deleter)
+
+    def delete(profile: str) -> SimpleNamespace:
+        dropdown = Mock()
+        dropdown.currentText.return_value = profile
+        parent = SimpleNamespace(
+            current_css_profile=profile, apply_minimap_colors_from_css=Mock(), update_minimap=Mock(),
+            website_frame=Mock(), character_x=None, character_y=None,
+        )
+        methods["_delete_profile"](SimpleNamespace(profile_dropdown=dropdown, _load_profiles=Mock(), parent=parent))
+        return parent
+
+    # Deleting an inactive profile leaves the active setting alone.
+    conn.execute("INSERT INTO css_profiles VALUES ('Spare')")
+    parent = delete("Spare")
+    assert _setting(conn, "css_profile") == "Fern"
+    parent.website_frame.reload.assert_not_called()
+
+    # Deleting the active profile switches the app back to Default.
+    conn.execute("INSERT OR REPLACE INTO settings VALUES ('css_profile_file:Fern', 'fern.css')")
+    parent = delete("Fern")
     assert _setting(conn, "css_profile_file:Fern") is None
     assert _setting(conn, "css_seeded:Fern") == "1", "deleting keeps the seeded marker"
     assert not conn.execute("SELECT 1 FROM css_profiles WHERE profile_name = 'Fern'").fetchone()
+    assert _setting(conn, "css_profile") == "Default", "a deleted active profile must not stay selected"
+    assert parent.current_css_profile == "Default"
+    parent.website_frame.reload.assert_called_once()
+    parent.apply_minimap_colors_from_css.assert_called_once()
+
+
+def check_undecodable_file_falls_back() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "fern.css").write_bytes(b"BODY { color: \xff\xfe; }")
+        ns = _module_namespace(Path(tmp))
+        assert ns["read_packaged_css"]("fern.css") is None
+        conn = _db()
+        conn.execute("INSERT INTO css_profiles VALUES ('Fern')")
+        conn.execute("INSERT INTO custom_css VALUES ('Fern', 'BODY', 'color: pink;')")
+        conn.execute("INSERT INTO settings VALUES ('css_profile_file:Fern', 'fern.css')")
+        assert ns["resolve_css_profile"](conn, "Fern") == "BODY { color: pink; }"
+
+
+def check_default_rules_survive_relaunch() -> None:
+    """Startup seeding must not reorder or overwrite the user's Default rules."""
+    nodes = [n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name in {"create_tables", "insert_initial_data"}]
+    assert len(nodes) == 2
+    namespace = {"sqlite3": sqlite3, "logging": logging, "DEFAULT_LOG_LEVEL": logging.INFO}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MAIN), "exec"), namespace)
+    conn = sqlite3.connect(":memory:")
+    namespace["create_tables"](conn)
+    namespace["insert_initial_data"](conn)
+    stock = conn.execute("SELECT value FROM custom_css WHERE profile_name = 'Default' AND element = 'BODY'").fetchone()
+    assert stock, "a fresh database gets the stock Default rules"
+
+    conn.execute("UPDATE custom_css SET value = 'background-color:#112233;' WHERE profile_name = 'Default' AND element = 'BODY'")
+    conn.execute("INSERT INTO custom_css VALUES ('Default', 'body', 'background-color: navy;')")
+    before = conn.execute("SELECT element, value FROM custom_css WHERE profile_name = 'Default' ORDER BY rowid").fetchall()
+    namespace["insert_initial_data"](conn)  # next launch
+    after = conn.execute("SELECT element, value FROM custom_css WHERE profile_name = 'Default' ORDER BY rowid").fetchall()
+    assert after == before, "relaunch must keep the user's Default rules and their order"
 
 
 def check_injection_is_json(ns: dict) -> None:
@@ -170,6 +229,8 @@ def main() -> None:
     check_missing_file_not_seeded()
     check_resolver(ns)
     check_dialog_apply_and_delete(ns)
+    check_undecodable_file_falls_back()
+    check_default_rules_survive_relaunch()
     check_injection_is_json(ns)
     print("css-profile checks passed")
 
