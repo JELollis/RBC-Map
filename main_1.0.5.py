@@ -3327,9 +3327,10 @@ class RBCCommunityMap(QMainWindow):
 
         # Self-learning building cache
         self._seen_buildings: set[tuple[str, str, str]] = set()
-        # Latest location learned this session per (kind, name), so a page
-        # replayed with Back cannot restore a superseded shop/guild location.
-        self._latest_mover_locations: dict[tuple[str, str], tuple[str, str]] = {}
+        # Digests of game pages already learned from this session. A page shown
+        # again (Back, or re-processing the current page) is identical, so it
+        # cannot restore a shop/guild location that has since moved.
+        self._processed_pages: set[bytes] = set()
 
         # Crowdsourced reporting prefs (populated by _init_reporting_prefs()).
         self.location_reporting_enabled = True
@@ -5813,20 +5814,25 @@ class RBCCommunityMap(QMainWindow):
             self.extract_coins_from_html(html)
             logging.debug("HTML processed successfully for coordinates and coin count.")
 
-            # --- NEW: passive building learner (non-blocking) ---
-            try:
-                self.learn_buildings_from_html(html)
-            except Exception as e:
-                # Never break the page flow if learning fails
-                logging.warning(f"Auto-learn skipped due to error: {e}")
-            try:
-                self.learn_locations_from_barman_tips(html)
-            except Exception as e:
-                logging.warning(f"Barman tip learning skipped due to error: {e}")
-            try:
-                self.learn_guild_from_arrival(html)
-            except Exception as e:
-                logging.warning(f"Guild arrival learning skipped due to error: {e}")
+            # Passive location learners (non-blocking). A page shown again (Back,
+            # or re-processing the current page) is skipped so it cannot restore
+            # a location that has moved since.
+            if self._is_replayed_page(html):
+                logging.debug("Replayed page; location learning skipped")
+            else:
+                try:
+                    self.learn_buildings_from_html(html)
+                except Exception as e:
+                    # Never break the page flow if learning fails
+                    logging.warning(f"Auto-learn skipped due to error: {e}")
+                try:
+                    self.learn_locations_from_barman_tips(html)
+                except Exception as e:
+                    logging.warning(f"Barman tip learning skipped due to error: {e}")
+                try:
+                    self.learn_guild_from_arrival(html)
+                except Exception as e:
+                    logging.warning(f"Guild arrival learning skipped due to error: {e}")
 
         except Exception as e:
             logging.error(f"Unexpected error in process_html: {e}")
@@ -6444,28 +6450,35 @@ class RBCCommunityMap(QMainWindow):
     ) -> tuple[bool, dict | None]:
         """Store a learned shop/guild location; return (map changed, report or None).
 
-        A page replayed with Back can show a location already superseded this
-        session. Such a sighting is ignored, so it cannot overwrite the newer
-        location. Seeing the current location again still re-applies it (for
-        example after a data refresh cleared it).
+        The newest sighting wins, as with page-learned buildings. Replayed pages
+        never get here (see ``_is_replayed_page``), so a page shown again with
+        Back cannot restore an older location, while a shop that really moves
+        back to an earlier spot is still followed.
 
         The returned report is not marked as sent: the caller marks it with
         ``_mark_reported`` only after the database commit succeeds, so a failed
         write is reported on the next sighting.
         """
-        latest = getattr(self, "_latest_mover_locations", None)
-        if latest is None:
-            latest = self._latest_mover_locations = {}
         sig = (kind, name, f"{col}|{row}")
-        previous = latest.get((kind, name))
-        if sig in self._seen_buildings and previous not in (None, (col, row)):
-            logging.debug("Ignoring replayed %s %s at %s & %s; newer location %s", kind, name, col, row, previous)
-            return False, None
         changed = bool(self._upsert_mover(cur, table, name, col, row))
-        latest[(kind, name)] = (col, row)
         if sig in self._seen_buildings:
             return changed, None
         return changed, {"cls": kind, "name": name, "col": col, "row": row}
+
+    def _is_replayed_page(self, html: str) -> bool:
+        """Return True if this exact game page was already learned from this session.
+
+        Every fresh game page differs (at least its AP countdown), while Back or
+        re-processing shows the identical page, so an exact repeat is a replay.
+        """
+        digest = hashlib.sha256((html or "").encode("utf-8", "replace")).digest()
+        seen = getattr(self, "_processed_pages", None)
+        if seen is None:
+            seen = self._processed_pages = set()
+        if digest in seen:
+            return True
+        seen.add(digest)
+        return False
 
     def _mark_reported(self, reports: list[dict]) -> None:
         """Record committed discoveries so this session reports each one once."""

@@ -4,6 +4,7 @@ from standing on a hidden guild (AUD-072), and for location-reporting consent.""
 from __future__ import annotations
 
 import ast
+import hashlib
 import logging
 import re
 import sqlite3
@@ -24,7 +25,7 @@ MODULE_NAMES = {
 }
 MODULE_CONSTANTS = {"_QUOTE_FOLDS", "BARMAN_TIP_TABLES", "CITY_LIMIT_ALIASES", "HIDDEN_GUILD_RE", "REPORTING_CONSENT_TEXT", "GUILD_NAMES"}
 METHODS = (
-    "_upsert_mover", "_known_mover_names", "_pick_known_name", "_apply_learned_mover", "_mark_reported",
+    "_upsert_mover", "_known_mover_names", "_pick_known_name", "_apply_learned_mover", "_mark_reported", "_is_replayed_page",
     "learn_locations_from_barman_tips", "learn_guild_from_arrival", "extract_coordinates_from_html",
     "load_location_reporting_setting", "on_reporting_action_toggled",
 )
@@ -57,7 +58,7 @@ def _namespace(conn: sqlite3.Connection, connect=None) -> dict:
     ]
     assert len(nodes) == len(MODULE_NAMES) + len(MODULE_CONSTANTS), "barman tip helpers missing"
     namespace = {
-        "re": re, "logging": logging, "BeautifulSoup": BeautifulSoup, "DB_PATH": None, "QMessageBox": Mock(),
+        "re": re, "hashlib": hashlib, "logging": logging, "BeautifulSoup": BeautifulSoup, "DB_PATH": None, "QMessageBox": Mock(),
         "sqlite3": SimpleNamespace(connect=connect or (lambda _: conn), Error=sqlite3.Error),
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MAIN), "exec"), namespace)
@@ -235,20 +236,41 @@ def check_seeded_guild_names_before_sync() -> None:
     )
 
 
-def check_stale_replay() -> None:
+def _tavern_page(name: str, col: str, row: str, countdown: int) -> str:
+    """A tavern page; the AP countdown differs on every fresh load."""
+    return f'<input name="tm2" value="{countdown}"><p>The closest shop to here is {name}, right by {col} and {row}.</p>'
+
+
+def check_replayed_pages() -> None:
     conn = _db()
     window = _window(_namespace(conn))
-    old = _tip("Checkers Pawn Shop", "Vexation", "16th")
-    new = _tip("Checkers Pawn Shop", "Umbrella", "27th")
-    window.learn_locations_from_barman_tips(old)
-    window.learn_locations_from_barman_tips(new)
-    window.learn_locations_from_barman_tips(old)  # Back to the older page
-    assert _locations(conn, "shops")["Checkers Pawn Shop"] == ("Umbrella", "27th"), "a replayed old tip must not win"
 
-    # Seeing the current location again re-applies it, e.g. after a data refresh cleared it.
-    conn.execute("UPDATE shops SET `Column` = 'NA', Row = 'NA' WHERE Name = 'Checkers Pawn Shop'")
-    window.learn_locations_from_barman_tips(new)
-    assert _locations(conn, "shops")["Checkers Pawn Shop"] == ("Umbrella", "27th")
+    def visit(html: str) -> None:  # what process_html does
+        if not window._is_replayed_page(html):
+            window.learn_locations_from_barman_tips(html)
+
+    at_a = _tavern_page("Checkers Pawn Shop", "Vexation", "16th", 1719)
+    visit(at_a)
+    visit(_tavern_page("Checkers Pawn Shop", "Umbrella", "27th", 1500))
+    visit(at_a)  # Back to the older page: identical, so skipped
+    assert _locations(conn, "shops")["Checkers Pawn Shop"] == ("Umbrella", "27th"), "a replayed page must not win"
+
+    # A shop that really moves back to an earlier spot is still followed.
+    visit(_tavern_page("Checkers Pawn Shop", "Vexation", "16th", 900))
+    assert _locations(conn, "shops")["Checkers Pawn Shop"] == ("Vexation", "16th"), "a fresh sighting at A wins"
+
+    # A newer sighting from the page learner is not undone by Back to an old tip page.
+    old_tip = _tavern_page("Scrolls R Us", "Anguish", "71st", 1200)
+    visit(old_tip)
+    conn.execute("UPDATE shops SET `Column` = 'Umbrella', Row = '27th' WHERE Name = 'Scrolls R Us'")  # seen on the map
+    visit(old_tip)
+    assert _locations(conn, "shops")["Scrolls R Us"] == ("Umbrella", "27th")
+
+    # process_html gates every location learner on the replay check.
+    process = ast.unparse(_class_methods("process_html")[0])
+    gate = process.index("_is_replayed_page")
+    for learner in ("learn_buildings_from_html", "learn_locations_from_barman_tips", "learn_guild_from_arrival"):
+        assert process.index(learner) > gate, f"{learner} must run only for pages that are not replays"
 
 
 def check_hidden_guild_arrival() -> None:
@@ -331,7 +353,7 @@ def main() -> None:
     check_safeguards()
     check_quotes_and_city_limits()
     check_seeded_guild_names_before_sync()
-    check_stale_replay()
+    check_replayed_pages()
     check_hidden_guild_arrival()
     check_reporting_consent()
     print("barman-tip, guild-arrival and reporting-consent checks passed")
