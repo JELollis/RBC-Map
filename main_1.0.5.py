@@ -244,6 +244,29 @@ GUILD_NAMES = tuple(
     for number in (1, 2, 3)
 )
 
+class NavigationTrackingPage(QWebEnginePage):
+    """Web page that records how the latest main-frame document was reached.
+
+    Location learning must skip pages shown again from history (Back/Forward),
+    which can name a shop or guild location that has since moved, but must
+    still learn from reloads, links and form submissions.
+    """
+
+    def __init__(self, profile, parent=None):
+        super().__init__(profile, parent)
+        self.last_main_frame_navigation = None
+
+    def acceptNavigationRequest(self, url, navigation_type, is_main_frame):  # noqa: N802 (Qt override)
+        if is_main_frame:
+            self.last_main_frame_navigation = navigation_type
+        return super().acceptNavigationRequest(url, navigation_type, is_main_frame)
+
+
+def is_history_navigation(navigation_type) -> bool:
+    """True for a Back/Forward traversal to a previously shown page."""
+    return navigation_type == QWebEnginePage.NavigationType.NavigationTypeBackForward
+
+
 # Standing on a guild: "You have come upon a hidden guild!<BR /><B>Allurists Guild 1</B>".
 HIDDEN_GUILD_RE = re.compile(
     r"come upon a hidden guild!\s*(?:<br\s*/?>\s*)*<b>(?P<name>[^<]{1,80})</b>",
@@ -483,7 +506,7 @@ from PySide6.QtWidgets import (
 )
 
 from PySide6.QtWebChannel import QWebChannel
-from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEngineSettings
+from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtNetwork import QNetworkCookie
 
@@ -4342,6 +4365,9 @@ class RBCCommunityMap(QMainWindow):
 
         # Initialize the QWebEngineView before setting up the browser controls
         self.website_frame = QWebEngineView(self.web_profile)
+        # Track navigation types so pages shown again with Back/Forward are not
+        # learned from (see process_html).
+        self.website_frame.setPage(NavigationTrackingPage(self.web_profile, self.website_frame))
 
         # Disable GPU-related features
         self.website_frame.settings().setAttribute(QWebEngineSettings.WebAttribute.WebGLEnabled, False)
@@ -5765,7 +5791,9 @@ class RBCCommunityMap(QMainWindow):
             return
 
         logging.info("Webpage loaded successfully.")
-        self.website_frame.page().toHtml(self.process_html)
+        navigation = getattr(self.website_frame.page(), "last_main_frame_navigation", None)
+        learn = not is_history_navigation(navigation)
+        self.website_frame.page().toHtml(lambda html: self.process_html(html, learn=learn))
         css = self.load_current_css()
         self.apply_custom_css(css)
 
@@ -5789,7 +5817,7 @@ class RBCCommunityMap(QMainWindow):
             self.update_minimap()
             self.pending_character_id_for_map = None
 
-    def process_html(self, html):
+    def process_html(self, html, learn: bool = True):
         """
         Process the HTML content of the webview to extract coordinates and coin information.
         """
@@ -5811,11 +5839,11 @@ class RBCCommunityMap(QMainWindow):
             self.extract_coins_from_html(html)
             logging.debug("HTML processed successfully for coordinates and coin count.")
 
-            # Passive location learners (non-blocking). An older history page
-            # (after Back) is skipped so it cannot restore a location that has
-            # moved since.
-            if self._is_history_page():
-                logging.debug("Older history page; location learning skipped")
+            # Passive location learners (non-blocking). Pages shown again with
+            # Back/Forward, and map-only re-reads such as zoom, are not learned
+            # from, so they cannot restore a location that has moved since.
+            if not learn:
+                logging.debug("Location learning skipped (history page or map-only re-read)")
             else:
                 try:
                     self.learn_buildings_from_html(html)
@@ -6447,10 +6475,10 @@ class RBCCommunityMap(QMainWindow):
     ) -> tuple[bool, dict | None]:
         """Store a learned shop/guild location; return (map changed, report or None).
 
-        The newest sighting wins, as with page-learned buildings. Older history
-        pages never get here (see ``_is_history_page``), so a page shown again
-        with Back cannot restore an older location, while a shop that really
-        moves back to an earlier spot is still followed.
+        The newest sighting wins, as with page-learned buildings. Pages shown
+        again with Back/Forward and map-only re-reads never get here (see
+        ``process_html``), so they cannot restore an older location, while a
+        shop that really moves back to an earlier spot is still followed.
 
         The returned report is not marked as sent: the caller marks it with
         ``_mark_reported`` only after the database commit succeeds, so a failed
@@ -6461,21 +6489,6 @@ class RBCCommunityMap(QMainWindow):
         if sig in self._seen_buildings:
             return changed, None
         return changed, {"cls": kind, "name": name, "col": col, "row": row}
-
-    def _is_history_page(self) -> bool:
-        """Return True when the browser is showing an older history entry.
-
-        After Back, the browser shows an entry that is not its newest one, and
-        that page may name a shop or guild location that has since moved. A
-        fresh visit, a reload, or a new action always shows the newest entry,
-        even when its HTML is identical to an earlier page (full AP stops the
-        countdown changing).
-        """
-        try:
-            history = self.website_frame.history()
-            return history.currentItemIndex() < history.count() - 1
-        except Exception:
-            return False
 
     def _mark_reported(self, reports: list[dict]) -> None:
         """Record committed discoveries so this session reports each one once."""
@@ -7280,7 +7293,8 @@ class RBCCommunityMap(QMainWindow):
             self.zoom_level -= 2
             self.zoom_level_changed = True
             self.save_zoom_level_to_database()
-            self.website_frame.page().toHtml(self.process_html)
+            # Map-only re-read of the open page: never learn locations from it.
+            self.website_frame.page().toHtml(lambda html: self.process_html(html, learn=False))
 
     def zoom_out(self):
         """
@@ -7290,7 +7304,8 @@ class RBCCommunityMap(QMainWindow):
             self.zoom_level += 2
             self.zoom_level_changed = True
             self.save_zoom_level_to_database()
-            self.website_frame.page().toHtml(self.process_html)
+            # Map-only re-read of the open page: never learn locations from it.
+            self.website_frame.page().toHtml(lambda html: self.process_html(html, learn=False))
 
     def save_zoom_level_to_database(self):
         """Save the current zoom level to the settings table in the database."""

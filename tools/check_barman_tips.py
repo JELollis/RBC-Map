@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from bs4 import BeautifulSoup
+from PySide6.QtWebEngineCore import QWebEnginePage
 
 from entry_point import main_path
 
@@ -21,11 +22,11 @@ MAIN = main_path()
 TREE = ast.parse(MAIN.read_text(encoding="utf-8"))
 MODULE_NAMES = {
     "fold_quotes", "strip_quotes", "barman_tip_pattern", "canonical_street_label",
-    "canonical_street_names_by_coordinate",
+    "canonical_street_names_by_coordinate", "is_history_navigation",
 }
 MODULE_CONSTANTS = {"_QUOTE_FOLDS", "BARMAN_TIP_TABLES", "CITY_LIMIT_ALIASES", "HIDDEN_GUILD_RE", "REPORTING_CONSENT_TEXT", "GUILD_NAMES"}
 METHODS = (
-    "_upsert_mover", "_known_mover_names", "_pick_known_name", "_apply_learned_mover", "_mark_reported", "_is_history_page",
+    "_upsert_mover", "_known_mover_names", "_pick_known_name", "_apply_learned_mover", "_mark_reported",
     "learn_locations_from_barman_tips", "learn_guild_from_arrival", "extract_coordinates_from_html",
     "load_location_reporting_setting", "on_reporting_action_toggled",
 )
@@ -58,7 +59,7 @@ def _namespace(conn: sqlite3.Connection, connect=None) -> dict:
     ]
     assert len(nodes) == len(MODULE_NAMES) + len(MODULE_CONSTANTS), "barman tip helpers missing"
     namespace = {
-        "re": re, "logging": logging, "BeautifulSoup": BeautifulSoup, "DB_PATH": None, "QMessageBox": Mock(),
+        "re": re, "logging": logging, "QWebEnginePage": QWebEnginePage, "BeautifulSoup": BeautifulSoup, "DB_PATH": None, "QMessageBox": Mock(),
         "sqlite3": SimpleNamespace(connect=connect or (lambda _: conn), Error=sqlite3.Error),
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MAIN), "exec"), namespace)
@@ -248,59 +249,58 @@ def check_seeded_guild_names_before_sync() -> None:
             )
 
 
-class _Browser:
-    """Minimal stand-in for the web view's navigation history."""
-
-    def __init__(self):
-        self.pages: list[str] = []
-        self.index = -1
-
-    def history(self):
-        return SimpleNamespace(currentItemIndex=lambda: self.index, count=lambda: len(self.pages))
-
-    def visit(self, html: str) -> str:  # a new page: forward entries are dropped
-        self.pages = self.pages[: self.index + 1] + [html]
-        self.index += 1
-        return html
-
-    def back(self) -> str:
-        self.index -= 1
-        return self.pages[self.index]
-
-    def reload(self) -> str:
-        return self.pages[self.index]
+NAV = QWebEnginePage.NavigationType
 
 
-def check_history_pages() -> None:
+def check_history_navigation() -> None:
     conn = _db()
-    window = _window(_namespace(conn))
-    browser = window.website_frame = _Browser()
+    ns = _namespace(conn)
+    window = _window(ns)
+    is_history = ns["is_history_navigation"]
+    assert is_history(NAV.NavigationTypeBackForward)
+    for fresh in (NAV.NavigationTypeReload, NAV.NavigationTypeLinkClicked, NAV.NavigationTypeFormSubmitted,
+                  NAV.NavigationTypeTyped, None):
+        assert not is_history(fresh), fresh
 
-    def show(html: str) -> None:  # what process_html does after each page load
-        if not window._is_history_page():
+    def load(html: str, navigation) -> None:  # what on_webview_load_finished + process_html do
+        if not is_history(navigation):
             window.learn_locations_from_barman_tips(html)
 
     at_a = _tip("Checkers Pawn Shop", "Vexation", "16th")
     at_b = _tip("Checkers Pawn Shop", "Umbrella", "27th")
-    show(browser.visit(at_a))
-    show(browser.visit(at_b))
-    show(browser.back())  # the older tip page
+    load(at_a, NAV.NavigationTypeFormSubmitted)
+    load(at_b, NAV.NavigationTypeFormSubmitted)
+    load(at_a, NAV.NavigationTypeBackForward)  # Back to the older tip page
     assert _locations(conn, "shops")["Checkers Pawn Shop"] == ("Umbrella", "27th"), "Back must not restore A"
 
-    # A fresh tip at the earlier spot (even with identical HTML) is followed.
-    show(browser.visit(at_a))
+    # Reloading after Back fetches the page again and shows current data.
+    load(_tip("Checkers Pawn Shop", "Anguish", "71st"), NAV.NavigationTypeReload)
+    assert _locations(conn, "shops")["Checkers Pawn Shop"] == ("Anguish", "71st"), "a reload after Back is fresh"
+
+    # A fresh tip at an earlier spot (identical HTML) is followed.
+    load(at_a, NAV.NavigationTypeFormSubmitted)
     assert _locations(conn, "shops")["Checkers Pawn Shop"] == ("Vexation", "16th"), "a fresh sighting at A wins"
 
-    # A reload of the newest page is learned again, e.g. after Update Data cleared it.
-    conn.execute("UPDATE shops SET `Column` = 'NA', Row = 'NA' WHERE Name = 'Checkers Pawn Shop'")
-    show(browser.reload())
-    assert _locations(conn, "shops")["Checkers Pawn Shop"] == ("Vexation", "16th"), "an identical reload is fresh"
 
-    # process_html gates every location learner on the history check.
+def check_learning_wiring() -> None:
+    """Loads learn unless they came from history; zoom re-reads never learn."""
+    page_cls = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == "NavigationTrackingPage")
+    accept = ast.unparse(next(n for n in page_cls.body if getattr(n, "name", "") == "acceptNavigationRequest"))
+    assert "if is_main_frame" in accept and "last_main_frame_navigation" in accept
+
+    window_cls = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == "RBCCommunityMap")
+    assert "setPage(NavigationTrackingPage(" in ast.unparse(window_cls), "the web view must use NavigationTrackingPage"
+
+    loaded = ast.unparse(_class_methods("on_webview_load_finished")[0])
+    assert "last_main_frame_navigation" in loaded and "is_history_navigation" in loaded and "learn=learn" in loaded
+    for zoom in ("zoom_in", "zoom_out"):
+        source = ast.unparse(_class_methods(zoom)[0])
+        assert "learn=False" in source, f"{zoom} must not learn locations"
+
     process = ast.unparse(_class_methods("process_html")[0])
-    gate = process.index("_is_history_page")
+    gate = process.index("if not learn")
     for learner in ("learn_buildings_from_html", "learn_locations_from_barman_tips", "learn_guild_from_arrival"):
-        assert process.index(learner) > gate, f"{learner} must not run for older history pages"
+        assert process.index(learner) > gate, f"{learner} must run only when learning is allowed"
 
 
 def check_hidden_guild_arrival() -> None:
@@ -383,7 +383,8 @@ def main() -> None:
     check_safeguards()
     check_quotes_and_city_limits()
     check_seeded_guild_names_before_sync()
-    check_history_pages()
+    check_history_navigation()
+    check_learning_wiring()
     check_hidden_guild_arrival()
     check_reporting_consent()
     print("barman-tip, guild-arrival and reporting-consent checks passed")
