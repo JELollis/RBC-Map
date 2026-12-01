@@ -1149,3 +1149,11 @@ were never released separately; their changes ship here as 1.0.5.
   a version bump no longer breaks them.
 - The Windows installer's `.sha256` file now uses an LF line ending, matching
   the Linux and macOS checksum files.
+- The bundled Fern theme now appears in the CSS dialog as an available
+  profile (not active by default). It is read from `css/fern.css`, so app
+  updates to the theme apply; editing and applying it saves your own copy.
+  Deleting it is permanent, and an existing profile named Fern is never
+  overwritten.
+- Stored CSS profiles keep their original rule order, so `@import` lines
+  (such as theme fonts) load again. CSS is injected into the game page as a
+  JSON string, so backticks or `${...}` in a theme can no longer break it.

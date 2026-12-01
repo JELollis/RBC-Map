@@ -104,8 +104,8 @@ python main_1.0.5.py
 ```
 
 When running the script directly, keep the folders it loads at runtime —
-`images/` (interface and minimap artwork), `css/` (optional sample themes you
-can import through the CSS dialog), `docs/help/`
+`images/` (interface and minimap artwork), `css/` (bundled themes; the Fern
+theme appears as an optional profile in the CSS dialog), `docs/help/`
 (help files), and any existing `sessions/` folder from a previous version —
 in the same directory as `main_1.0.5.py`. The per-user data folder
 (`%LOCALAPPDATA%\RBC-Map` on Windows, `~/.local/share/RBC-Map` on macOS and
@@ -157,6 +157,10 @@ That feature is opt-in and described below.
 ## Data and privacy
 
 Character information, session metadata, and application preferences are stored in a local SQLite database. Passwords and session-cookie values are stored through the operating system credential store via `keyring` when that store is available; after a successful migration, the database keeps only non-secret metadata. If the credential store is unavailable or locked, migration fails closed and deliberately leaves existing plaintext credentials in SQLite so they are not lost; resolve the credential-store problem and restart the app before treating the data as protected. On first launch, data from an older version kept next to the script (`sessions/` or `testing/sessions/`) is copied into the per-user data folder automatically; the originals are left in place. The app keeps its logs, sessions, and database in a per-user data folder (`%LOCALAPPDATA%\RBC-Map` on Windows, `$XDG_DATA_HOME/RBC-Map`, by default `~/.local/share/RBC-Map`, on macOS and Linux), outside the repository. Don't commit or share that folder.
+
+The bundled **Fern** theme is available but not active by default. Selecting it
+loads fonts from Google Fonts (`fonts.googleapis.com`) and tile images from
+`fernlove.bond`; the Default theme makes no such requests.
 
 On Linux, the keyring needs an available, unlocked Secret Service collection. If it does not respond, the app stops waiting and retries the backend only after a restart. If you cannot use a keyring, launch with `RBC_MAP_CREDENTIAL_STORAGE=sqlite python main_1.0.5.py` to use a separate `RBC-Map-SQLite` profile. Add your characters again in that profile. Its SQLite database stores saved passwords and session cookies in plaintext. Launch without the environment variable to return to the original keyring-backed profile. See the [Linux installation guide](docs/help/Linux_Installation.html) for package requirements and workarounds.
 

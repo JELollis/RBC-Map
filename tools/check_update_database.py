@@ -368,6 +368,7 @@ def shops_remain_available_without_coordinates(root: Path) -> None:
         ensure_location_indexes=lambda _conn: None,
         migrate_schema=lambda _conn: None,
         insert_initial_data=lambda _conn: None,
+        seed_packaged_css_profiles=lambda _conn: None,
     )
     assert initialize(db)
     query = 'SELECT Name, "Column", Row FROM shops ORDER BY Name'
