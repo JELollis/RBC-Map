@@ -17,7 +17,7 @@ from entry_point import main_path
 
 
 class _Loads(ast.NodeVisitor):
-    """Collect names read when an expression or statement runs (not deferred bodies)."""
+    """Collect names read when an expression runs (deferred bodies excluded)."""
 
     def __init__(self):
         self.names: list[tuple[str, int]] = []
@@ -31,6 +31,11 @@ class _Loads(ast.NodeVisitor):
         for default in node.args.defaults + [d for d in node.args.kw_defaults if d]:
             self.visit(default)  # defaults run now; the body runs later
 
+    def visit_GeneratorExp(self, node):
+        # Creating a generator evaluates only its outermost iterable; the rest
+        # runs when (and if) something iterates it.
+        self.visit(node.generators[0].iter)
+
     def _comprehension(self, node):
         outer = set(self.local)
         for gen in node.generators:
@@ -43,7 +48,7 @@ class _Loads(ast.NodeVisitor):
                 self.visit(getattr(node, part))
         self.local = outer
 
-    visit_ListComp = visit_SetComp = visit_GeneratorExp = visit_DictComp = _comprehension
+    visit_ListComp = visit_SetComp = visit_DictComp = _comprehension
 
 
 def _loads(*nodes) -> list[tuple[str, int]]:
@@ -66,7 +71,7 @@ def _def_time_parts(func) -> list:
 
 
 def _bound_by(node) -> set[str]:
-    """Names a top-level statement binds (including inside if/try/for/with blocks)."""
+    """Names a single simple statement or definition binds."""
     names: set[str] = set()
     if isinstance(node, (ast.Import, ast.ImportFrom)):
         for alias in node.names:
@@ -77,65 +82,103 @@ def _bound_by(node) -> set[str]:
         for child in ast.walk(node):
             if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
                 names.add(child.id)
-            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                names.add(child.name)
-            elif isinstance(child, (ast.Import, ast.ImportFrom)):
-                for alias in child.names:
-                    names.add((alias.asname or alias.name).split(".")[0])
-            elif isinstance(child, ast.ExceptHandler) and child.name:
-                names.add(child.name)
     return names
 
 
-def _import_time_loads(node) -> list[tuple[str, int]]:
+def _simple_loads(node) -> list[tuple[str, int]]:
+    """Names a non-compound top-level statement reads while it runs."""
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return _loads(*_def_time_parts(node))
     if isinstance(node, ast.ClassDef):
-        parts = list(node.bases) + [k.value for k in node.keywords] + list(node.decorator_list)
-        found = _loads(*parts)
+        found = _loads(*node.bases, *(k.value for k in node.keywords), *node.decorator_list)
         class_names: set[str] = set()
-        for stmt in node.body:  # the class body runs now
+        for stmt in node.body:  # the class body runs now, in order
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 found += [(n, line) for n, line in _loads(*_def_time_parts(stmt)) if n not in class_names]
-                class_names.add(stmt.name)
             else:
-                found += [(n, line) for n, line in _import_time_loads(stmt) if n not in class_names]
-                class_names |= _bound_by(stmt)
+                found += [(n, line) for n, line in _simple_loads(stmt) if n not in class_names]
+            class_names |= _bound_by(stmt)
         return found
     if isinstance(node, (ast.Import, ast.ImportFrom)):
         return []
-    if isinstance(node, ast.If) and isinstance(node.test, ast.Compare):
-        # `if __name__ == "__main__":` and similar run after everything above.
-        return _loads(node)
     return _loads(node)
 
 
-def unbound_at_import(tree: ast.Module) -> list[str]:
-    bound = set(dir(builtins)) | {"__name__", "__file__", "__doc__", "__spec__", "__builtins__"}
-    problems = []
-    for node in tree.body:
-        bound_here = _bound_by(node)
-        for name, line in _import_time_loads(node):
-            # A block may bind and use a name (try/except import fallbacks).
-            if name not in bound and name not in bound_here:
+def _check_block(stmts, bound: set[str], problems: list[str]) -> set[str]:
+    """Check statements in order; return the names bound after them."""
+    bound = set(bound)
+
+    def need(loads):
+        for name, line in loads:
+            if name not in bound:
                 problems.append(f"line {line}: '{name}' is used before it is imported or defined")
-        bound |= bound_here
+
+    for node in stmts:
+        if isinstance(node, ast.If):
+            need(_loads(node.test))
+            after_body = _check_block(node.body, bound, problems)
+            after_else = _check_block(node.orelse, bound, problems)
+            bound |= after_body | after_else
+        elif isinstance(node, ast.Try) or type(node).__name__ == "TryStar":
+            after_body = _check_block(node.body, bound, problems)
+            # A handler may run after any part of the body; only earlier names are safe.
+            for handler in node.handlers:
+                need(_loads(handler.type))
+                handler_bound = bound | ({handler.name} if handler.name else set())
+                bound |= _check_block(handler.body, handler_bound, problems)
+            bound |= _check_block(node.orelse, after_body, problems)
+            bound |= after_body
+            bound |= _check_block(node.finalbody, bound, problems)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            need(_loads(node.iter))
+            loop_bound = bound | _bound_by(node.target)
+            bound |= _check_block(node.body, loop_bound, problems) | _bound_by(node.target)
+            bound |= _check_block(node.orelse, bound, problems)
+        elif isinstance(node, ast.While):
+            need(_loads(node.test))
+            bound |= _check_block(node.body, bound, problems)
+            bound |= _check_block(node.orelse, bound, problems)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                need(_loads(item.context_expr))
+                if item.optional_vars is not None:
+                    bound |= _bound_by(item.optional_vars)
+            bound |= _check_block(node.body, bound, problems)
+        else:
+            need(_simple_loads(node))
+            bound |= _bound_by(node)
+    return bound
+
+
+def unbound_at_import(tree: ast.Module) -> list[str]:
+    problems: list[str] = []
+    builtin_names = set(dir(builtins)) | {"__name__", "__file__", "__doc__", "__spec__", "__builtins__"}
+    _check_block(tree.body, builtin_names, problems)
     return problems
 
 
 def check_detector() -> None:
-    bad = ast.parse("class Page(QWebEnginePage):\n    pass\nfrom Qt import QWebEnginePage\n")
-    assert unbound_at_import(bad), "a base class used before its import must be reported"
-    bad_annotation = ast.parse("def f(x: re.Pattern):\n    pass\nimport re\n")
-    assert unbound_at_import(bad_annotation), "annotations run at def time without postponed evaluation"
-    good = ast.parse(
+    reported = {
+        "base class before its import": "class Page(QWebEnginePage):\n    pass\nfrom Qt import QWebEnginePage\n",
+        "annotation before its import": "def f(x: re.Pattern):\n    pass\nimport re\n",
+        "call before an import in the same block": "try:\n    setup()\n    from lib import setup\nexcept ImportError:\n    pass\n",
+        "if-block use before its import": "if True:\n    run()\n    from lib import run\n",
+        "generator's outer iterable": "VALUES = (x for x in later())\ndef later():\n    return []\n",
+    }
+    for label, source in reported.items():
+        assert unbound_at_import(ast.parse(source)), f"must report: {label}"
+    clean = (
         "import re\n"
         "def f(x: re.Pattern = None):\n    return later()\n"
-        "def later():\n    pass\n"
+        "def later():\n    return []\n"
         "VALUES = [n * 2 for n in range(3)]\n"
+        "LAZY = (build(n) for n in range(3))\n"
         "CALLBACK = lambda: later()\n"
+        "try:\n    import json\nexcept ImportError:\n    json = None\n"
+        "def build(n):\n    return n\n"
+        "if __name__ == '__main__':\n    f()\n"
     )
-    assert not unbound_at_import(good), unbound_at_import(good)
+    assert not unbound_at_import(ast.parse(clean)), unbound_at_import(ast.parse(clean))
 
 
 def main() -> None:
