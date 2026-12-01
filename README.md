@@ -119,13 +119,24 @@ the selected backend (for example, Windows Credential Locker) is included and
 available at runtime. The release workflow builds Windows with Nuitka and NSIS,
 and Linux/macOS artifacts with platform-appropriate onedir packaging. Every
 frozen artifact runs a self-check for its version, resource directories, and
-keyring backend before it is uploaded.
+keyring backend before it is uploaded. The release version is set once, as
+`RELEASE_VERSION` in `.github/workflows/release-build.yml`; it must match the
+`main_<version>.py` filename and `VERSION_NUMBER`, which
+`tools/check_release_version.py` verifies in CI.
 
 ### Run the auto-login regression checks
 
 Install Node.js and ensure the `node` command is on your PATH before running
 `python tools/check_auto_login.py`. The checker uses Node.js to test the generated
 login-form JavaScript. Node.js is only needed for this test.
+
+### Run the release-version checks
+
+`python tools/check_release_version.py` runs the release workflow's own
+checksum-writing PowerShell lines and checks the bytes they produce. It uses
+`pwsh` (PowerShell 7) or, on Windows, the built-in `powershell`. Without
+either, the byte test is skipped locally and the remaining checks still run;
+in CI it is required, and GitHub-hosted runners include `pwsh`.
 
 ## Code signing policy
 

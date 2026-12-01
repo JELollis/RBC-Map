@@ -12,10 +12,11 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from entry_point import main_path
 
 
 ROOT = Path(__file__).resolve().parent.parent
-MAIN = ROOT / "main_1.0.5.py"
+MAIN = main_path()
 BUILDING_TABLES = ("banks", "taverns", "transits", "userbuildings", "placesofinterest")
 
 

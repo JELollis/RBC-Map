@@ -11,10 +11,11 @@ import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
+from entry_point import main_path
 
 
 ROOT = Path(__file__).resolve().parent.parent
-MAIN = ROOT / "main_1.0.5.py"
+MAIN = main_path()
 
 
 def class_method(tree: ast.Module, name: str) -> ast.FunctionDef:

@@ -1140,3 +1140,12 @@ were never released separately; their changes ship here as 1.0.5.
 - Adding a character clears the previous character's route during sign-in and
   loads the new profile's saved destination after login. Characters without a
   saved destination show **No Destination Set**.
+- Release builds now take their version from a single `RELEASE_VERSION`
+  setting in the release workflow. Package names, artifact names, the entry
+  point and the frozen self-checks all follow it, and a new
+  `tools/check_release_version.py` check fails if a hard-coded version is left
+  behind or the setting no longer matches `VERSION_NUMBER`. The regression
+  check scripts locate `main_<version>.py` through `tools/entry_point.py`, so
+  a version bump no longer breaks them.
+- The Windows installer's `.sha256` file now uses an LF line ending, matching
+  the Linux and macOS checksum files.
