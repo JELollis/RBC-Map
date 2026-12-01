@@ -8,6 +8,7 @@ import hashlib
 import logging
 import re
 import sqlite3
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -214,26 +215,38 @@ def check_quotes_and_city_limits() -> None:
 
 
 def check_seeded_guild_names_before_sync() -> None:
-    conn = sqlite3.connect(":memory:")
-    conn.executescript("""
-        CREATE TABLE shops (ID INTEGER PRIMARY KEY, Name TEXT UNIQUE, `Column` TEXT, Row TEXT);
-        CREATE TABLE guilds (ID INTEGER PRIMARY KEY, Name TEXT UNIQUE, `Column` TEXT, Row TEXT);
-    """)
-    ns = _namespace(conn)
-    names = ns["GUILD_NAMES"]
-    # Exact spellings used by the game and the location feed (not the Powers
-    # catalog's "Thievery Guild" or "Empaths Guild (ALL)").
-    assert len(names) == 15 and "Thieves Guild 2" in names and "Allurists Guild 1" in names
-    assert not any("Peacekeepers" in name for name in names)
-    init = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "initialize_database")
-    assert "GUILD_NAMES" in ast.unparse(init), "initialize_database must seed GUILD_NAMES"
-    conn.executemany("INSERT OR IGNORE INTO guilds (Name, `Column`, Row) VALUES (?, 'NA', 'NA')", [(n,) for n in names])
+    """Run the real create_tables + initialize_database, then learn a guild."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        db_path = str(Path(tmp) / "fresh.db")
+        ns = _namespace(None, connect=lambda _: sqlite3.connect(db_path))
+        names = ns["GUILD_NAMES"]
+        # Exact spellings used by the game and the location feed (not the Powers
+        # catalog's "Thievery Guild" or "Empaths Guild (ALL)").
+        assert len(names) == 15 and "Thieves Guild 2" in names and "Allurists Guild 1" in names
+        assert not any("Peacekeepers" in name for name in names)
 
-    window = _window(ns)
-    window.learn_locations_from_barman_tips("<p>Pssst. Thieves Guild 2 is right next to Vexation and 16th today.</p>")
-    assert _locations(conn, "guilds")["Thieves Guild 2"] == ("Vexation", "16th"), (
-        "a seeded guild is learned before the first data sync"
-    )
+        startup = [
+            n for n in TREE.body
+            if isinstance(n, ast.FunctionDef) and n.name in {"create_tables", "initialize_database"}
+        ]
+        init_ns = dict(
+            sqlite3=sqlite3, logging=logging, DB_PATH=db_path, GUILD_NAMES=names,
+            ensure_credential_namespace=lambda _conn: None, migrate_schema=lambda _conn: None,
+            ensure_location_indexes=lambda _conn: None, insert_initial_data=lambda _conn: None,
+            seed_packaged_css_profiles=lambda _conn: None,
+        )
+        exec(compile(ast.Module(body=startup, type_ignores=[]), str(MAIN), "exec"), init_ns)
+        assert init_ns["initialize_database"](db_path), "a fresh database initializes"
+        with sqlite3.connect(db_path) as check:
+            seeded = {name for (name,) in check.execute("SELECT Name FROM guilds")}
+        assert set(names) <= seeded, "startup seeds every guild name before the first data sync"
+
+        window = _window(ns)
+        window.learn_locations_from_barman_tips("<p>Pssst. Thieves Guild 2 is right next to Vexation and 16th today.</p>")
+        with sqlite3.connect(db_path) as check:
+            assert _locations(check, "guilds")["Thieves Guild 2"] == ("Vexation", "16th"), (
+                "a seeded guild is learned before the first data sync"
+            )
 
 
 def _tavern_page(name: str, col: str, row: str, countdown: int) -> str:
