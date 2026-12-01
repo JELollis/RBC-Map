@@ -5844,8 +5844,12 @@ class RBCCommunityMap(QMainWindow):
                 # Update compass display and route overlay state
                 self.refresh_compass_state()
 
-            # Update coin info
-            self.extract_coins_from_html(html)
+            # Update coin info. A coin-parsing failure must not skip the
+            # location learners below.
+            try:
+                self.extract_coins_from_html(html)
+            except Exception as e:
+                logging.warning(f"Coin update skipped: {e}")
             logging.debug("HTML processed successfully for coordinates and coin count.")
 
             # Passive location learners (non-blocking). Pages shown again with
@@ -6149,10 +6153,13 @@ class RBCCommunityMap(QMainWindow):
                 'getting_robbed': r'(\w+) stole (\d+) coins from you'
             }
 
+            # In "<name> gave you N coins" and "<name> stole N coins from you"
+            # the first group is the vampire's name; the amount is group 2.
+            amount_group = {'given_coins': 2, 'getting_robbed': 2}
             for action, pattern in actions.items():
                 match = re.search(pattern, html)
                 if match:
-                    coin_count = int(match.group(1 if action != 'given_coins' else 2))
+                    coin_count = int(match.group(amount_group.get(action, 1)))
                     if action == 'getting_robbed':
                         vamp_name = match.group(1)
                         updates.append(("UPDATE coins SET pocket = pocket - ? WHERE character_id = ?", (coin_count, character_id)))

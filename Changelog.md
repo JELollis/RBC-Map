@@ -1178,3 +1178,6 @@ were never released separately; their changes ship here as 1.0.5.
 - If you opted in to location sharing under the earlier terms, sharing is
   paused and the updated terms are shown once at startup; it resumes only if
   you agree. Peacekeepers Missions are never moved by a barman tip.
+- "<name> stole N coins from you" now deducts the stolen coins; the coin
+  parser read the vampire's name as the amount and failed. A coin-parsing
+  failure also no longer stops locations being learned from the same page.

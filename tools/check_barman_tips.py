@@ -312,6 +312,29 @@ def check_missions_not_moved_by_tips() -> None:
     assert _locations(conn, "guilds")["Peacekeepers Mission 1"] == ("Emerald", "67th"), "missions are fixed"
 
 
+def check_theft_message_and_coin_isolation() -> None:
+    """'<name> stole N coins from you' deducts N and can't skip location learning."""
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE coins (character_id INTEGER, pocket INTEGER, bank INTEGER)")
+    conn.execute("INSERT INTO coins VALUES (1, 100, 0)")
+    ns = {"re": re, "logging": logging, "DB_PATH": None,
+          "sqlite3": SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)}
+    exec(compile(ast.Module(body=_class_methods("extract_coins_from_html"), type_ignores=[]), str(MAIN), "exec"), ns)
+    window = SimpleNamespace(selected_character={"id": 1})
+    for message, pocket in (("Alice stole 5 coins from you.", 95), ("Map Thrall 1 stole 7 coins from you.", 88)):
+        ns["extract_coins_from_html"](window, f"<p>{message}</p>")
+        assert conn.execute("SELECT pocket FROM coins").fetchone() == (pocket,), message
+    ns["extract_coins_from_html"](window, "<p>Bob gave you 10 coins.</p>")
+    assert conn.execute("SELECT pocket FROM coins").fetchone() == (98,)
+
+    process = ast.unparse(_class_methods("process_html")[0])
+    coins = process.index("self.extract_coins_from_html(html)")
+    guarded = process.rfind("try:", 0, coins)
+    assert guarded != -1 and process.index("except", coins) < process.index("learn_buildings_from_html"), (
+        "coin parsing has its own error boundary before the learners"
+    )
+
+
 def check_hidden_guild_arrival() -> None:
     conn = _db()
     window = _window(_namespace(conn))
@@ -440,6 +463,7 @@ def main() -> None:
     check_history_navigation()
     check_learning_wiring()
     check_missions_not_moved_by_tips()
+    check_theft_message_and_coin_isolation()
     check_hidden_guild_arrival()
     check_reporting_consent()
     print("barman-tip, guild-arrival and reporting-consent checks passed")
