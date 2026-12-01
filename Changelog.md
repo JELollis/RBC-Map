@@ -1175,3 +1175,6 @@ were never released separately; their changes ship here as 1.0.5.
   are recognised before the first data sync. Tip matching ignores apostrophes,
   and a page replayed with Back can no longer restore an older shop or guild
   location learned earlier in the session.
+- If you opted in to location sharing under the earlier terms, sharing is
+  paused and the updated terms are shown once at startup; it resumes only if
+  you agree. Peacekeepers Missions are never moved by a barman tip.

@@ -317,6 +317,11 @@ REFRESH_POLL_INTERVAL_SECONDS = 1.5
 # report-back service.
 REPORT_LOCATION_URL = "https://lollis-home.ddns.net/api/report-location"
 
+# Version of REPORTING_CONSENT_TEXT a user agreed to (stored with the opt-in).
+# Bump it whenever the terms change, so existing opt-ins are asked again.
+# 1 = original prompt (said positions were never sent); 2 = current terms.
+REPORTING_TERMS_VERSION = 2
+
 # Shown at the first-run prompt and whenever reporting is turned on in Settings.
 # Keep in step with README "Data and privacy".
 REPORTING_CONSENT_TEXT = (
@@ -6458,8 +6463,8 @@ class RBCCommunityMap(QMainWindow):
         for kind, table in BARMAN_TIP_TABLES:
             cur.execute(f"SELECT Name FROM {table} ORDER BY ID")
             for (name,) in cur.fetchall():
-                if not name:
-                    continue
+                if not name or name.startswith("Peacekeepers Mission"):
+                    continue  # missions are fixed locations, never moved by a tip
                 group = groups.setdefault((kind, strip_quotes(name).casefold()), [])
                 if all(existing != name for _table, existing in group):
                     group.append((table, name))
@@ -8139,18 +8144,27 @@ class RBCCommunityMap(QMainWindow):
         preference row was absent (``self._reporting_pref_was_unset``) so the
         caller can decide to ask the user once on first run.
         """
+        self._reporting_terms_outdated = False
         try:
             with sqlite3.connect(DB_PATH) as conn:
-                row = conn.cursor().execute(
-                    "SELECT setting_value FROM settings WHERE setting_name = 'locations_reporting_enabled'"
-                ).fetchone()
-            if row is None or row[0] is None:
+                stored = dict(conn.cursor().execute(
+                    "SELECT setting_name, setting_value FROM settings WHERE setting_name IN "
+                    "('locations_reporting_enabled', 'locations_reporting_terms')"
+                ).fetchall())
+            enabled = stored.get("locations_reporting_enabled")
+            if enabled is None:
                 self._reporting_pref_was_unset = True
                 # Nothing is sent until the user opts in at the first-run prompt.
                 self.location_reporting_enabled = False
+            elif int(enabled) and int(stored.get("locations_reporting_terms") or 1) < REPORTING_TERMS_VERSION:
+                # Opted in under older terms: pause reporting and show the new
+                # terms once; it resumes only if the user agrees to them.
+                self._reporting_pref_was_unset = True
+                self._reporting_terms_outdated = True
+                self.location_reporting_enabled = False
             else:
                 self._reporting_pref_was_unset = False
-                self.location_reporting_enabled = bool(int(row[0]))
+                self.location_reporting_enabled = bool(int(enabled))
         except (sqlite3.Error, ValueError, TypeError) as e:
             logging.warning(f"Could not read reporting preference; defaulting OFF: {e}")
             self._reporting_pref_was_unset = False
@@ -8186,14 +8200,15 @@ class RBCCommunityMap(QMainWindow):
         self.location_reporting_enabled = bool(enabled)
         try:
             with sqlite3.connect(DB_PATH) as conn:
-                conn.cursor().execute(
-                    """
+                upsert = """
                     INSERT INTO settings (setting_name, setting_value)
-                    VALUES ('locations_reporting_enabled', ?)
+                    VALUES (?, ?)
                     ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
-                    """,
-                    (1 if enabled else 0,),
-                )
+                """
+                conn.execute(upsert, ("locations_reporting_enabled", 1 if enabled else 0))
+                if enabled:
+                    # Only reached after the user agreed to REPORTING_CONSENT_TEXT.
+                    conn.execute(upsert, ("locations_reporting_terms", REPORTING_TERMS_VERSION))
                 conn.commit()
             logging.info("Location reporting %s", "enabled" if enabled else "disabled")
         except sqlite3.Error as e:
@@ -8210,7 +8225,10 @@ class RBCCommunityMap(QMainWindow):
         box = QMessageBox(self)
         box.setWindowTitle("Contribute Discovered Locations?")
         box.setIcon(QMessageBox.Icon.Question)
-        box.setText("Help keep the community map current?")
+        if getattr(self, "_reporting_terms_outdated", False):
+            box.setText("The location-sharing terms have changed. Keep sharing discovered locations?")
+        else:
+            box.setText("Help keep the community map current?")
         box.setInformativeText(REPORTING_CONSENT_TEXT)
         box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         box.setDefaultButton(QMessageBox.StandardButton.Yes)

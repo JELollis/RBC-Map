@@ -24,11 +24,11 @@ MODULE_NAMES = {
     "fold_quotes", "strip_quotes", "barman_tip_pattern", "canonical_street_label",
     "canonical_street_names_by_coordinate", "is_history_navigation",
 }
-MODULE_CONSTANTS = {"_QUOTE_FOLDS", "BARMAN_TIP_TABLES", "CITY_LIMIT_ALIASES", "HIDDEN_GUILD_RE", "REPORTING_CONSENT_TEXT", "GUILD_NAMES"}
+MODULE_CONSTANTS = {"_QUOTE_FOLDS", "BARMAN_TIP_TABLES", "CITY_LIMIT_ALIASES", "HIDDEN_GUILD_RE", "REPORTING_CONSENT_TEXT", "REPORTING_TERMS_VERSION", "GUILD_NAMES"}
 METHODS = (
     "_upsert_mover", "_known_mover_names", "_pick_known_name", "_apply_learned_mover", "_mark_reported",
     "learn_locations_from_barman_tips", "learn_guild_from_arrival", "extract_coordinates_from_html",
-    "load_location_reporting_setting", "on_reporting_action_toggled",
+    "load_location_reporting_setting", "on_reporting_action_toggled", "toggle_location_reporting",
 )
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "hidden_guild.html"
 CURLY_SCROLLS = "Scrolls ‘n’ Stuff"
@@ -303,6 +303,14 @@ def check_learning_wiring() -> None:
         assert process.index(learner) > gate, f"{learner} must run only when learning is allowed"
 
 
+def check_missions_not_moved_by_tips() -> None:
+    conn = _db()
+    conn.execute("INSERT INTO guilds (Name, `Column`, Row) VALUES ('Peacekeepers Mission 1', 'Emerald', '67th')")
+    window = _window(_namespace(conn))
+    window.learn_locations_from_barman_tips("<p>Pssst. Peacekeepers Mission 1 is right next to Vexation and 16th today.</p>")
+    assert _locations(conn, "guilds")["Peacekeepers Mission 1"] == ("Emerald", "67th"), "missions are fixed"
+
+
 def check_hidden_guild_arrival() -> None:
     conn = _db()
     window = _window(_namespace(conn))
@@ -346,6 +354,33 @@ def check_reporting_consent() -> None:
     assert window.location_reporting_enabled is False and window._reporting_pref_was_unset is True, (
         "nothing is reported before the user opts in"
     )
+
+    def stored(enabled, terms=None):
+        conn.execute("DELETE FROM settings")
+        conn.execute("INSERT INTO settings VALUES ('locations_reporting_enabled', ?)", (enabled,))
+        if terms is not None:
+            conn.execute("INSERT INTO settings VALUES ('locations_reporting_terms', ?)", (terms,))
+        w = _window(ns)
+        w.load_location_reporting_setting()
+        return w
+
+    # Opted in under the old terms (no version stored): paused and asked again.
+    old = stored(1)
+    assert old.location_reporting_enabled is False and old._reporting_pref_was_unset is True
+    assert old._reporting_terms_outdated is True, "existing opt-ins must see the new terms"
+    # Agreed to the current terms: keeps reporting, no prompt.
+    current = stored(1, ns["REPORTING_TERMS_VERSION"])
+    assert current.location_reporting_enabled is True and current._reporting_pref_was_unset is False
+    # Opted out: stays off and is not asked again.
+    off = stored(0)
+    assert off.location_reporting_enabled is False and off._reporting_pref_was_unset is False
+    # Agreeing records the terms version with the opt-in.
+    conn.execute("DELETE FROM settings")
+    ns["toggle_location_reporting"](_window(ns), True)
+    assert dict(conn.execute("SELECT setting_name, setting_value FROM settings")) == {
+        "locations_reporting_enabled": 1, "locations_reporting_terms": ns["REPORTING_TERMS_VERSION"],
+    }
+
     broken_ns = _namespace(conn, connect=Mock(side_effect=sqlite3.Error("unreadable")))
     broken = _window(broken_ns)
     broken.load_location_reporting_setting()
@@ -385,6 +420,7 @@ def main() -> None:
     check_seeded_guild_names_before_sync()
     check_history_navigation()
     check_learning_wiring()
+    check_missions_not_moved_by_tips()
     check_hidden_guild_arrival()
     check_reporting_consent()
     print("barman-tip, guild-arrival and reporting-consent checks passed")
