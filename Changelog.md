@@ -1137,3 +1137,6 @@ were never released separately; their changes ship here as 1.0.5.
 - Power Reference now routes to the same guild square as the main destination
   picker and records the destination in Recents. Battle Cloak uses the nearest
   known Peacekeepers Mission square.
+- Adding a character clears the previous character's route during sign-in and
+  loads the new profile's saved destination after login. Characters without a
+  saved destination show **No Destination Set**.

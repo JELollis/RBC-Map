@@ -5290,7 +5290,10 @@ class RBCCommunityMap(QMainWindow):
                 self.selected_character = character
                 self.character_list.setCurrentRow(self.character_list.count() - 1)
                 self.save_last_active_character(character_id)
+                self.pending_character_id_for_map = character_id
                 self._queue_password_login(name)
+                self.destination = None
+                self.update_minimap()
 
                 logging.debug(f"New character '{name}' added and selected. Logging out current user...")
 
