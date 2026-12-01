@@ -17,7 +17,7 @@ TREE = ast.parse(MAIN.read_text(encoding="utf-8"))
 MODULE_FUNCTIONS = {
     "utc_now_text", "ensure_mover_learned_at", "table_move_time", "expire_moved_locations", "next_move_time",
 }
-MODULE_CONSTANTS = {"MOVER_TABLES", "MOVE_TIME_FORMAT", "BUILDING_CLASS_MAP"}
+MODULE_CONSTANTS = {"MOVER_TABLES", "MOVE_TIME_FORMAT", "MOVE_EXPIRY_RECHECK_MS", "BUILDING_CLASS_MAP"}
 
 MOVE = "2026-12-02 03:40:00"
 BEFORE = "2026-12-02 03:00:00"
@@ -83,6 +83,22 @@ def check_expiry() -> None:
     assert not ns["expire_moved_locations"](conn, AFTER), "running again changes nothing"
 
     assert ns["next_move_time"](conn, AFTER) == "2026-12-06 00:00:00", "the guild move is next"
+
+    # A sync writing at the same moment: its rows carry the new move time and
+    # must not be cleared by the old one (each row is judged on its own deadline).
+    conn.execute("UPDATE shops SET `Column` = 'Cobalt', Row = '28th', next_update = '2026-12-02 09:40:00', "
+                 "learned_at = NULL WHERE Name = 'Feed Shop'")
+    conn.execute("UPDATE shops SET `Column` = 'Cobalt', Row = '29th' WHERE Name = 'Seen Before Move'")
+    ns["expire_moved_locations"](conn, AFTER)
+    shops = _locations(conn, "shops")
+    assert shops["Feed Shop"] == ("Cobalt", "28th"), "a freshly synced row survives an expiry at the same time"
+    assert shops["Seen Before Move"] == ("NA", "NA"), "an old row is still cleared"
+
+    # A row found only in game (no move time of its own) uses the table's.
+    conn.execute("INSERT INTO shops (Name, `Column`, Row, learned_at) VALUES ('Found In Game', 'Ivy', '1st', ?)",
+                 (BEFORE,))
+    ns["expire_moved_locations"](conn, "2026-12-02 09:40:01")
+    assert _locations(conn, "shops")["Found In Game"] == ("NA", "NA")
     assert ns["next_move_time"](conn, "2026-12-07 00:00:00") is None
 
 
@@ -119,6 +135,7 @@ def check_sync_keeps_newer_learned_locations() -> None:
     conn.execute(
         "INSERT INTO shops (Name, `Column`, Row, learned_at) VALUES ('Only Learned', 'Chagrin', '29th', ?)", (AFTER,)
     )
+    conn.commit()  # the app's sync always starts on a fresh connection
     snapshot = {
         "last_updated": "2026-12-02 03:50:00 UTC",
         "shops_next_update": "2026-12-02 09:40:00",
@@ -172,14 +189,65 @@ def check_timer_and_refresh() -> None:
     window.refresh_map_data_from_db.assert_called_once()
     assert timers and timers[0].started is not None, "the timer is armed for the next (guild) move"
 
-    soon = (datetime.now(timezone.utc) + timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
+    soon = (datetime.now(timezone.utc) + timedelta(seconds=20)).strftime("%Y-%m-%d %H:%M:%S")
     ns["_schedule_move_expiry"](window, soon)
-    assert 290_000 <= timers[0].started <= 302_000, timers[0].started
-    far = (datetime.now(timezone.utc) + timedelta(days=60)).strftime("%Y-%m-%d %H:%M:%S")
-    ns["_schedule_move_expiry"](window, far)
-    assert timers[0].started == 2_000_000_000, "long waits are capped and re-armed when they fire"
+    assert 15_000 <= timers[0].started <= 22_000, timers[0].started
+    later = (datetime.now(timezone.utc) + timedelta(hours=5)).strftime("%Y-%m-%d %H:%M:%S")
+    ns["_schedule_move_expiry"](window, later)
+    assert timers[0].started == 60_000, "waits re-check the wall clock every minute (sleep-safe)"
     ns["_schedule_move_expiry"](window, None)
     assert timers[0].started is None
+
+
+def check_sync_takes_write_lock() -> None:
+    sync = ast.unparse(_class_method("update_database_with_json"))
+    lock = sync.index("BEGIN IMMEDIATE")
+    assert lock < sync.index("learned_at > ?"), "the write lock is taken before sightings are read"
+    assert lock < sync.index("SET `Column` = 'NA'"), "and before the reset"
+
+
+class _Button:
+    def __init__(self, **props):
+        self.props, self.enabled = dict(props), True
+
+    def property(self, name):
+        return self.props.get(name)
+
+    def setProperty(self, name, value):
+        self.props[name] = value
+
+    def isEnabled(self):
+        return self.enabled
+
+    def setEnabled(self, flag):
+        self.enabled = flag
+
+
+def check_power_reference_uses_current_location() -> None:
+    cls = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == "PowersDialog")
+    methods = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in {"set_destination", "_configure_destination_button"}]
+    ns = {"QMessageBox": Mock(), "sqlite3": sqlite3, "logging": logging}
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), ns)
+
+    def dialog(guilds):
+        parent = SimpleNamespace(guilds_coordinates=guilds, selected_character={"id": 1}, set_map_destination=Mock())
+        d = SimpleNamespace(parent=parent, set_destination_button=_Button(guild="Thieves Guild 1", Column=111, Row=51))
+        d._configure_destination_button = lambda guild, col, row: ns["_configure_destination_button"](d, guild, col, row)
+        return d
+
+    moved = dialog({"Thieves Guild 1": (120, 60)})
+    ns["set_destination"](moved)
+    moved.parent.set_map_destination.assert_called_once_with(1, (120, 60)), "saves the guild's current spot"
+
+    ns["QMessageBox"].reset_mock()
+    expired = dialog({})
+    ns["set_destination"](expired)
+    expired.parent.set_map_destination.assert_not_called()
+    assert ns["QMessageBox"].warning.called, "an expired guild location is not saved"
+
+    unchanged = dialog({"Thieves Guild 1": (111, 51)})
+    ns["set_destination"](unchanged)
+    unchanged.parent.set_map_destination.assert_called_once_with(1, (111, 51))
 
 
 def check_wiring() -> None:
@@ -199,6 +267,8 @@ def main() -> None:
     check_sightings_are_stamped()
     check_sync_keeps_newer_learned_locations()
     check_timer_and_refresh()
+    check_sync_takes_write_lock()
+    check_power_reference_uses_current_location()
     check_wiring()
     print("move-expiry checks passed")
 

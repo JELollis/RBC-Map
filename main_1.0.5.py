@@ -247,6 +247,7 @@ GUILD_NAMES = tuple(
 # Tables whose rows move on the bot's schedule (AUD-057).
 MOVER_TABLES = ("shops", "guilds")
 MOVE_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"  # UTC, as stored in next_update
+MOVE_EXPIRY_RECHECK_MS = 60_000  # longest wait between move-time checks
 
 
 def utc_now_text() -> str:
@@ -272,20 +273,24 @@ def expire_moved_locations(conn: sqlite3.Connection, now: str) -> bool:
     """Clear shop/guild locations once their move time has passed (AUD-057).
 
     Every shop (or guild) moves at the time the bot reports, so after it any
-    location seen before then is stale. Locations seen after the move
-    (``learned_at``) are kept, and Peacekeepers Missions never move. Returns
-    True if anything was cleared.
+    location seen before then is stale. Each row is judged against its own
+    move time (``next_update``); a row found only in game has none and uses
+    the table's. Locations seen after the move (``learned_at``) are kept, and
+    Peacekeepers Missions never move.
+
+    Each table is cleared in one UPDATE, so a sync writing new rows (with a
+    later move time) at the same moment cannot have them cleared by a
+    deadline read earlier. Returns True if anything was cleared.
     """
     cleared = False
     for table in MOVER_TABLES:
-        move_at = table_move_time(conn, table)
-        if not move_at or move_at > now:
-            continue
+        deadline = f"COALESCE(next_update, (SELECT MAX(next_update) FROM {table}))"
         missions = " AND Name NOT LIKE 'Peacekeepers Mission%'" if table == "guilds" else ""
         cur = conn.execute(
             f"UPDATE {table} SET `Column` = 'NA', Row = 'NA' "
-            f"WHERE (`Column` <> 'NA' OR Row <> 'NA') AND (learned_at IS NULL OR learned_at < ?){missions}",
-            (move_at,),
+            f"WHERE (`Column` <> 'NA' OR Row <> 'NA') AND {deadline} <= ? "
+            f"AND (learned_at IS NULL OR learned_at < {deadline}){missions}",
+            (now,),
         )
         cleared = cleared or cur.rowcount > 0
     return cleared
@@ -3686,8 +3691,10 @@ class RBCCommunityMap(QMainWindow):
             logging.warning("Unreadable move time %r; expiry timer not set", upcoming)
             return
         delay_ms = int((move_at - datetime.now(timezone.utc)).total_seconds() * 1000) + 1000
-        # QTimer takes a 32-bit interval; a later move re-arms when this fires.
-        timer.start(max(1000, min(delay_ms, 2_000_000_000)))
+        # Qt timers count awake time only (a sleeping laptop pauses them), so
+        # re-check the wall clock at least every minute rather than waiting the
+        # whole interval; each check re-arms the timer.
+        timer.start(max(1000, min(delay_ms, MOVE_EXPIRY_RECHECK_MS)))
 
     def _on_startup_update_finished(self, ok: bool, msg: str):
         # Refresh any UI that depends on DB state (no heavy work here)
@@ -8050,6 +8057,10 @@ class RBCCommunityMap(QMainWindow):
         try:
             with sqlite3.connect(DB_PATH) as conn:
                 cursor = conn.cursor()
+                # Take the write lock before reading in-game sightings, so a
+                # discovery saved by the UI thread can't land between that read
+                # and the reset below and be lost (AUD-057).
+                cursor.execute("BEGIN IMMEDIATE")
 
                 scrape_timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
                 guilds_next = data.get("guilds_next_update")
@@ -10811,6 +10822,23 @@ class PowersDialog(QDialog):
         guild = self.set_destination_button.property("guild")
         col = self.set_destination_button.property("Column")
         row = self.set_destination_button.property("Row")
+
+        # A guild can move (or its location expire) while this window is open.
+        # Use the map's current location; missions never move.
+        if guild and not str(guild).startswith("Peacekeepers Mission"):
+            current = self.parent.guilds_coordinates.get(guild)
+            if current is None:
+                QMessageBox.warning(
+                    self,
+                    "Location Unknown",
+                    f"{guild} has moved and its new location isn't known yet. "
+                    "Try Update Data or check the guild list later.",
+                )
+                return
+            if tuple(current) != (col, row):
+                self._configure_destination_button(guild, *current)
+                col = self.set_destination_button.property("Column")
+                row = self.set_destination_button.property("Row")
 
         if not self.set_destination_button.isEnabled() or not guild or not self.parent.selected_character:
             QMessageBox.warning(
