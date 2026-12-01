@@ -185,6 +185,43 @@ def check_new_character_clears_route(tree: ast.Module) -> None:
     db.close()
 
 
+def check_character_selection_loads_destination(tree: ast.Module) -> None:
+    """Selecting a saved character must load its latest destination and still
+    reach the webview switch (a NameError here once skipped the switch)."""
+    db = sqlite3.connect(":memory:")
+    db.executescript("""
+        CREATE TABLE destinations (id INTEGER PRIMARY KEY, character_id, col, row, timestamp);
+        INSERT INTO destinations VALUES (1, 2, 10, 20, '2026-01-01 00:00:00');
+        INSERT INTO destinations VALUES (2, 2, 30, 40, '2026-01-01 00:00:00');
+    """)
+    namespace = dict(
+        logging=logging, sqlite3=SimpleNamespace(connect=lambda _: db, Error=sqlite3.Error), DB_PATH=None,
+    )
+    names = ("on_character_selected", "load_last_destination_for_character")
+    methods = [class_method(tree, name) for name in names]
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), namespace)
+    window = type("Window", (), {name: namespace[name] for name in names})()
+    window.characters = [{"id": 1, "name": "Alice"}, {"id": 2, "name": "Bob"}]
+    window.destination = (1, 1)
+    window._queue_password_login, window.save_last_active_character = Mock(), Mock()
+    window.update_minimap, window.switch_to_character = Mock(), Mock()
+    item = Mock()
+    item.text.return_value = "Bob"
+
+    window.on_character_selected(item)
+    assert window.destination == (30, 40), "the latest saved destination must win timestamp ties"
+    assert window.pending_character_id_for_map == 2
+    window.update_minimap.assert_called_once()
+    window.switch_to_character.assert_called_once_with("Bob")
+
+    window.switch_to_character.reset_mock()
+    item.text.return_value = "Alice"
+    window.on_character_selected(item)
+    assert window.destination is None, "a character without a saved destination must clear the map"
+    window.switch_to_character.assert_called_once_with("Alice")
+    db.close()
+
+
 def main() -> int:
     tree = ast.parse(MAIN.read_text(encoding="utf-8"))
     check_rejected_cookie_queues_password(tree)
@@ -194,6 +231,7 @@ def main() -> int:
     check_login_finder_behavior(tree)
     check_pending_map_state_initialized(tree)
     check_new_character_clears_route(tree)
+    check_character_selection_loads_destination(tree)
     print("auto-login checks passed")
     return 0
 

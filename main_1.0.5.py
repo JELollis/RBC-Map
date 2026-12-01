@@ -5028,7 +5028,7 @@ class RBCCommunityMap(QMainWindow):
         self.pending_character_id_for_map = character_id
         self._queue_password_login(character_name)
         self.save_last_active_character(character_id)
-        self.destination = coords
+        self.load_last_destination_for_character(character_id)
         self.update_minimap()
 
         # Inject cookie and trigger page reload
