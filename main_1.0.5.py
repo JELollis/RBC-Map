@@ -3423,6 +3423,8 @@ class RBCCommunityMap(QMainWindow):
 
         # Self-learning building cache
         self._seen_buildings: set[tuple[str, str, str]] = set()
+        # True while a map reload after a move-time clear is still owed.
+        self._move_expiry_refresh_owed = False
 
         # Crowdsourced reporting prefs (populated by _init_reporting_prefs()).
         self.location_reporting_enabled = True
@@ -3686,7 +3688,7 @@ class RBCCommunityMap(QMainWindow):
             self._move_expiry_refresh_owed = not reloaded
             if not reloaded:
                 logging.warning("Map still shows cleared locations; retrying the reload shortly")
-        self._schedule_move_expiry(upcoming, retry=self._move_expiry_refresh_owed)
+        self._schedule_move_expiry(upcoming, retry=getattr(self, "_move_expiry_refresh_owed", False))
 
     def _schedule_move_expiry(self, upcoming: str | None, retry: bool = False) -> None:
         """Fire expire_moved_locations_now just after the next move time.

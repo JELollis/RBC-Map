@@ -234,6 +234,39 @@ def check_timer_and_refresh() -> None:
     assert timers[0].started <= 22_000, timers[0].started
 
 
+def check_first_pass_with_nothing_to_clear() -> None:
+    """The normal launch: initialize_database already cleared old spots, so the
+    window's first expiry pass clears nothing. It must not need any state that
+    only a clear or an error would have set."""
+    ns = _namespace(DB_PATH=None)
+    conn = _db()
+    ns["expire_moved_locations"](conn, AFTER)  # as initialize_database does at startup
+    ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+    ns["utc_now_text"] = lambda: AFTER
+    started = []
+    ns["QTimer"] = lambda _parent: SimpleNamespace(
+        timeout=SimpleNamespace(connect=lambda fn: None), setSingleShot=lambda flag: None,
+        stop=lambda: None, start=started.append,
+    )
+    methods = [_class_method("expire_moved_locations_now"), _class_method("_schedule_move_expiry")]
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), ns)
+
+    class FreshWindow:  # no expiry attributes set yet
+        refresh_map_data_from_db = Mock()
+
+    window = FreshWindow()
+    window._schedule_move_expiry = lambda *a, **k: ns["_schedule_move_expiry"](window, *a, **k)
+    window.expire_moved_locations_now = lambda: ns["expire_moved_locations_now"](window)
+    ns["expire_moved_locations_now"](window)  # must not raise
+    window.refresh_map_data_from_db.assert_not_called()
+    assert started, "the timer is still armed for the next move"
+
+    init = ast.unparse(_class_method("__init__"))
+    assert init.index("self._move_expiry_refresh_owed = False") < init.index("expire_moved_locations_now"), (
+        "the constructor sets the flag before the first expiry pass"
+    )
+
+
 def check_sync_takes_write_lock() -> None:
     sync = ast.unparse(_class_method("update_database_with_json"))
     lock = sync.index("BEGIN IMMEDIATE")
@@ -403,6 +436,7 @@ def main() -> None:
     check_sightings_are_stamped()
     check_sync_keeps_newer_learned_locations()
     check_timer_and_refresh()
+    check_first_pass_with_nothing_to_clear()
     check_sync_takes_write_lock()
     check_sync_preserves_concurrent_sighting()
     check_power_reference_uses_current_location()
