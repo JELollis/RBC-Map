@@ -78,6 +78,14 @@ def check_seeding(ns: dict, css_dir: Path) -> None:
     seed(conn)
     assert not conn.execute("SELECT 1 FROM css_profiles WHERE profile_name = 'Fern'").fetchone()
 
+    # A selection left on a deleted user "Fern" by an older build must not turn
+    # into the bundled Fern on upgrade.
+    conn = _db()
+    conn.execute("UPDATE settings SET setting_value = 'Fern' WHERE setting_name = 'css_profile'")
+    seed(conn)
+    assert _setting(conn, "css_profile") == "Default", "dangling selection must reset to Default"
+    assert conn.execute("SELECT 1 FROM css_profiles WHERE profile_name = 'Fern'").fetchone()
+
     # An existing user profile named Fern is never overwritten or re-pointed.
     conn = _db()
     conn.execute("INSERT INTO css_profiles VALUES ('Fern')")
@@ -115,6 +123,18 @@ def check_resolver(ns: dict) -> None:
     # A mapped file that is missing falls back to stored rules.
     conn.execute("INSERT INTO settings VALUES ('css_profile_file:Mine', 'missing.css')")
     assert resolve(conn, "Mine") == css
+
+    # Rules saved beside a mapping (by an older build) win over the bundled file.
+    conn.execute("INSERT INTO css_profiles VALUES ('Fern')")
+    conn.execute("INSERT INTO custom_css VALUES ('Fern', 'BODY', 'color: pink;')")
+    conn.execute("INSERT INTO settings VALUES ('css_profile_file:Fern', 'fern.css')")
+    assert resolve(conn, "Fern") == "BODY { color: pink; }"
+
+    # A mapping for a deleted profile is ignored.
+    conn.execute("DELETE FROM custom_css WHERE profile_name = 'Fern'")
+    assert resolve(conn, "Fern").startswith("/*"), "mapped, existing, rule-less Fern reads the file"
+    conn.execute("DELETE FROM css_profiles WHERE profile_name = 'Fern'")
+    assert resolve(conn, "Fern") == "", "a deleted profile must not resolve to the bundled file"
 
 
 def check_dialog_apply_and_delete(ns: dict) -> None:

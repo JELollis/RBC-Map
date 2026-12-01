@@ -2289,16 +2289,24 @@ def resolve_css_profile(conn: sqlite3.Connection, profile: str) -> str:
 
     Stored rules are read in insertion order (``ORDER BY rowid``) so ``@import``
     statements and later overrides keep their original position (AUD-056).
+
+    The bundled file is used only while the profile still exists and has no
+    stored rules. This build never stores rules for a mapped profile, so rules
+    beside a mapping were saved by an older build that did not know about the
+    mapping, and the user's edits win.
     """
-    filename = css_profile_file(conn, profile)
-    if filename:
-        css = read_packaged_css(filename)
-        if css is not None:
-            return css
     rules = conn.execute(
         "SELECT element, value FROM custom_css WHERE profile_name = ? ORDER BY rowid",
         (profile,),
     ).fetchall()
+    filename = css_profile_file(conn, profile)
+    profile_exists = conn.execute(
+        "SELECT 1 FROM css_profiles WHERE profile_name = ?", (profile,)
+    ).fetchone()
+    if filename and profile_exists and not rules:
+        css = read_packaged_css(filename)
+        if css is not None:
+            return css
     return "\n".join(f"{element} {{ {value} }}" for element, value in rules)
 
 
@@ -2308,6 +2316,16 @@ def seed_packaged_css_profiles(conn: sqlite3.Connection) -> None:
     An existing profile with the same name is left alone, and a seeded theme the
     user later deletes is not recreated.
     """
+    # Older builds left the active setting on a deleted profile. Repair that
+    # first, so a bundled theme seeded under the same name never becomes active
+    # (and starts loading its external fonts/images) without the user choosing it.
+    conn.execute(
+        """
+        UPDATE settings SET setting_value = 'Default'
+        WHERE setting_name = 'css_profile'
+          AND setting_value NOT IN (SELECT profile_name FROM css_profiles)
+        """
+    )
     for profile, filename in PACKAGED_CSS_PROFILES.items():
         marker = CSS_SEEDED_PREFIX + profile
         if conn.execute("SELECT 1 FROM settings WHERE setting_name = ?", (marker,)).fetchone():
