@@ -130,6 +130,14 @@ Install Node.js and ensure the `node` command is on your PATH before running
 `python tools/check_auto_login.py`. The checker uses Node.js to test the generated
 login-form JavaScript. Node.js is only needed for this test.
 
+### Run the release-version checks
+
+`python tools/check_release_version.py` runs the release workflow's own
+checksum-writing PowerShell lines and checks the bytes they produce. It uses
+`pwsh` (PowerShell 7) or, on Windows, the built-in `powershell`. Without
+either, the byte test is skipped locally and the remaining checks still run;
+in CI it is required, and GitHub-hosted runners include `pwsh`.
+
 ## Code signing policy
 
 Windows release artifacts may use the SignPath Foundation open-source signing

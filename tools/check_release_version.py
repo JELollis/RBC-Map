@@ -7,6 +7,7 @@ version bump changes that line, the entry-point filename and ``VERSION_NUMBER``.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -87,11 +88,16 @@ def windows_checksum_script(version: str) -> str:
     return "\n".join(lines[start:start + 2]).replace("${{ env.RELEASE_VERSION }}", version)
 
 
-def check_windows_checksum_bytes(version: str) -> None:
+def check_windows_checksum_bytes(version: str) -> bool:
+    """Run the checksum lines and check their bytes; return False if skipped locally."""
     script = windows_checksum_script(version)
     shell = shutil.which("pwsh") or shutil.which("powershell")
     if shell is None:
-        raise SystemExit("release-version checks require PowerShell (pwsh) to test the Windows checksum bytes")
+        message = "Windows checksum byte test skipped: PowerShell (pwsh) not found"
+        if os.environ.get("CI"):
+            raise SystemExit(f"{message} (CI requires it; GitHub-hosted runners include pwsh)")
+        print(message)
+        return False
     with tempfile.TemporaryDirectory() as tmp:
         prelude = (
             "$ErrorActionPreference = 'Stop'\n"
@@ -103,6 +109,7 @@ def check_windows_checksum_bytes(version: str) -> None:
         written = (Path(tmp) / f"RBC-Map-Installer-{version}.exe.sha256").read_bytes()
     expected = f"{'ab' * 32}  RBC-Map-Installer-{version}.exe\n".encode("ascii")
     assert written == expected, f"checksum file must be ASCII with one LF and no BOM, got {written!r}"
+    return True
 
 
 def check_detector_self_test() -> None:
@@ -121,8 +128,9 @@ def main() -> None:
     check_detector_self_test()
     version = check_single_version_literal()
     check_version_matches_app(version)
-    check_windows_checksum_bytes(version)
-    print(f"release-version checks passed ({version})")
+    tested_bytes = check_windows_checksum_bytes(version)
+    note = "" if tested_bytes else "; checksum bytes not tested"
+    print(f"release-version checks passed ({version}{note})")
 
 
 if __name__ == "__main__":
