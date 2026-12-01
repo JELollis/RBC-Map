@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import ast
+import logging
 import os
 import sqlite3
 import subprocess
 import sys
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Type
 from unittest.mock import Mock
 
@@ -79,6 +81,68 @@ def _ensure_qt() -> bool:
     return _probe_qt() and _bind_qt()
 
 
+def check_destinations(tree: ast.Module) -> None:
+    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript("""
+            CREATE TABLE destinations (id INTEGER PRIMARY KEY, character_id, col, row, timestamp);
+            CREATE TABLE recent_destinations (id INTEGER PRIMARY KEY, character_id, col, row, timestamp);
+        """)
+        namespace = dict(
+            DB_PATH=None, sqlite3=SimpleNamespace(connect=lambda _: db, Error=sqlite3.Error),
+            logging=logging, QMessageBox=Mock(),
+        )
+
+        def bind(class_name, *names):
+            methods = [node for node in classes[class_name].body if getattr(node, "name", None) in names]
+            assert len(methods) == len(names)
+            exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), namespace)
+            return type(class_name, (), {name: namespace[name] for name in names})()
+
+        window = bind(
+            "RBCCommunityMap", "set_map_destination", "save_to_recent_destinations",
+            "load_last_destination_for_character", "get_current_destination", "calculate_ap_cost",
+        )
+        window.selected_character = {"id": 2}
+        window.update_minimap = Mock()
+        window.selected_route_label, window.manual_route_selection = "Transit Route", True
+        window.guilds_coordinates = {
+            "Empaths Guild 1": (135, 109),
+            "Peacekeepers Mission 1": (119, 135),
+            "Peacekeepers Mission 2": (83, 67),
+        }
+        window.column_start, window.row_start, window.zoom_level = 118, 134, 3
+        window.columns, window.rows = {"Emerald": 118, "Unicorn": 82}, {"67th": 134, "33rd": 66}
+        panel = bind(
+            "PowersDialog", "_resolve_destination_for_power", "_enable_nearest_peacekeeper_mission",
+            "_configure_destination_button", "set_destination",
+        )
+        panel.parent = window
+        panel.character_x, panel.character_y = 82, 66
+        panel.set_destination_button = QPushButton()
+
+        panel._resolve_destination_for_power("Locate 1", "Empaths Guild 1")
+        panel.set_destination()
+        assert window.destination == (135, 109)
+        assert not window.manual_route_selection and window.selected_route_label is None
+        assert db.execute("SELECT character_id, col, row FROM recent_destinations").fetchall() == [(2, 135, 109)]
+        window.update_minimap.assert_called_once()
+
+        panel._resolve_destination_for_power("Battle Cloak", None)
+        panel.set_destination()
+        assert window.destination == (83, 67), "panning must not affect the nearest mission"
+        db.execute("UPDATE destinations SET timestamp = '2026-01-01 00:00:00'")
+        assert window.get_current_destination(2) == (83, 67)
+        window.destination = None
+        window.load_last_destination_for_character(2)
+        assert window.destination == (83, 67)
+        window.guilds_coordinates.clear()
+        panel._resolve_destination_for_power("Battle Cloak", None)
+        assert panel.set_destination_button.property("guild") == "Peacekeepers Mission 2"
+        assert panel.set_destination_button.property("Column") == 83
+        assert panel.set_destination_button.property("Row") == 67
+
+
 def main() -> None:
     if not _ensure_qt():
         message = "powers details checks skipped: Qt unavailable"
@@ -140,6 +204,7 @@ def main() -> None:
         panel._resolve_destination_for_power.assert_called_with("Power B", None)
         panel.close()
     app.processEvents()
+    check_destinations(tree)
     print("powers details checks passed")
 
 

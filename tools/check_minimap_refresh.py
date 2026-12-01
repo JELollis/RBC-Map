@@ -264,7 +264,32 @@ def minimap_textures_reused_until_theme_changes() -> None:
     assert app.minimap_texture_urls["shop"] == "https://example.test/b.png"
 
 
+def failed_redraw_releases_update_guard() -> None:
+    update_minimap = _load_methods({"update_minimap"})["update_minimap"]
+    draws = []
+
+    def draw_minimap():
+        draws.append(True)
+        if len(draws) == 1:
+            raise RuntimeError("simulated redraw failure")
+
+    app = SimpleNamespace(
+        is_updating_minimap=False, selected_route_path=None,
+        refresh_compass_state=lambda: None, draw_minimap=draw_minimap, update_info_frame=lambda: None,
+    )
+    try:
+        update_minimap(app)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("the simulated redraw failure should propagate")
+    assert app.is_updating_minimap is False, "a failed redraw must release the update guard"
+    update_minimap(app)
+    assert len(draws) == 2, "the next redraw must run after a failure"
+
+
 def main() -> None:
+    failed_redraw_releases_update_guard()
     learned_shop_refreshes_once_and_reports_once()
     refresh_failure_does_not_drop_report()
     map_refresh_uses_map_only_load()
