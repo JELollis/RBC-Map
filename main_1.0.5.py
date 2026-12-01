@@ -816,6 +816,7 @@ if TYPE_CHECKING:
         def apply_custom_css(self, css: str) -> None: ...
         def calculate_ap_cost(self, start, end) -> int: ...
         def set_map_destination(self, character_id: int, coords: tuple[int, int]) -> None: ...
+        def switch_css_profile(self, profile_name: str) -> None: ...
         def update_minimap(self) -> None: ...
 
 # -----------------------
@@ -8718,10 +8719,9 @@ class CSSCustomizationDialog(QDialog):
             self.profile_dropdown.setCurrentText("Default")
             if was_active and self.parent:
                 parent = cast("MainWindowType", self.parent)
-                parent.current_css_profile = "Default"
-                parent.apply_minimap_colors_from_css()
-                if parent.character_x is not None and parent.character_y is not None:
-                    parent.update_minimap()
+                # Same path as a profile switch: page CSS, minimap colors and
+                # the window palette all follow Default again.
+                parent.switch_css_profile("Default")
                 # Reload so the deleted theme's injected stylesheet is dropped.
                 parent.website_frame.reload()
         except sqlite3.Error as e:

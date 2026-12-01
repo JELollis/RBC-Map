@@ -173,8 +173,7 @@ def check_dialog_apply_and_delete(ns: dict) -> None:
         dropdown = Mock()
         dropdown.currentText.return_value = profile
         parent = SimpleNamespace(
-            current_css_profile=profile, apply_minimap_colors_from_css=Mock(), update_minimap=Mock(),
-            website_frame=Mock(), character_x=None, character_y=None,
+            current_css_profile=profile, switch_css_profile=Mock(), website_frame=Mock(),
         )
         methods["_delete_profile"](SimpleNamespace(profile_dropdown=dropdown, _load_profiles=Mock(), parent=parent))
         return parent
@@ -184,6 +183,7 @@ def check_dialog_apply_and_delete(ns: dict) -> None:
     parent = delete("Spare")
     assert _setting(conn, "css_profile") == "Fern"
     parent.website_frame.reload.assert_not_called()
+    parent.switch_css_profile.assert_not_called()
 
     # Deleting the active profile switches the app back to Default.
     conn.execute("INSERT OR REPLACE INTO settings VALUES ('css_profile_file:Fern', 'fern.css')")
@@ -192,9 +192,10 @@ def check_dialog_apply_and_delete(ns: dict) -> None:
     assert _setting(conn, "css_seeded:Fern") == "1", "deleting keeps the seeded marker"
     assert not conn.execute("SELECT 1 FROM css_profiles WHERE profile_name = 'Fern'").fetchone()
     assert _setting(conn, "css_profile") == "Default", "a deleted active profile must not stay selected"
-    assert parent.current_css_profile == "Default"
+    # Same path as a profile switch, so page CSS, minimap and window palette
+    # all return to Default.
+    parent.switch_css_profile.assert_called_once_with("Default")
     parent.website_frame.reload.assert_called_once()
-    parent.apply_minimap_colors_from_css.assert_called_once()
 
 
 def check_undecodable_file_falls_back() -> None:
@@ -204,9 +205,10 @@ def check_undecodable_file_falls_back() -> None:
         assert ns["read_packaged_css"]("fern.css") is None
         conn = _db()
         conn.execute("INSERT INTO css_profiles VALUES ('Fern')")
-        conn.execute("INSERT INTO custom_css VALUES ('Fern', 'BODY', 'color: pink;')")
         conn.execute("INSERT INTO settings VALUES ('css_profile_file:Fern', 'fern.css')")
-        assert ns["resolve_css_profile"](conn, "Fern") == "BODY { color: pink; }"
+        # No stored rules, so the resolver really tries the file; the decode
+        # failure must fall back (to no rules) instead of raising.
+        assert ns["resolve_css_profile"](conn, "Fern") == ""
 
 
 def check_default_rules_survive_relaunch() -> None:
