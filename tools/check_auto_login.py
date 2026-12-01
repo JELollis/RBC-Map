@@ -192,7 +192,7 @@ def check_character_selection_loads_destination(tree: ast.Module) -> None:
     db.executescript("""
         CREATE TABLE destinations (id INTEGER PRIMARY KEY, character_id, col, row, timestamp);
         INSERT INTO destinations VALUES (1, 2, 10, 20, '2026-01-01 00:00:00');
-        INSERT INTO destinations VALUES (2, 2, 30, 40, '2026-01-01 00:00:00');
+        INSERT INTO destinations VALUES (2, 2, 30, 40, '2025-01-01 00:00:00');
     """)
     namespace = dict(
         logging=logging, sqlite3=SimpleNamespace(connect=lambda _: db, Error=sqlite3.Error), DB_PATH=None,
@@ -209,7 +209,7 @@ def check_character_selection_loads_destination(tree: ast.Module) -> None:
     item.text.return_value = "Bob"
 
     window.on_character_selected(item)
-    assert window.destination == (30, 40), "the latest saved destination must win timestamp ties"
+    assert window.destination == (30, 40), "the latest save must win even if the clock moved backward"
     assert window.pending_character_id_for_map == 2
     window.update_minimap.assert_called_once()
     window.switch_to_character.assert_called_once_with("Bob")

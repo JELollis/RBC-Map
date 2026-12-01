@@ -2465,7 +2465,7 @@ def load_data(load_session: bool = True) -> tuple:
                             SELECT col, row
                             FROM destinations
                             WHERE character_id = ?
-                            ORDER BY timestamp DESC, id DESC
+                            ORDER BY id DESC
                             LIMIT 1
                             """,
                             (character_id,),
@@ -5534,7 +5534,7 @@ class RBCCommunityMap(QMainWindow):
             with sqlite3.connect(DB_PATH) as conn:
                 cursor = conn.cursor()
                 cursor.execute(
-                    "SELECT col, row FROM destinations WHERE character_id = ? ORDER BY timestamp DESC, id DESC LIMIT 1",
+                    "SELECT col, row FROM destinations WHERE character_id = ? ORDER BY id DESC LIMIT 1",
                     (character_id,)
                 )
                 result = cursor.fetchone()
@@ -6758,20 +6758,21 @@ class RBCCommunityMap(QMainWindow):
         """
         if not self.is_updating_minimap:
             self.is_updating_minimap = True
+            try:
+                # Recalculate automatic routes as the player moves or learned
+                # locations change. Manual overlay selections remain sticky.
+                self.refresh_compass_state()
 
-            # Recalculate automatic routes as the player moves or learned
-            # locations change. Manual overlay selections remain sticky.
-            self.refresh_compass_state()
+                self.draw_minimap()
+                self.update_info_frame()
 
-            self.draw_minimap()
-            self.update_info_frame()
-
-            # Only refresh the overlay if it exists AND we're not mid-selection
-            if hasattr(self, 'compass_overlay') and self.compass_overlay.isVisible():
-                if not self.selected_route_path:  # ⬅ only re-show if no manual route is selected
-                    self.show_compass_overlay()
-
-            self.is_updating_minimap = False
+                # Only refresh the overlay if it exists AND we're not mid-selection
+                if hasattr(self, 'compass_overlay') and self.compass_overlay.isVisible():
+                    if not self.selected_route_path:  # ⬅ only re-show if no manual route is selected
+                        self.show_compass_overlay()
+            finally:
+                # A failed redraw must not block every later redraw.
+                self.is_updating_minimap = False
 
     def find_nearest_location(self, x, y, locations):
         """
@@ -6877,7 +6878,7 @@ class RBCCommunityMap(QMainWindow):
         with sqlite3.connect(DB_PATH) as conn:
             cursor = conn.cursor()
             cursor.execute(
-                "SELECT col, row FROM destinations WHERE character_id = ? ORDER BY timestamp DESC, id DESC LIMIT 1",
+                "SELECT col, row FROM destinations WHERE character_id = ? ORDER BY id DESC LIMIT 1",
                 (character_id,),
             )
             result = cursor.fetchone()
