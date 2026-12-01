@@ -9,10 +9,11 @@ from pathlib import Path
 from types import MethodType, SimpleNamespace
 
 from bs4 import BeautifulSoup
+from entry_point import main_path
 
 
 ROOT = Path(__file__).resolve().parent.parent
-MAIN = ROOT / "main_1.0.5.py"
+MAIN = main_path()
 
 
 def _load_methods(names):

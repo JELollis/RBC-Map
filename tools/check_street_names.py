@@ -6,10 +6,11 @@ import re
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
+from entry_point import main_path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MAIN = ROOT / "main_1.0.5.py"
+MAIN = main_path()
 
 
 def load_helpers():

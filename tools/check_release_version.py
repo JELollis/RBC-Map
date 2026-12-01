@@ -8,15 +8,25 @@ version bump changes that line, the entry-point filename and ``VERSION_NUMBER``.
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
+
+from entry_point import main_path
 
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "release-build.yml"
+VALIDATION = ROOT / ".github" / "workflows" / "python-validation.yml"
 SPEC = ROOT / "tools" / "packaging" / "rbc-map.spec"
 NSIS = ROOT / "tools" / "packaging" / "RBC Community Map.nsi"
-VERSION_LITERAL = re.compile(r"(?<![\d.])\d+\.\d+\.\d+(?!\.?\d)")
+# Three- or four-part versions (1.0.5, 1.0.5.0), not two-part ones like 3.13 or 22.04.
+VERSION_LITERAL = re.compile(r"(?<![\d.])\d+\.\d+\.\d+(?:\.\d+)?(?!\d)")
+ENTRY_POINT_LITERAL = re.compile(r"main_\d+\.\d+\.\d+")
 RELEASE_LINE = re.compile(r'^  RELEASE_VERSION: "(\d+\.\d+\.\d+)"$', re.MULTILINE)
+# Tool and action versions are not the app version, so a patch pin there is fine.
+TOOL_VERSION_LINE = re.compile(r"^\s*(-\s*)?(uses:|python-version:|PYTHON_VERSION:)")
 
 
 def release_version(text: str) -> str:
@@ -25,57 +35,93 @@ def release_version(text: str) -> str:
     return matches[0]
 
 
+def stray_versions(path: Path, text: str) -> list[str]:
+    return [
+        f"{path.relative_to(ROOT).as_posix()}:{number}: {line.strip()}"
+        for number, line in enumerate(text.splitlines(), start=1)
+        if VERSION_LITERAL.search(line) and not RELEASE_LINE.match(line) and not TOOL_VERSION_LINE.match(line)
+    ]
+
+
 def check_single_version_literal() -> str:
     text = WORKFLOW.read_text(encoding="utf-8")
     version = release_version(text)
-    strays = [
-        f"release-build.yml:{number}: {line.strip()}"
-        for number, line in enumerate(text.splitlines(), start=1)
-        if VERSION_LITERAL.search(line) and not RELEASE_LINE.match(line)
-    ]
-    for path in (SPEC, NSIS):
+    strays = stray_versions(WORKFLOW, text)
+    for path in (VALIDATION, SPEC, NSIS):
+        strays += stray_versions(path, path.read_text(encoding="utf-8", errors="replace"))
+    # Check scripts may mention historical versions; they must not hard-code the entry point.
+    for path in sorted((ROOT / "tools").glob("*.py")):
+        if path.name == Path(__file__).name:
+            continue
         strays += [
-            f"{path.name}:{number}: {line.strip()}"
-            for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1)
-            if VERSION_LITERAL.search(line)
+            f"{path.relative_to(ROOT).as_posix()}:{number}: {line.strip()}"
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1)
+            if ENTRY_POINT_LITERAL.search(line)
         ]
-    assert not strays, "use ${{ env.RELEASE_VERSION }} instead of literal versions:\n" + "\n".join(strays)
+    assert not strays, (
+        "use ${{ env.RELEASE_VERSION }} (workflows) or tools/entry_point.py (checks) "
+        "instead of literal versions:\n" + "\n".join(strays)
+    )
     return version
 
 
 def check_version_matches_app(version: str) -> None:
-    entry_points = sorted(ROOT.glob("main_*.py"))
-    assert [path.name for path in entry_points] == [f"main_{version}.py"], (
-        f"RELEASE_VERSION {version} must match the only entry point, found {[p.name for p in entry_points]}"
+    entry_point = main_path()
+    assert entry_point.name == f"main_{version}.py", (
+        f"RELEASE_VERSION {version} must match the entry point, found {entry_point.name}"
     )
-    source = entry_points[0].read_text(encoding="utf-8")
-    match = re.search(r'^VERSION_NUMBER = "([^"]+)"$', source, re.MULTILINE)
+    match = re.search(r'^VERSION_NUMBER = "([^"]+)"$', entry_point.read_text(encoding="utf-8"), re.MULTILINE)
     assert match and match.group(1) == version, f"VERSION_NUMBER must equal RELEASE_VERSION {version}"
 
 
-def check_windows_checksum_uses_lf() -> None:
+def windows_checksum_script(version: str) -> str:
+    """Return the workflow's checksum-writing lines with Actions expressions resolved."""
     text = WORKFLOW.read_text(encoding="utf-8")
-    sha_writers = [line.strip() for line in text.splitlines() if ".exe.sha256" in line]
-    assert sha_writers, "the Windows job must write an installer checksum"
-    assert not any("Out-File" in line or "Set-Content" in line for line in sha_writers), (
-        "Out-File/Set-Content write CRLF; write the Windows checksum with WriteAllText and an LF ending"
+    lines = [line.strip() for line in text.splitlines()]
+    start = lines.index('$line = "$hash  $(Split-Path $installer -Leaf)`n"')
+    writer = lines[start + 1]
+    assert writer.startswith("[System.IO.File]::WriteAllText(") and ".exe.sha256" in writer, writer
+    assert not any(".exe.sha256" in line and ("Out-File" in line or "Set-Content" in line) for line in lines), (
+        "Out-File/Set-Content write CRLF; write the Windows checksum with WriteAllText"
     )
-    assert any("WriteAllText" in line for line in sha_writers)
-    assert '$line = "$hash  $(Split-Path $installer -Leaf)`n"' in text, "the checksum line must end with LF"
+    return "\n".join(lines[start:start + 2]).replace("${{ env.RELEASE_VERSION }}", version)
+
+
+def check_windows_checksum_bytes(version: str) -> None:
+    script = windows_checksum_script(version)
+    shell = shutil.which("pwsh") or shutil.which("powershell")
+    if shell is None:
+        raise SystemExit("release-version checks require PowerShell (pwsh) to test the Windows checksum bytes")
+    with tempfile.TemporaryDirectory() as tmp:
+        prelude = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"Set-Location -LiteralPath '{tmp}'\n"
+            "$hash = 'ab' * 32\n"
+            f"$installer = 'tools/packaging/RBC-Map-Installer-{version}.exe'\n"
+        )
+        subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", prelude + script], check=True)
+        written = (Path(tmp) / f"RBC-Map-Installer-{version}.exe.sha256").read_bytes()
+    expected = f"{'ab' * 32}  RBC-Map-Installer-{version}.exe\n".encode("ascii")
+    assert written == expected, f"checksum file must be ASCII with one LF and no BOM, got {written!r}"
 
 
 def check_detector_self_test() -> None:
-    assert VERSION_LITERAL.search("name: RBC-Map-deb-2.1.0")
-    assert VERSION_LITERAL.search("main_2.1.0.py")
-    for allowed in ("runs-on: ubuntu-22.04", "python-version: 3.13", "libglib2.0-0", "uses: actions/checkout@v4"):
-        assert not VERSION_LITERAL.search(allowed), allowed
+    for flagged in ("name: RBC-Map-deb-2.1.0", "main_2.1.0.py", "VIProductVersion 2.1.0.0", "main_2.1.0.dist"):
+        assert stray_versions(ROOT / "x", flagged), flagged
+    for allowed in (
+        "runs-on: ubuntu-22.04", "python-version: 3.13.1", "  PYTHON_VERSION: \"3.13.1\"",
+        "- uses: actions/checkout@v4.1.0", "libglib2.0-0",
+    ):
+        assert not stray_versions(ROOT / "x", allowed), allowed
+    assert ENTRY_POINT_LITERAL.search('MAIN = ROOT / "main_2.1.0.py"')
+    assert not ENTRY_POINT_LITERAL.search("main_<version>.py")
 
 
 def main() -> None:
     check_detector_self_test()
     version = check_single_version_literal()
     check_version_matches_app(version)
-    check_windows_checksum_uses_lf()
+    check_windows_checksum_bytes(version)
     print(f"release-version checks passed ({version})")
 
 

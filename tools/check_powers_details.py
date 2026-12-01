@@ -13,8 +13,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Type
 from unittest.mock import Mock
+from entry_point import main_path
 
-MAIN = Path(__file__).resolve().parents[1] / "main_1.0.5.py"
+MAIN = main_path()
 
 _QT_WIDGET_NAMES = (
     "QApplication", "QDialog", "QHBoxLayout", "QLabel", "QListWidget",
