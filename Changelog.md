@@ -1157,3 +1157,11 @@ were never released separately; their changes ship here as 1.0.5.
 - Stored CSS profiles keep their original rule order, so `@import` lines
   (such as theme fonts) load again. CSS is injected into the game page as a
   JSON string, so backticks or `${...}` in a theme can no longer break it.
+- Shop and guild locations are learned from a tavern barman's tip ("The
+  closest shop to here is …, right by … and …", "… is right next to … and …
+  today"). Only names already in the shop and guild lists are accepted, quotes
+  are matched loosely, and both streets must exist.
+- Standing on a hidden guild now records that guild's location, since guilds
+  are not drawn as map buildings the page learner can see.
+- Both are reported once per session, like other discovered locations, when
+  **Contribute Discovered Locations** is on.

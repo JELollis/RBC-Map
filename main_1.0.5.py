@@ -227,6 +227,35 @@ def canonical_street_label(name: str | None) -> str | None:
     return CITY_LIMIT_ALIASES.get(name, name)
 
 
+_QUOTE_FOLDS = str.maketrans({
+    "‘": "'", "’": "'", "‛": "'", "`": "'", "´": "'",
+    "“": '"', "”": '"',
+})
+
+# Movers a barman tip can name, as (report kind, table).
+BARMAN_TIP_TABLES = (("shop", "shops"), ("guild", "guilds"))
+
+# Standing on a guild: "You have come upon a hidden guild!<BR /><B>Allurists Guild 1</B>".
+HIDDEN_GUILD_RE = re.compile(
+    r"come upon a hidden guild!\s*(?:<br\s*/?>\s*)*<b>(?P<name>[^<]{1,80})</b>",
+    re.IGNORECASE,
+)
+
+
+def fold_quotes(text: str | None) -> str:
+    """Fold curly/backtick quotes to ASCII and collapse whitespace."""
+    return re.sub(r"\s+", " ", (text or "").translate(_QUOTE_FOLDS)).strip()
+
+
+def barman_tip_pattern(name: str) -> re.Pattern:
+    """Match '<name>[,] [is] right by|next to <column> and <row>[ today].'"""
+    return re.compile(
+        rf"(?<!\w){re.escape(fold_quotes(name))},? (?:is )?right (?:by|next to) "
+        r"(?P<col>[^.,]+?) and (?P<row>[^.,]+?)(?: today)?\.",
+        re.IGNORECASE,
+    )
+
+
 def street_aliases(name: str) -> list[str]:
     """Return the canonical street label and any accepted database aliases."""
     canonical = canonical_street_label(name)
@@ -5747,6 +5776,14 @@ class RBCCommunityMap(QMainWindow):
             except Exception as e:
                 # Never break the page flow if learning fails
                 logging.warning(f"Auto-learn skipped due to error: {e}")
+            try:
+                self.learn_locations_from_barman_tips(html)
+            except Exception as e:
+                logging.warning(f"Barman tip learning skipped due to error: {e}")
+            try:
+                self.learn_guild_from_arrival(html)
+            except Exception as e:
+                logging.warning(f"Guild arrival learning skipped due to error: {e}")
 
         except Exception as e:
             logging.error(f"Unexpected error in process_html: {e}")
@@ -6310,21 +6347,135 @@ class RBCCommunityMap(QMainWindow):
             return "inserted"
 
         if table in ("shops", "guilds"):
-            singular = table[:-1]
-            cur.execute(f"SELECT `Column`, Row FROM {table} WHERE Name=?", (name,))
-            row0 = cur.fetchone()
-            if row0 is None:
-                cur.execute(f"INSERT INTO {table} (Name, `Column`, Row) VALUES (?, ?, ?)", (name, col, row))
-                logging.debug(f"Inserted {singular}: {name} @ {col} & {row}")
-                return "inserted"
-            existing_col, existing_row = row0
-            if (existing_col, existing_row) != (col, row):
-                cur.execute(f"UPDATE {table} SET `Column`=?, Row=? WHERE Name=?", (col, row, name))
-                logging.debug(f"Updated {singular} coords: {name} -> {col} & {row}")
-                return "updated"
-            return None
+            return self._upsert_mover(cur, table, name, col, row)
 
         return None
+
+    @staticmethod
+    def _upsert_mover(cur: sqlite3.Cursor, table: str, name: str, col: str, row: str) -> str | None:
+        """Insert or move a shop/guild keyed by name; return "inserted", "updated" or None."""
+        singular = table[:-1]
+        cur.execute(f"SELECT `Column`, Row FROM {table} WHERE Name=?", (name,))
+        row0 = cur.fetchone()
+        if row0 is None:
+            cur.execute(f"INSERT INTO {table} (Name, `Column`, Row) VALUES (?, ?, ?)", (name, col, row))
+            logging.debug(f"Inserted {singular}: {name} @ {col} & {row}")
+            return "inserted"
+        existing_col, existing_row = row0
+        if (existing_col, existing_row) != (col, row):
+            cur.execute(f"UPDATE {table} SET `Column`=?, Row=? WHERE Name=?", (col, row, name))
+            logging.debug(f"Updated {singular} coords: {name} -> {col} & {row}")
+            return "updated"
+        return None
+
+    def learn_guild_from_arrival(self, html: str) -> None:
+        """Learn a guild's location when standing on it (AUD-072).
+
+        Guilds are not drawn as building spans, so the span learner never sees
+        them. Standing on one shows "You have come upon a hidden guild!" and the
+        guild's name in bold. The guild is in the player's own cell, which maps
+        to streets the same way as any building in that cell
+        (``character_x/y + 1``). Only names already in the guilds table count.
+        """
+        match = HIDDEN_GUILD_RE.search(html or "")
+        if not match or self.character_x is None or self.character_y is None:
+            return
+        seen = fold_quotes(BeautifulSoup(match["name"], "html.parser").get_text(" ")).casefold()
+        col = canonical_street_names_by_coordinate(self.columns or {}).get(self.character_x + 1)
+        row = canonical_street_names_by_coordinate(self.rows or {}).get(self.character_y + 1)
+        if not seen or not col or not row:
+            return
+        col, row = canonical_street_label(col), canonical_street_label(row)
+
+        map_data_changed = False
+        report = None
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                cur = conn.cursor()
+                cur.execute("SELECT Name FROM guilds")
+                name = next((n for (n,) in cur.fetchall() if n and fold_quotes(n).casefold() == seen), None)
+                if name is None:
+                    logging.debug("Hidden guild %r is not a known guild; not learned", match["name"])
+                    return
+                if self._upsert_mover(cur, "guilds", name, col, row):
+                    map_data_changed = True
+                sig = ("guild", name, f"{col}|{row}")
+                if sig not in self._seen_buildings:
+                    self._seen_buildings.add(sig)
+                    report = {"cls": "guild", "name": name, "col": col, "row": row}
+                conn.commit()
+        except sqlite3.Error as e:
+            logging.warning(f"Guild arrival learning skipped: {e}")
+            return
+
+        if report:
+            self._flush_reports([report])
+        if map_data_changed:
+            try:
+                self.refresh_map_data_from_db()
+            except Exception as e:
+                logging.warning(f"Guild arrival map refresh skipped: {e}")
+
+    def learn_locations_from_barman_tips(self, html: str) -> None:
+        """Learn shop/guild locations from a tavern barman's tip (AUD-058).
+
+        The barman only ever names a shop or guild and the intersection it sits
+        beside, for example "The closest shop to here is Checkers Pawn Shop,
+        right by Vexation and 16th." or "Travellers Guild 1 is right next to
+        Anguish and 71st today." The building sits in the cell south-east of
+        that intersection, which is exactly how buildings are stored, so the
+        street pair maps straight onto the row's Column/Row.
+
+        Only names already in the shops/guilds tables are matched (quotes and
+        case folded), and both streets must be known, so a misread tip cannot
+        invent a building or a street. Updates reuse the page learner's
+        once-per-session reporting.
+        """
+        text = fold_quotes(BeautifulSoup(html, "html.parser").get_text(" "))
+        if "right by" not in text and "right next to" not in text:
+            return
+        columns = {canonical_street_label(name) for name in (self.columns or {})}
+        rows = {canonical_street_label(name) for name in (self.rows or {})}
+        if not columns or not rows:
+            return
+
+        pending_reports = []
+        map_data_changed = False
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                cur = conn.cursor()
+                known = []
+                for kind, table in BARMAN_TIP_TABLES:
+                    cur.execute(f"SELECT Name FROM {table}")
+                    known += [(kind, table, name) for (name,) in cur.fetchall() if name]
+                for kind, table, name in known:
+                    match = barman_tip_pattern(name).search(text)
+                    if not match:
+                        continue
+                    col = canonical_street_label(match["col"].strip())
+                    row = canonical_street_label(match["row"].strip())
+                    if col not in columns or row not in rows:
+                        logging.debug("Barman tip for %s names unknown streets %r/%r", name, col, row)
+                        continue
+                    if self._upsert_mover(cur, table, name, col, row):
+                        map_data_changed = True
+                    sig = (kind, name, f"{col}|{row}")
+                    if sig not in self._seen_buildings:
+                        self._seen_buildings.add(sig)
+                        pending_reports.append({"cls": kind, "name": name, "col": col, "row": row})
+                    logging.info("Barman tip: %s %s at %s & %s", kind, name, col, row)
+                conn.commit()
+        except sqlite3.Error as e:
+            logging.warning(f"Barman tip learning skipped: {e}")
+            return
+
+        if pending_reports:
+            self._flush_reports(pending_reports)
+        if map_data_changed:
+            try:
+                self.refresh_map_data_from_db()
+            except Exception as e:
+                logging.warning(f"Barman tip map refresh skipped: {e}")
 
     def _report_discovered_location(self, cls: str, name: str, col: str, row: str) -> None:
         """Report a single discovered location (convenience wrapper)."""

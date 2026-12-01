@@ -46,6 +46,8 @@ jobs:
         run: python tools/check_shopping_list.py
       - name: Run legacy migration regression checks
         run: python tools/check_legacy_migration.py
+      - name: Run barman tip and guild arrival regression checks
+        run: python tools/check_barman_tips.py
       - name: Run CSS profile regression checks
         run: python tools/check_css_profiles.py
       - name: Run release version checks

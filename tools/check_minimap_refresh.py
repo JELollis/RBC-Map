@@ -80,6 +80,7 @@ def _learner_app(conn, refresh_error=None):
         "_building_game_coord",
         "_is_curated_poi",
         "_upsert_building",
+        "_upsert_mover",
         "learn_buildings_from_html",
         "normalize_building_name",
     })
@@ -105,6 +106,7 @@ def _learner_app(conn, refresh_error=None):
         "normalize_building_name",
     ):
         setattr(app, name, MethodType(namespace[name], app))
+    app._upsert_mover = namespace["_upsert_mover"].__func__  # staticmethod
     app._flush_reports = reports.extend
 
     def refresh():
