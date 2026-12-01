@@ -342,18 +342,15 @@ def check_theft_message_and_coin_isolation() -> None:
     ns["extract_coins_from_html"](window, "<p>Alice stole 5 coins from you.</p><p>You have 93 coins.</p>")
     assert conn.execute("SELECT pocket FROM coins").fetchone() == (93,), "no double count"
 
-    # A re-read (zoom, Back/Forward) doesn't apply the same event again...
-    ns["extract_coins_from_html"](window, "<p>Alice stole 5 coins from you.</p>", apply_events=False)
-    assert conn.execute("SELECT pocket FROM coins").fetchone() == (93,), "re-reads don't re-deduct"
-    # ...but still refreshes a balance shown on the page.
-    ns["extract_coins_from_html"](window, "<p>You have 80 coins.</p>", apply_events=False)
-    assert conn.execute("SELECT pocket FROM coins").fetchone() == (80,)
 
+    # process_html: only fresh pages update coins (Back/Forward pages are old,
+    # zoom re-reads were already counted), in an error boundary of their own.
     process = ast.unparse(_class_methods("process_html")[0])
-    coins = process.index("self.extract_coins_from_html(html, apply_events=learn)")
-    guarded = process.rfind("try:", 0, coins)
-    assert guarded != -1 and process.index("except", coins) < process.index("learn_buildings_from_html"), (
-        "coin parsing has its own error boundary before the learners"
+    coins = process.index("self.extract_coins_from_html(html)")
+    gate = process.rfind("if learn:", 0, coins)
+    assert gate != -1 and process.rfind("try:", gate, coins) != -1, "coins parse only for fresh pages, guarded"
+    assert process.index("except", coins) < process.index("learn_buildings_from_html"), (
+        "a coin failure can't skip the learners"
     )
 
 

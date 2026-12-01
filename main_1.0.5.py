@@ -5846,12 +5846,14 @@ class RBCCommunityMap(QMainWindow):
 
             # Update coin info. A coin-parsing failure must not skip the
             # location learners below.
-            try:
-                # Re-reads (zoom, Back/Forward) refresh balances shown on the
-                # page but must not re-apply coin events.
-                self.extract_coins_from_html(html, apply_events=learn)
-            except Exception as e:
-                logging.warning(f"Coin update skipped: {e}")
+            # Only fresh pages update coins. A Back/Forward page is old (even a
+            # balance shown on it is out of date), and a zoom re-read is the
+            # current page, already counted when it loaded.
+            if learn:
+                try:
+                    self.extract_coins_from_html(html)
+                except Exception as e:
+                    logging.warning(f"Coin update skipped: {e}")
             logging.debug("HTML processed successfully for coordinates and coin count.")
 
             # Passive location learners (non-blocking). Pages shown again with
@@ -6091,17 +6093,14 @@ class RBCCommunityMap(QMainWindow):
         logging.debug(f"Safe Fallback: x={first_x}, y={first_y}")
         return first_x, first_y
 
-    def extract_coins_from_html(self, html, apply_events: bool = True):
+    def extract_coins_from_html(self, html):
         """
         Extract bank coins, pocket coins, and handle coin-related actions such as deposits,
         withdrawals, transit handling, and coins gained from hunting or stealing.
 
         Args:
-            html (str): The HTML content as a string.
-            apply_events (bool): Apply pocket changes from events on the page
-                (deposits, withdrawals, finds, gifts, thefts). False for re-reads
-                of a page already processed (minimap zoom, Back/Forward), which
-                must not count the same event twice.
+            html (str): The HTML content of a freshly loaded page (process_html
+                skips Back/Forward pages and zoom re-reads).
 
         A pocket balance shown on the page is authoritative: when one is
         present, event amounts on the same page are not applied on top of it.
@@ -6134,7 +6133,7 @@ class RBCCommunityMap(QMainWindow):
                 updates.append(("UPDATE coins SET pocket = ? WHERE character_id = ?", (pocket_coins, character_id)))
 
             # Pocket changes from events on this page; applied at the end only if
-            # the page is fresh and shows no pocket balance of its own.
+            # the page shows no pocket balance of its own.
             pocket_events = []
 
             deposit_match = re.search(r"You deposit (\d+) coins.", html)
@@ -6182,10 +6181,8 @@ class RBCCommunityMap(QMainWindow):
                         pocket_events.append(("UPDATE coins SET pocket = pocket + ? WHERE character_id = ?", (coin_count, character_id)))
                         logging.info(f"Gained {coin_count} coins from {action}.")
 
-            if pocket_match or transit_match:
-                pocket_events = []  # the page's own balance already includes them
-            if apply_events:
-                updates.extend(pocket_events)
+            if not (pocket_match or transit_match):
+                updates.extend(pocket_events)  # a shown balance already includes them
 
             for query, params in updates:
                 cursor.execute(query, params)

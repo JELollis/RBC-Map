@@ -1183,6 +1183,7 @@ were never released separately; their changes ship here as 1.0.5.
   failure also no longer stops locations being learned from the same page.
 - Pocket coins: a balance shown on the page is no longer adjusted again by
   a theft, gift, find, deposit or withdrawal on the same page, and minimap
-  zoom or Back/Forward no longer apply the same coin event twice.
+  zoom or Back/Forward no longer change your coins: only freshly loaded
+  pages update them, so an older page can't overwrite your current balance.
 - Every coin event line on a page now counts: if you were robbed (or given
   coins) several times while idle, each one is applied, not just the first.
