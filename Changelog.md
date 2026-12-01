@@ -1181,3 +1181,6 @@ were never released separately; their changes ship here as 1.0.5.
 - "<name> stole N coins from you" now deducts the stolen coins; the coin
   parser read the vampire's name as the amount and failed. A coin-parsing
   failure also no longer stops locations being learned from the same page.
+- Pocket coins: a balance shown on the page is no longer adjusted again by
+  a theft, gift, find, deposit or withdrawal on the same page, and minimap
+  zoom or Back/Forward no longer apply the same coin event twice.

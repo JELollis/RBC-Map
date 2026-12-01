@@ -5847,7 +5847,9 @@ class RBCCommunityMap(QMainWindow):
             # Update coin info. A coin-parsing failure must not skip the
             # location learners below.
             try:
-                self.extract_coins_from_html(html)
+                # Re-reads (zoom, Back/Forward) refresh balances shown on the
+                # page but must not re-apply coin events.
+                self.extract_coins_from_html(html, apply_events=learn)
             except Exception as e:
                 logging.warning(f"Coin update skipped: {e}")
             logging.debug("HTML processed successfully for coordinates and coin count.")
@@ -6089,13 +6091,20 @@ class RBCCommunityMap(QMainWindow):
         logging.debug(f"Safe Fallback: x={first_x}, y={first_y}")
         return first_x, first_y
 
-    def extract_coins_from_html(self, html):
+    def extract_coins_from_html(self, html, apply_events: bool = True):
         """
         Extract bank coins, pocket coins, and handle coin-related actions such as deposits,
         withdrawals, transit handling, and coins gained from hunting or stealing.
 
         Args:
             html (str): The HTML content as a string.
+            apply_events (bool): Apply pocket changes from events on the page
+                (deposits, withdrawals, finds, gifts, thefts). False for re-reads
+                of a page already processed (minimap zoom, Back/Forward), which
+                must not count the same event twice.
+
+        A pocket balance shown on the page is authoritative: when one is
+        present, event amounts on the same page are not applied on top of it.
 
         This method searches for bank balance, deposits, withdrawals, hunting, robbing, receiving,
         and transit coin actions in the HTML content, updating both bank and pocket coins in the
@@ -6124,17 +6133,21 @@ class RBCCommunityMap(QMainWindow):
                 logging.info(f"Pocket coins found: {pocket_coins}")
                 updates.append(("UPDATE coins SET pocket = ? WHERE character_id = ?", (pocket_coins, character_id)))
 
+            # Pocket changes from events on this page; applied at the end only if
+            # the page is fresh and shows no pocket balance of its own.
+            pocket_events = []
+
             deposit_match = re.search(r"You deposit (\d+) coins.", html)
             if deposit_match:
                 deposit_coins = int(deposit_match.group(1))
                 logging.info(f"Deposit found: {deposit_coins} coins")
-                updates.append(("UPDATE coins SET pocket = pocket - ? WHERE character_id = ?", (deposit_coins, character_id)))
+                pocket_events.append(("UPDATE coins SET pocket = pocket - ? WHERE character_id = ?", (deposit_coins, character_id)))
 
             withdraw_match = re.search(r"You withdraw (\d+) coins.", html)
             if withdraw_match:
                 withdraw_coins = int(withdraw_match.group(1))
                 logging.info(f"Withdrawal found: {withdraw_coins} coins")
-                updates.append(("UPDATE coins SET pocket = pocket + ? WHERE character_id = ?", (withdraw_coins, character_id)))
+                pocket_events.append(("UPDATE coins SET pocket = pocket + ? WHERE character_id = ?", (withdraw_coins, character_id)))
 
             transit_match = re.search(r"It costs 5 coins to ride. You have (\d+).", html)
             if transit_match:
@@ -6162,12 +6175,17 @@ class RBCCommunityMap(QMainWindow):
                     coin_count = int(match.group(amount_group.get(action, 1)))
                     if action == 'getting_robbed':
                         vamp_name = match.group(1)
-                        updates.append(("UPDATE coins SET pocket = pocket - ? WHERE character_id = ?", (coin_count, character_id)))
+                        pocket_events.append(("UPDATE coins SET pocket = pocket - ? WHERE character_id = ?", (coin_count, character_id)))
                         logging.info(f"Lost {coin_count} coins to {vamp_name}.")
                     else:
-                        updates.append(("UPDATE coins SET pocket = pocket + ? WHERE character_id = ?", (coin_count, character_id)))
+                        pocket_events.append(("UPDATE coins SET pocket = pocket + ? WHERE character_id = ?", (coin_count, character_id)))
                         logging.info(f"Gained {coin_count} coins from {action}.")
                     break
+
+            if pocket_match or transit_match:
+                pocket_events = []  # the page's own balance already includes them
+            if apply_events:
+                updates.extend(pocket_events)
 
             for query, params in updates:
                 cursor.execute(query, params)
