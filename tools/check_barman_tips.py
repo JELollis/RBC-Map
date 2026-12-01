@@ -10,7 +10,7 @@ import sqlite3
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 from bs4 import BeautifulSoup
 from PySide6.QtWebEngineCore import QWebEnginePage
@@ -29,6 +29,7 @@ METHODS = (
     "_upsert_mover", "_known_mover_names", "_pick_known_name", "_apply_learned_mover", "_mark_reported",
     "learn_locations_from_barman_tips", "learn_guild_from_arrival", "extract_coordinates_from_html",
     "load_location_reporting_setting", "on_reporting_action_toggled", "toggle_location_reporting",
+    "prompt_first_run_reporting_choice",
 )
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "hidden_guild.html"
 CURLY_SCROLLS = "Scrolls ‘n’ Stuff"
@@ -374,6 +375,24 @@ def check_reporting_consent() -> None:
     # Opted out: stays off and is not asked again.
     off = stored(0)
     assert off.location_reporting_enabled is False and off._reporting_pref_was_unset is False
+    # The startup re-consent prompt, end to end, for both answers.
+    for agree in (False, True):
+        old = stored(1)  # opted in under the earlier terms
+        box = Mock()
+        message_box = MagicMock(return_value=box)
+        box.exec.return_value = message_box.StandardButton.Yes if agree else message_box.StandardButton.No
+        ns["QMessageBox"] = message_box
+        old.reporting_action = Mock()
+        old.prompt_first_run_reporting_choice()
+        assert "terms have changed" in box.setText.call_args.args[0], "re-consent uses its own headline"
+        assert box.setInformativeText.call_args.args[0] == text, "and shows the full current terms"
+        assert old.location_reporting_enabled is agree
+        old.reporting_action.setChecked.assert_called_once_with(agree)
+        restarted = _window(ns)  # next launch reads what the prompt saved
+        restarted.load_location_reporting_setting()
+        assert restarted.location_reporting_enabled is agree, "the answer persists"
+        assert restarted._reporting_pref_was_unset is False, "no prompt again after either answer"
+
     # Agreeing records the terms version with the opt-in.
     conn.execute("DELETE FROM settings")
     ns["toggle_location_reporting"](_window(ns), True)
