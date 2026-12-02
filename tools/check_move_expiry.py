@@ -162,6 +162,38 @@ def check_sync_keeps_newer_learned_locations() -> None:
         "a committed sync owes a map reload at once, so a save before the reload refreshes first"
     )
     assert window._map_data_generation == 2, "the sync bumps the generation before and after its commit"
+
+    # A UI reload that starts after the sync's first bump and reads the old rows
+    # just before the commit sees an unchanged generation and settles the debt;
+    # the sync must re-mark it after committing, or the map stays stale.
+    exec(compile(ast.Module(body=[_class_method("_reload_owed_map")], type_ignores=[]), str(MAIN), "exec"), ns)
+    racing = SimpleNamespace(_move_expiry_refresh_owed=False, _map_data_generation=0,
+                             refresh_map_data_from_db=Mock(return_value=True))
+    racing._reload_owed_map = lambda: ns["_reload_owed_map"](racing)
+
+    class CommitRace:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return self.inner.__exit__(*exc)
+
+        def commit(self):
+            racing._reload_owed_map()  # reads before the commit, after the first bump
+            assert racing._move_expiry_refresh_owed is False, "the racing reload saw no generation change"
+            self.inner.commit()
+
+    ns["sqlite3"] = SimpleNamespace(connect=lambda _: CommitRace(conn), Error=sqlite3.Error)
+    ns["update_database_with_json"](racing, snapshot)
+    racing.refresh_map_data_from_db.assert_called_once()
+    assert racing._move_expiry_refresh_owed is True, "a reload that read just before the commit leaves it owed"
+    ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
     shops = _locations(conn, "shops")
     assert shops["Feed Shop"] == ("Cobalt", "28th"), "the feed wins where nothing newer was seen"
     assert shops["Seen Before Move"] == ("Cobalt", "29th"), "a sighting older than the snapshot loses"
