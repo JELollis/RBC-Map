@@ -8984,7 +8984,12 @@ class RBCCommunityMap(QMainWindow):
         def _run() -> None:
             with self._credit_save_lock:
                 if seq != self._credit_save_seq:
-                    return  # a later Save replaced this one
+                    # A later Save replaced this one. An opt-out is still
+                    # written while no later save has finished, so the database
+                    # holds it even if that later save fails.
+                    if not (enabled and clean_name) and self._credit_applied_seq < seq:
+                        self._save_report_credit_locked(False, name, seq)
+                    return
                 saved = self._save_report_credit_locked(enabled, name, seq)
                 self._credit_applied_seq = seq
             self.report_credit_saved.emit(saved, bool(enabled), seq)

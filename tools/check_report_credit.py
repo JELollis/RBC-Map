@@ -348,6 +348,23 @@ def check_saves_apply_in_order_and_opt_out_is_durable() -> None:
         _send_all(ns)
         assert ns["posts"][-1]["reports"][0]["credit"] == "Main B"
 
+        # CodeRabbit on #69: a superseded opt-out still reaches the database,
+        # so a later failed opt-in can't leave the old opt-in saved.
+        window.save_report_credit(True, "Main A")
+        window._start_report_credit_save(False, "Main A")
+        window._start_report_credit_save(True, "Main B")
+        marker.unlink()  # as if the opt-out marker couldn't be written
+        ns["queued"].pop(0)()  # the superseded opt-out
+        assert _settings(conn)["report_credit_enabled"] in (0, "0")
+        ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
+                                        Error=sqlite3.Error)
+        ns["queued"].pop(0)()  # the opt-in fails
+        ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+        if marker.exists():
+            marker.unlink()
+        assert window._load_report_credit()[0] is False, "off at restart from the database alone"
+        assert window.save_report_credit(True, "Main A")
+
         # Devin on #69: no credit while a save is pending, and a reopened
         # dialog shows the pending choice, not the old one.
         window.save_report_credit(True, "Main A")
@@ -397,7 +414,7 @@ def check_reopened_dialog_shows_pending_choice() -> None:
                                     Error=sqlite3.Error)
     _send_all(ns)
     ns["sqlite3"] = good_sqlite
-    assert window.report_credit_choice[0] is True and window._credit_opt_out_held
+    assert window._credit_opt_out_held
     window.open_report_credit_dialog()
     assert seen["on"] is False, seen
 
