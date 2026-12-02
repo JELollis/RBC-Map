@@ -419,6 +419,15 @@ def check_power_reference_uses_current_location() -> None:
     # (the timer may not have fired yet, e.g. right after resume).
     moved.parent.expire_moved_locations_now.assert_called_once_with()
 
+    # Expiry must run before the save decision: if it clears the guild (its move
+    # time passed before the timer fired), the old square is not saved.
+    ns["QMessageBox"].reset_mock()
+    lapsed = dialog({"Thieves Guild 1": (111, 51)})
+    lapsed.parent.expire_moved_locations_now.side_effect = lambda: lapsed.parent.guilds_coordinates.clear()
+    ns["set_destination"](lapsed)
+    lapsed.parent.set_map_destination.assert_not_called()
+    assert ns["QMessageBox"].warning.called, "a guild cleared by the save-time expiry is not saved"
+
     ns["QMessageBox"].reset_mock()
     expired = dialog({})
     ns["set_destination"](expired)
@@ -457,6 +466,10 @@ def check_power_reference_uses_current_location() -> None:
 
 
 def check_wiring() -> None:
+    expire_now = ast.unparse(_class_method("expire_moved_locations_now"))
+    assert expire_now.index("BEGIN IMMEDIATE") < expire_now.index("utc_now_text()"), (
+        "the expiry clock is read after the write lock, so a long lock wait across a move counts"
+    )
     init = ast.unparse(_class_method("__init__"))
     assert init.index("expire_moved_locations_now") < init.index("_start_startup_update"), (
         "launch clears expired locations before the background fetch"

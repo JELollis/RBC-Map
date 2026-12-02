@@ -3660,9 +3660,14 @@ class RBCCommunityMap(QMainWindow):
 
     def expire_moved_locations_now(self) -> None:
         """Clear locations past their move time, then time the next expiry."""
-        now = utc_now_text()
         try:
             with sqlite3.connect(DB_PATH) as conn:
+                # Take the write lock before reading the clock: if a sync holds
+                # the database across a move time, the check must use the time
+                # after the wait, not before it.
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                now = utc_now_text()
                 cleared = expire_moved_locations(conn, now)
                 conn.commit()
                 upcoming = next_move_time(conn, now)
