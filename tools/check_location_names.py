@@ -144,6 +144,9 @@ def check_cleanup(ns: dict) -> None:
     assert init.index("GUILD_NAMES") < init.index("merge_location_name_variants(conn)"), (
         "the cleanup runs after every seed step"
     )
+    assert init.index("expire_moved_locations(conn") < init.index("merge_location_name_variants(conn)"), (
+        "expired spellings are cleared first, so the merge keeps a still-valid row"
+    )
 
 
 def _learner(ns: dict, conn: sqlite3.Connection) -> SimpleNamespace:

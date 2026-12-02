@@ -2675,12 +2675,14 @@ def initialize_database(db_path: str = DB_PATH) -> bool:
                 "INSERT OR IGNORE INTO guilds (Name, `Column`, Row) VALUES (?, 'NA', 'NA')",
                 [(name,) for name in GUILD_NAMES],
             )
+            if expire_moved_locations(conn, utc_now_text()):
+                logging.info("Cleared shop/guild locations past their move time")
             # Older seeds and bot data stored some names in other spellings.
+            # After expiry, so a spelling whose move time passed is already
+            # cleared and the merge keeps a row that is still valid.
             merged = merge_location_name_variants(conn)
             if merged:
                 logging.info("Gave %d location row(s) their real names (AUD-059)", merged)
-            if expire_moved_locations(conn, utc_now_text()):
-                logging.info("Cleared shop/guild locations past their move time")
             logging.info(f"Database initialized successfully at {db_path}")
             return True
     except sqlite3.Error as e:
