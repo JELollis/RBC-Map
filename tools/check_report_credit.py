@@ -91,6 +91,8 @@ def _window(namespace: dict, conn: sqlite3.Connection):
     window._report_send_lock = threading.Lock()
     window._credit_save_lock = threading.Lock()
     window._credit_save_seq = 0
+    window._credit_applied_seq = 0
+    window._credit_pending_choice = (False, "")
     window.report_credit_choice = window._load_report_credit()
     return window
 
@@ -294,11 +296,45 @@ def check_saves_apply_in_order_and_opt_out_is_durable() -> None:
         assert window.report_credit_choice == (False, "Main Vamp")
         assert _settings(conn)["report_credit_enabled"] in (0, "0")
 
+        # Devin on #69: no credit while a save is pending, and a reopened
+        # dialog shows the pending choice, not the old one.
+        window.save_report_credit(True, "Main A")
+        window._start_report_credit_save(True, "Main B")
+        report = [{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}]
+        window._flush_reports(report)
+        ns["queued"].pop()()  # the report sends before the save applies
+        assert "credit" not in ns["posts"][-1]["reports"][0], "no credit while a save is pending"
+        assert window._credit_pending_choice == (True, "Main B")
+        ns["queued"].pop()()  # the rename applies
+        window._flush_reports(report)
+        _send_all(ns)
+        assert ns["posts"][-1]["reports"][0]["credit"] == "Main B"
+
         # Closed mid-save: the worker never runs, but the opt-out holds at restart.
         window.save_report_credit(True, "Main Vamp")
         window._start_report_credit_save(False, "Main Vamp")
         ns["queued"].clear()
         assert window._load_report_credit() == (False, "Main Vamp")
+
+
+def check_reopened_dialog_shows_pending_choice() -> None:
+    """Devin on #69: reopening during a pending rename starts from the new name."""
+    conn = _db()
+    seen = {}
+
+    class Peek(QDialog):
+        def exec(self):
+            seen["name"] = self.findChild(QComboBox).currentText()
+            seen["on"] = self.findChild(QCheckBox).isChecked()
+            return QDialog.DialogCode.Rejected
+
+    ns = _namespace(conn, Peek)
+    window = _window(ns, conn)
+    window.save_report_credit(True, "Main A")
+    window._start_report_credit_save(True, "Main B")  # still pending
+    window.open_report_credit_dialog()
+    assert seen == {"name": "Main B", "on": True}, seen
+    _send_all(ns)
 
 
 def check_dialog_save_does_not_block_ui() -> None:
@@ -386,6 +422,7 @@ def main() -> None:
     check_save_waits_for_send_in_flight()
     check_failed_opt_out_still_stops_credit()
     check_saves_apply_in_order_and_opt_out_is_durable()
+    check_reopened_dialog_shows_pending_choice()
     check_dialog_save_does_not_block_ui()
     check_dialog()
     del app

@@ -3617,6 +3617,8 @@ class RBCCommunityMap(QMainWindow):
         self._credit_save_lock = threading.Lock()
         self._credit_save_thread = None
         self._credit_save_seq = 0  # last credit save the user asked for
+        self._credit_applied_seq = 0  # last credit save that finished
+        self._credit_pending_choice = (False, "")  # what that last Save asked for
         self._reporting_pref_was_unset = False
 
         # -----------------------
@@ -7052,7 +7054,10 @@ class RBCCommunityMap(QMainWindow):
                 if not self.location_reporting_enabled:
                     return
                 enabled, name = self.report_credit_choice
-                credit = name if enabled and (enabled, name) == built_choice else ""
+                # While a credit save is pending (the user may just have
+                # opted out), reports go uncredited until it finishes.
+                settled = self._credit_save_seq == self._credit_applied_seq
+                credit = name if enabled and settled and (enabled, name) == built_choice else ""
                 body = payload
                 if credit:
                     body = {"reports": [{**r, "credit": credit} for r in payload["reports"]]}
@@ -8875,7 +8880,11 @@ class RBCCommunityMap(QMainWindow):
         layout.addWidget(explanation)
 
         enabled_box = QCheckBox("Credit the locations I share to this character:")
-        saved_enabled, saved_name = self.report_credit_choice
+        # A Save still waiting to apply is what the user last chose.
+        if self._credit_save_seq != self._credit_applied_seq:
+            saved_enabled, saved_name = self._credit_pending_choice
+        else:
+            saved_enabled, saved_name = self.report_credit_choice
         enabled_box.setChecked(bool(saved_enabled))
         layout.addWidget(enabled_box)
 
@@ -8943,7 +8952,9 @@ class RBCCommunityMap(QMainWindow):
         it survives the app closing (or being killed) mid-save; the worker
         thread is also non-daemon, so a normal exit waits for it.
         """
-        self._credit_save_seq += 1
+        clean_name = clean_report_credit(name)
+        self._credit_pending_choice = (bool(enabled and clean_name), clean_name)
+        self._credit_save_seq += 1  # from here, reports go uncredited until it applies
         seq = self._credit_save_seq
         if not (enabled and clean_report_credit(name)):
             self._write_report_credit_off_marker()
@@ -8958,6 +8969,7 @@ class RBCCommunityMap(QMainWindow):
                 if seq != self._credit_save_seq:
                     return  # a later Save replaced this one
                 saved = self._save_report_credit_locked(enabled, name)
+                self._credit_applied_seq = seq
             self.report_credit_saved.emit(saved, bool(enabled))
 
         self._credit_save_thread = threading.Thread(target=_run, name="report-credit-save", daemon=False)
