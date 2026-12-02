@@ -396,6 +396,12 @@ def check_reopened_dialog_shows_pending_choice() -> None:
     window.open_report_credit_dialog()
     assert seen["on"] is False, seen
 
+    # Devin on #69: a pending opt-in after a held opt-out shows as on.
+    window._start_report_credit_save(True, "Main C")
+    window.open_report_credit_dialog()
+    assert seen == {"name": "Main C", "on": True}, seen
+    _send_all(ns)
+
 
 def check_dialog_save_does_not_block_ui() -> None:
     """Devin: Save must not freeze the map while a report is mid-send."""
