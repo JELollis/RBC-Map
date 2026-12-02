@@ -8932,6 +8932,9 @@ class RBCCommunityMap(QMainWindow):
         layout.addWidget(text_scroll)
 
         saved_enabled, saved_name = self._shown_report_credit()
+        # What the user is shown; a pending save may settle while the dialog
+        # is open, so an unchanged answer is judged against this, not later state.
+        self._consent_dialog_credit = (bool(saved_enabled), saved_name)
         enabled_box = QCheckBox("Credit the locations I share to this character:")
         enabled_box.setChecked(bool(saved_enabled))
         layout.addWidget(enabled_box)
@@ -8997,9 +9000,14 @@ class RBCCommunityMap(QMainWindow):
         """Save the credit choice from the opt-in dialog if it changed."""
         clean_name = clean_report_credit(name)
         wanted = (bool(enabled and clean_name), clean_name)
-        shown = self._shown_report_credit()
-        if wanted == shown or not (wanted[0] or shown[0]):
-            return  # unchanged, or off before and after
+        shown = getattr(self, "_consent_dialog_credit", None) or self._shown_report_credit()
+        self._consent_dialog_credit = None
+        marker = self._report_credit_off_marker()
+        unsaved_opt_out = self._credit_opt_out_held and not (marker and os.path.exists(marker))
+        if (wanted == shown or not (wanted[0] or shown[0])) and not (not wanted[0] and unsaved_opt_out):
+            # Unchanged, or off before and after. An opt-out held only in
+            # memory (neither the database nor the marker took it) is retried.
+            return
         self._start_report_credit_save(*wanted)
 
     def _start_report_credit_save(self, enabled: bool, name: str) -> None:

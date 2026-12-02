@@ -590,6 +590,49 @@ def check_consent_dialog_fits_short_screen() -> None:
     assert seen["agree_bottom"] < seen["dialog"], seen
 
 
+def check_consent_baseline_is_what_was_shown() -> None:
+    """CodeRabbit on #71: a pending save that settles while the dialog is open
+    doesn't turn an unchanged answer into a new save; an opt-out held only in
+    memory is retried."""
+    conn = _db()
+    state = {}
+
+    class SettleWhileOpen(QDialog):
+        def exec(self):
+            state["shown"] = self.findChild(QComboBox).currentText()
+            _send_all(state["ns"])  # the pending rename finishes (and fails) meanwhile
+            return QDialog.DialogCode.Accepted
+
+    ns = state["ns"] = _namespace(conn, SettleWhileOpen)
+    window = _window(ns, conn)
+    window.save_report_credit(True, "Main A")
+    window._start_report_credit_save(True, "Main B")  # pending
+    good_sqlite = ns["sqlite3"]
+    ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("locked")), Error=sqlite3.Error)
+    _opt_in(window)
+    ns["sqlite3"] = good_sqlite
+    assert state["shown"] == "Main B"
+    assert not ns["queued"], "agreeing to what was shown starts no save"
+
+    # Opt-out held only in memory (database and marker both failed): agreeing
+    # with credit still unchecked retries it.
+    window._credit_opt_out_held = True
+    window.report_credit_choice = (False, "Main A")
+
+    class AgreeAsShown(QDialog):
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+    ns2 = _namespace(conn, AgreeAsShown)
+    for name in ("_shown_report_credit", "_ask_reporting_consent", "_apply_consent_credit"):
+        setattr(window, name, ns2[name].__get__(window))
+    ns2["queued"] = ns["queued"]
+    _opt_in(window)
+    assert ns["queued"], "an unsaved opt-out is saved again"
+    _send_all(ns)
+    assert _settings(conn)["report_credit_enabled"] in (0, "0")
+
+
 def check_dialog() -> None:
     seen = {}
 
@@ -664,6 +707,7 @@ def main() -> None:
     check_dialog_save_does_not_block_ui()
     check_worker_exception_settles_save()
     check_dialog()
+    check_consent_baseline_is_what_was_shown()
     check_consent_dialog_fits_short_screen()
     del app
     print("Report credit checks passed.")
