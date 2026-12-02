@@ -1,4 +1,4 @@
-"""Regression checks for the opt-in reporter credit (Settings -> Credit My Reports).
+"""Regression checks for the opt-in reporter credit (chosen in the reporting opt-in dialog).
 
 Reports carry a ``credit`` name only while the user opted in, the name is the
 one they chose (a saved character or a typed main), and it stays within the
@@ -37,7 +37,8 @@ MODULE_CONSTANTS = {
 }
 METHODS = ("_load_report_credit", "save_report_credit", "_save_report_credit_locked", "_report_credit_off_marker",
            "_write_report_credit_off_marker",
-           "_set_report_credit_choice", "_start_report_credit_save", "_on_report_credit_saved", "open_report_credit_dialog", "_flush_reports")
+           "_set_report_credit_choice", "_start_report_credit_save", "_on_report_credit_saved", "_shown_report_credit", "_ask_reporting_consent",
+           "_apply_consent_credit", "_flush_reports")
 
 
 def _namespace(conn: sqlite3.Connection, dialog_cls=QDialog) -> dict:
@@ -120,8 +121,17 @@ def check_defaults_and_cleaning() -> None:
     assert len(clean("x" * 200)) == ns["REPORT_CREDIT_MAX_LEN"] == 64
 
     consent = ns["REPORTING_CONSENT_TEXT"]
-    assert "Credit My Reports" in consent and "never includes your character" not in consent
+    assert "credit your reports below" in consent and "never includes your character" not in consent
     assert "published" in ns["REPORT_CREDIT_EXPLANATION"]
+
+
+def _opt_in(window) -> None:
+    """Settings → Contribute Discovered Locations: the consent dialog's credit part."""
+    agreed, enabled, name = window._ask_reporting_consent(
+        "Contribute Discovered Locations", "Agree?", "I Agree", "Cancel", agree_is_default=False,
+    )
+    if agreed:
+        window._apply_consent_credit(enabled, name)
 
 
 def _send_all(ns: dict) -> None:
@@ -417,7 +427,7 @@ def check_reopened_dialog_shows_pending_choice() -> None:
     window = _window(ns, conn)
     window.save_report_credit(True, "Main A")
     window._start_report_credit_save(True, "Main B")  # still pending
-    window.open_report_credit_dialog()
+    _opt_in(window)
     assert seen == {"name": "Main B", "on": True}, seen
     _send_all(ns)
 
@@ -431,12 +441,12 @@ def check_reopened_dialog_shows_pending_choice() -> None:
     _send_all(ns)
     ns["sqlite3"] = good_sqlite
     assert window._credit_opt_out_held
-    window.open_report_credit_dialog()
+    _opt_in(window)
     assert seen["on"] is False, seen
 
     # Devin on #69: a pending opt-in after a held opt-out shows as on.
     window._start_report_credit_save(True, "Main C")
-    window.open_report_credit_dialog()
+    _opt_in(window)
     assert seen == {"name": "Main C", "on": True}, seen
     _send_all(ns)
 
@@ -465,7 +475,7 @@ def check_dialog_save_does_not_block_ui() -> None:
     window._flush_reports([{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}])
     assert started.wait(5)
     began = time.monotonic()
-    window.open_report_credit_dialog()  # Save while the report is in flight
+    _opt_in(window)  # Save while the report is in flight
     assert time.monotonic() - began < 0.5, "Save returned to the event loop at once"
     assert window._credit_save_thread.is_alive(), "the save waits off the Qt thread"
     release.set()
@@ -522,7 +532,8 @@ def check_dialog() -> None:
         def exec(self):
             combo = self.findChild(QComboBox)
             box = self.findChild(QCheckBox)
-            save = next(b for b in self.findChildren(QPushButton) if b.text() == "Save")
+            save = next(b for b in self.findChildren(QPushButton) if b.text() == "I Agree")
+            seen["labels"] = [label.text() for label in self.findChildren(QLabel)]
             seen["items"] = [combo.itemText(i) for i in range(combo.count())]
             seen["initial"] = combo.currentText()
             seen["name_enabled_when_off"] = combo.isEnabled()
@@ -536,7 +547,7 @@ def check_dialog() -> None:
     conn = _db()
     ns = _namespace(conn, ScriptedDialog)
     window = _window(ns, conn)
-    window.open_report_credit_dialog()
+    _opt_in(window)
     assert window.report_credit_choice == (False, ""), "the save runs off the Qt thread"
     _send_all(ns)  # the queued credit-save thread
     QApplication.processEvents()
@@ -546,6 +557,8 @@ def check_dialog() -> None:
     assert seen["name_enabled_when_off"] is False
     assert seen["save_enabled_without_name"] is False
     assert seen["save_enabled_with_name"] is True
+    assert ns["REPORTING_CONSENT_TEXT"] in seen["labels"], "the terms are in the same dialog"
+    assert ns["REPORT_CREDIT_EXPLANATION"] in seen["labels"]
     assert window.report_credit_choice == (True, "Main Vamp")
     assert _settings(conn)["report_credit"] == "Main Vamp"
 
@@ -556,8 +569,22 @@ def check_dialog() -> None:
 
     ns = _namespace(conn, CancelledDialog)
     window = _window(ns, conn)
-    window.open_report_credit_dialog()
+    _opt_in(window)
     assert window.report_credit_choice == (True, "Main Vamp"), "cancel changes nothing"
+    assert not ns["queued"], "and starts no save"
+
+    class AgreeUnchanged(QDialog):
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+    ns = _namespace(conn, AgreeUnchanged)
+    window = _window(ns, conn)
+    _opt_in(window)
+    assert not ns["queued"], "agreeing without changing credit saves nothing"
+    conn.execute("UPDATE settings SET setting_value = '0' WHERE setting_name = 'report_credit_enabled'")
+    window = _window(ns, conn)
+    _opt_in(window)
+    assert not ns["queued"], "credit left off stays off without a save"
 
 
 def main() -> None:

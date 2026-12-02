@@ -529,8 +529,8 @@ REPORTING_CONSENT_TEXT = (
     "Each report contains only the building's kind, name, and streets, the "
     "time it was seen (UTC), an anonymous ID for this installation, and the "
     "app version. It never includes your coins or login details, and it "
-    "includes a character name only if you turn on Settings → “Credit My "
-    "Reports”.\n\n"
+    "includes a character name only if you choose to credit your reports "
+    "below.\n\n"
     "Because a building is reported where you find it, including a guild you "
     "are standing on, a report can show roughly where your character was at "
     "that time.\n\n"
@@ -538,20 +538,20 @@ REPORTING_CONSENT_TEXT = (
     "Settings → “Contribute Discovered Locations”."
 )
 
-# Optional reporter credit (opt-in, Settings → “Credit My Reports”). The
+# Optional reporter credit, chosen in the same dialog as the reporting opt-in
+# (first-run prompt and Settings → “Contribute Discovered Locations”). The
 # chosen name is sent as each report's ``credit`` and published with the
 # location. The API drops a credit longer than its 64-character field limit
 # (MAX_FIELD_LEN in the bot's wsgi_handler.py), so the dialog caps it there.
 REPORT_CREDIT_MAX_LEN = 64
 
 REPORT_CREDIT_EXPLANATION = (
-    "When this is on, every location you share is credited to the character "
-    "name below. Pick any character, for example your main when a thrall "
-    "collects tips in a bar, or type a name.\n\n"
-    "The name is published with each location in the shared map data, so "
-    "anyone can see that this character reported it, and "
-    "roughly where and when. Credits are sent only while Contribute "
-    "Discovered Locations is on."
+    "Optional: credit the locations you share to a character. Pick any "
+    "character, for example your main when a thrall collects tips in a bar, "
+    "or type a name. The name is published with each location in the shared "
+    "map data, so anyone can see that this character reported it, and "
+    "roughly where and when. To change it later, turn Contribute Discovered "
+    "Locations off and on again."
 )
 
 # Timeout (seconds) for the report POST. Kept short so a slow/down endpoint
@@ -5168,10 +5168,6 @@ class RBCCommunityMap(QMainWindow):
         self.reporting_action.toggled.connect(self.on_reporting_action_toggled)
         settings_menu.addAction(self.reporting_action)
 
-        report_credit_action = PySide6.QtGui.QAction('Credit My Reports…', self)
-        report_credit_action.triggered.connect(self.open_report_credit_dialog)
-        settings_menu.addAction(report_credit_action)
-
         zoom_in_action = PySide6.QtGui.QAction('Zoom In', self)
         zoom_in_action.triggered.connect(self.zoom_in_browser)
         settings_menu.addAction(zoom_in_action)
@@ -8666,22 +8662,20 @@ class RBCCommunityMap(QMainWindow):
     def on_reporting_action_toggled(self, checked: bool) -> None:
         """Settings menu toggle: opting in requires agreeing to the privacy terms."""
         if checked:
-            box = QMessageBox(self)
-            box.setWindowTitle("Contribute Discovered Locations")
-            box.setIcon(QMessageBox.Icon.Question)
-            box.setText("Agree to share discovered locations?")
-            box.setInformativeText(REPORTING_CONSENT_TEXT)
-            agree = box.addButton("I Agree", QMessageBox.ButtonRole.AcceptRole)
-            box.addButton(QMessageBox.StandardButton.Cancel)
-            box.setDefaultButton(QMessageBox.StandardButton.Cancel)
-            box.exec()
-            if box.clickedButton() is not agree:
+            agreed, credit_enabled, credit_name = self._ask_reporting_consent(
+                "Contribute Discovered Locations", "Agree to share discovered locations?",
+                "I Agree", "Cancel", agree_is_default=False,
+            )
+            if not agreed:
                 # Not agreed: leave reporting off and un-tick the menu item.
                 self.reporting_action.blockSignals(True)
                 self.reporting_action.setChecked(False)
                 self.reporting_action.blockSignals(False)
                 return
-        self.toggle_location_reporting(checked)
+            self.toggle_location_reporting(True)
+            self._apply_consent_credit(credit_enabled, credit_name)
+            return
+        self.toggle_location_reporting(False)
 
     def _reporting_off_marker(self) -> str | None:
         """Path of the file that records an opt-out the database didn't save."""
@@ -8759,20 +8753,16 @@ class RBCCommunityMap(QMainWindow):
         picks is persisted, so this never asks again. Closing the dialog
         defaults to the privacy-preserving choice (No / do not share).
         """
-        box = QMessageBox(self)
-        box.setWindowTitle("Contribute Discovered Locations?")
-        box.setIcon(QMessageBox.Icon.Question)
         if getattr(self, "_reporting_terms_outdated", False):
-            box.setText("The location-sharing terms have changed. Keep sharing discovered locations?")
+            heading = "The location-sharing terms have changed. Keep sharing discovered locations?"
         else:
-            box.setText("Help keep the community map current?")
-        box.setInformativeText(REPORTING_CONSENT_TEXT)
-        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-        box.setDefaultButton(QMessageBox.StandardButton.Yes)
-        choice = box.exec()
-
-        enabled = choice == QMessageBox.StandardButton.Yes
+            heading = "Help keep the community map current?"
+        enabled, credit_enabled, credit_name = self._ask_reporting_consent(
+            "Contribute Discovered Locations?", heading, "Yes", "No", agree_is_default=True,
+        )
         self.toggle_location_reporting(enabled)
+        if enabled:
+            self._apply_consent_credit(credit_enabled, credit_name)
         self._reporting_pref_was_unset = False
         # Sync the menu check without re-triggering the persist handler.
         if hasattr(self, "reporting_action") and self.reporting_action is not None:
@@ -8814,7 +8804,7 @@ class RBCCommunityMap(QMainWindow):
             if not marker:
                 raise OSError("no data folder")
             with open(marker, "w", encoding="utf-8") as f:
-                f.write("Credit My Reports was turned off.\n")
+                f.write("Reporter credit was turned off.\n")
         except OSError as e:
             logging.error(f"Failed to record the credit opt-out: {e}")
             return False
@@ -8878,29 +8868,50 @@ class RBCCommunityMap(QMainWindow):
         logging.info("Report credit %s", "on" if enabled else "off")
         return True
 
-    def open_report_credit_dialog(self) -> None:
-        """Settings → Credit My Reports: opt in and choose the credited character.
+    def _shown_report_credit(self) -> tuple[bool, str]:
+        """The credit choice the opt-in dialog starts from.
 
-        The name box lists the saved characters and also accepts a typed name,
-        so a thrall's reports can credit a main that is not saved in the app.
+        A save still waiting to apply is what the user last chose; otherwise
+        the settled choice, shown as off while an opt-out is held.
+        """
+        if self._credit_save_seq != self._credit_applied_seq:
+            return self._credit_pending_choice
+        enabled, name = self.report_credit_choice
+        if self._credit_opt_out_held:
+            enabled = False  # an opt-out no saved opt-in has reversed
+        return bool(enabled), name
+
+    def _ask_reporting_consent(self, title: str, heading: str, agree_text: str,
+                               decline_text: str, agree_is_default: bool) -> tuple[bool, bool, str]:
+        """Show the sharing terms with the optional reporter credit below them.
+
+        Returns ``(agreed, credit_enabled, credit_name)``. Closing the dialog
+        counts as not agreeing. Credit is its own checkbox: agreeing to share
+        never turns it on. The name box lists the saved characters and also
+        accepts a typed name, so a thrall's reports can credit a main that is
+        not saved in the app.
         """
         dialog = QDialog(self)
-        dialog.setWindowTitle("Credit My Reports")
-        dialog.setMinimumWidth(440)
+        dialog.setWindowTitle(title)
+        dialog_width = 520
+        dialog.setFixedWidth(dialog_width)
         layout = QVBoxLayout(dialog)
 
+        heading_label = QLabel(heading)
+        heading_label.setWordWrap(True)
+        heading_label.setStyleSheet("font-weight: bold;")
+        layout.addWidget(heading_label)
+        terms = QLabel(REPORTING_CONSENT_TEXT)
+        terms.setWordWrap(True)
+        layout.addWidget(terms)
+
+        layout.addSpacing(8)  # the optional credit part starts here
         explanation = QLabel(REPORT_CREDIT_EXPLANATION)
         explanation.setWordWrap(True)
         layout.addWidget(explanation)
 
+        saved_enabled, saved_name = self._shown_report_credit()
         enabled_box = QCheckBox("Credit the locations I share to this character:")
-        # A Save still waiting to apply is what the user last chose.
-        if self._credit_save_seq != self._credit_applied_seq:
-            saved_enabled, saved_name = self._credit_pending_choice
-        else:
-            saved_enabled, saved_name = self.report_credit_choice
-            if self._credit_opt_out_held:
-                saved_enabled = False  # an opt-out no saved opt-in has reversed
         enabled_box.setChecked(bool(saved_enabled))
         layout.addWidget(enabled_box)
 
@@ -8921,38 +8932,45 @@ class RBCCommunityMap(QMainWindow):
         name_box.setCurrentText(current or (names[0] if names else ""))
         layout.addWidget(name_box)
 
-        if not self.location_reporting_enabled:
-            off_note = QLabel(
-                "Contribute Discovered Locations is off, so nothing is sent "
-                "until you turn it on."
-            )
-            off_note.setWordWrap(True)
-            layout.addWidget(off_note)
+        # Qt sizes a window from its labels' unwrapped hints, which clips
+        # long wrapped text; reserve each label's wrapped height instead.
+        margins = layout.contentsMargins()
+        text_width = dialog_width - margins.left() - margins.right()
+        for label in (heading_label, terms, explanation):
+            label.setMinimumHeight(label.heightForWidth(text_width))
 
         buttons = QHBoxLayout()
         buttons.addStretch(1)
-        save_button = QPushButton("Save")
-        cancel_button = QPushButton("Cancel")
-        buttons.addWidget(save_button)
-        buttons.addWidget(cancel_button)
+        agree_button = QPushButton(agree_text)
+        decline_button = QPushButton(decline_text)
+        buttons.addWidget(agree_button)
+        buttons.addWidget(decline_button)
         layout.addLayout(buttons)
 
         def update_state() -> None:
             name_box.setEnabled(enabled_box.isChecked())
-            save_button.setEnabled(
+            agree_button.setEnabled(
                 not enabled_box.isChecked() or bool(clean_report_credit(name_box.currentText()))
             )
 
         enabled_box.toggled.connect(update_state)
         name_box.editTextChanged.connect(update_state)
-        save_button.clicked.connect(dialog.accept)
-        cancel_button.clicked.connect(dialog.reject)
-        save_button.setDefault(True)
+        agree_button.clicked.connect(dialog.accept)
+        decline_button.clicked.connect(dialog.reject)
+        (agree_button if agree_is_default else decline_button).setDefault(True)
         update_state()
 
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        self._start_report_credit_save(enabled_box.isChecked(), name_box.currentText())
+        agreed = dialog.exec() == QDialog.DialogCode.Accepted
+        return agreed, enabled_box.isChecked(), name_box.currentText()
+
+    def _apply_consent_credit(self, enabled: bool, name: str) -> None:
+        """Save the credit choice from the opt-in dialog if it changed."""
+        clean_name = clean_report_credit(name)
+        wanted = (bool(enabled and clean_name), clean_name)
+        shown = self._shown_report_credit()
+        if wanted == shown or not (wanted[0] or shown[0]):
+            return  # unchanged, or off before and after
+        self._start_report_credit_save(*wanted)
 
     def _start_report_credit_save(self, enabled: bool, name: str) -> None:
         """Save the credit choice on a worker thread.
@@ -9022,8 +9040,8 @@ class RBCCommunityMap(QMainWindow):
                 # The earlier opt-out never reached the database or the marker.
                 message += (
                     " Turning credit off couldn't be recorded either, so it may "
-                    "turn back on after a restart; check Settings → Credit My "
-                    "Reports after restarting."
+                    "turn back on after a restart; check the credit choice under "
+                    "Settings → Contribute Discovered Locations after restarting."
                 )
         elif wanted_enabled:
             message = "Could not save the credit setting, so it was not changed."
@@ -9031,9 +9049,10 @@ class RBCCommunityMap(QMainWindow):
             message = (
                 "Credit is off now, but the setting couldn't be saved to the "
                 "database. It stays off after a restart unless that couldn't be "
-                "recorded either; check Settings → Credit My Reports after restarting."
+                "recorded either; check the credit choice under Settings → "
+                "Contribute Discovered Locations after restarting."
             )
-        QMessageBox.warning(self, "Credit My Reports", message)
+        QMessageBox.warning(self, "Contribute Discovered Locations", message)
 
     def _get_or_create_client_id(self) -> str:
         """Return this install's anonymous reporting id, creating one if needed.
