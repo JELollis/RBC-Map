@@ -46,9 +46,10 @@ def _namespace(conn: sqlite3.Connection, dialog_cls=QDialog) -> dict:
     methods = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in METHODS]
     assert len(methods) == len(METHODS), f"missing methods: {set(METHODS) - {m.name for m in methods}}"
     posts = []
+    queued = []  # report threads started but not yet run
 
     def _thread(target, **_kwargs):
-        return SimpleNamespace(start=target)
+        return SimpleNamespace(start=lambda: queued.append(target))
 
     namespace = {
         "logging": logging, "datetime": datetime, "timezone": timezone, "DB_PATH": None,
@@ -62,7 +63,7 @@ def _namespace(conn: sqlite3.Connection, dialog_cls=QDialog) -> dict:
         "QDialog": dialog_cls, "QVBoxLayout": QVBoxLayout, "QHBoxLayout": QHBoxLayout,
         "QLabel": QLabel, "QCheckBox": QCheckBox, "QComboBox": QComboBox,
         "QPushButton": QPushButton, "QMessageBox": Mock(),
-        "posts": posts,
+        "posts": posts, "queued": queued,
     }
     exec(compile(ast.Module(body=nodes + methods, type_ignores=[]), str(MAIN), "exec"), namespace)
     return namespace
@@ -108,10 +109,22 @@ def check_defaults_and_cleaning() -> None:
     assert "published" in ns["REPORT_CREDIT_EXPLANATION"]
 
 
+def _send_all(ns: dict) -> None:
+    while ns["queued"]:
+        ns["queued"].pop(0)()
+
+
 def check_payload_carries_credit_only_when_opted_in() -> None:
     conn = _db()
     ns = _namespace(conn)
     window = _window(ns, conn)
+    real_flush = window._flush_reports
+
+    def flush_and_send(reports):
+        real_flush(reports)
+        _send_all(ns)
+
+    window._flush_reports = flush_and_send
     report = [{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}]
 
     window._flush_reports(report)
@@ -139,6 +152,32 @@ def check_payload_carries_credit_only_when_opted_in() -> None:
     count = len(ns["posts"])
     window._flush_reports(report)
     assert len(ns["posts"]) == count
+
+
+def check_settings_read_at_send_time() -> None:
+    """CWE-367: a batch built before the user changes a setting is sent with
+    the setting as it is when the request goes out."""
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    report = [{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}]
+    window.save_report_credit(True, "Main Vamp")
+
+    window._flush_reports(report)            # batch built while credit is on
+    window.save_report_credit(False, "Main Vamp")
+    _send_all(ns)
+    assert "credit" not in ns["posts"][-1]["reports"][0], "credit turned off before send must not be sent"
+
+    window._flush_reports(report)            # batch built while credit is off
+    window.save_report_credit(True, "Other Main")
+    _send_all(ns)
+    assert ns["posts"][-1]["reports"][0]["credit"] == "Other Main"
+
+    count = len(ns["posts"])
+    window._flush_reports(report)            # reporting turned off before send
+    window.location_reporting_enabled = False
+    _send_all(ns)
+    assert len(ns["posts"]) == count, "nothing is sent once reporting is off"
 
 
 def check_dialog() -> None:
@@ -186,6 +225,7 @@ def main() -> None:
     app = QApplication.instance() or QApplication([])
     check_defaults_and_cleaning()
     check_payload_carries_credit_only_when_opted_in()
+    check_settings_read_at_send_time()
     check_dialog()
     del app
     print("Report credit checks passed.")

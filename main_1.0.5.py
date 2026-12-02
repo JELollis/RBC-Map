@@ -7010,7 +7010,6 @@ class RBCCommunityMap(QMainWindow):
         if not reports or not self.location_reporting_enabled:
             return
 
-        credit = self.report_credit if self.report_credit_enabled else ""
         observed_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         payload = {
             "reports": [
@@ -7022,15 +7021,22 @@ class RBCCommunityMap(QMainWindow):
                     "observed_at": observed_at,
                     "client_id": self.client_id,
                     "app_version": VERSION_NUMBER,
-                    **({"credit": credit} if credit else {}),
                 }
                 for r in reports
             ]
         }
 
         def _send() -> None:
+            # Read the opt-ins at send time, not when the batch was built, so
+            # turning reporting or credit off also covers a batch still queued.
+            if not self.location_reporting_enabled:
+                return
+            credit = self.report_credit if self.report_credit_enabled else ""
+            body = payload
+            if credit:
+                body = {"reports": [{**r, "credit": credit} for r in payload["reports"]]}
             try:
-                resp = requests.post(REPORT_LOCATION_URL, json=payload, timeout=REPORT_TIMEOUT)
+                resp = requests.post(REPORT_LOCATION_URL, json=body, timeout=REPORT_TIMEOUT)
                 logging.debug(
                     "Reported %d location(s); server responded %s",
                     len(payload["reports"]), resp.status_code,
@@ -8730,8 +8736,11 @@ class RBCCommunityMap(QMainWindow):
         except sqlite3.Error as e:
             logging.error(f"Failed to save report credit: {e}")
             return False
-        self.report_credit_enabled = enabled
+        # Off first, then the name, then on: a send running on another thread
+        # never pairs "on" with a name the user just replaced.
+        self.report_credit_enabled = False
         self.report_credit = name
+        self.report_credit_enabled = enabled
         # The name stays out of the log: users attach logs to public issues.
         logging.info("Report credit %s", "on" if enabled else "off")
         return True
