@@ -1157,3 +1157,33 @@ were never released separately; their changes ship here as 1.0.5.
 - Stored CSS profiles keep their original rule order, so `@import` lines
   (such as theme fonts) load again. CSS is injected into the game page as a
   JSON string, so backticks or `${...}` in a theme can no longer break it.
+- Shop and guild locations are learned from a tavern barman's tip ("The
+  closest shop to here is …, right by … and …", "… is right next to … and …
+  today"). Only names already in the shop and guild lists are accepted, quotes
+  are matched loosely, and both streets must exist.
+- Standing on a hidden guild now records that guild's location, since guilds
+  are not drawn as map buildings the page learner can see.
+- Both are reported once per session, like other discovered locations, when
+  **Contribute Discovered Locations** is on.
+- Location reporting is now off until you opt in: before the first-start
+  prompt is answered, and if the saved choice can't be read, nothing is sent.
+  The first-start prompt and turning reporting on in Settings both show the
+  same terms, and Settings requires **I Agree**. The terms and README now say
+  that a report can show roughly where your character was, since a building
+  is reported where you find it.
+- The 15 guild names are seeded at startup, so barman tips and hidden guilds
+  are recognised before the first data sync. Tip matching ignores apostrophes,
+  and a page replayed with Back can no longer restore an older shop or guild
+  location learned earlier in the session.
+- If you opted in to location sharing under the earlier terms, sharing is
+  paused and the updated terms are shown once at startup; it resumes only if
+  you agree. Peacekeepers Missions are never moved by a barman tip.
+- "<name> stole N coins from you" now deducts the stolen coins; the coin
+  parser read the vampire's name as the amount and failed. A coin-parsing
+  failure also no longer stops locations being learned from the same page.
+- Pocket coins: a balance shown on the page is no longer adjusted again by
+  a theft, gift, find, deposit or withdrawal on the same page, and minimap
+  zoom or Back/Forward no longer change your coins: only freshly loaded
+  pages update them, so an older page can't overwrite your current balance.
+- Every coin event line on a page now counts: if you were robbed (or given
+  coins) several times while idle, each one is applied, not just the first.

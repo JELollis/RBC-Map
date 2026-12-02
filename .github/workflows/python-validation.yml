@@ -22,10 +22,21 @@ jobs:
           cache: pip
       - name: Install runtime dependencies
         run: python -m pip install -r requirements.txt
+      - name: Install Qt system libraries
+        # Loading the app imports QtGui and QtWebEngine, which need these
+        # shared libraries (same set the release build installs).
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libgbm1 libdrm2 libxkbcommon0 libxkbcommon-x11-0 libfontconfig1 \
+            libdbus-1-3 libnss3 libxcomposite1 libxdamage1 libxrandr2 libxtst6 libxkbfile1 \
+            libxshmfence1 libasound2t64
       - name: Compile Python source
         run: python -m compileall -q *.py tools
       - name: Check Unicode tokens
         run: python tools/check_unicode.py
+      - name: Load the main module as at startup
+        run: python tools/check_module_import.py
       - name: Run startup and responsive-layout checks
         run: python tools/check_startup_layout.py
       - name: Run credential-store regression checks
@@ -46,6 +57,8 @@ jobs:
         run: python tools/check_shopping_list.py
       - name: Run legacy migration regression checks
         run: python tools/check_legacy_migration.py
+      - name: Run barman tip and guild arrival regression checks
+        run: python tools/check_barman_tips.py
       - name: Run CSS profile regression checks
         run: python tools/check_css_profiles.py
       - name: Run release version checks
