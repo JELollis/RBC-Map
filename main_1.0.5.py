@@ -3619,6 +3619,7 @@ class RBCCommunityMap(QMainWindow):
         self._credit_save_seq = 0  # last credit save the user asked for
         self._credit_applied_seq = 0  # last credit save that finished
         self._credit_saved_seq = 0  # last credit save that reached the database
+        self._credit_committed_seq = 0  # last worker save whose database commit finished
         self._credit_pending_choice = (False, "")  # what that last Save asked for
         # Guards the save sequence together with the opt-out marker, so an
         # older save can't remove a marker a newer opt-out just wrote.
@@ -8861,6 +8862,12 @@ class RBCCommunityMap(QMainWindow):
                 self._set_report_credit_choice(False, self.report_credit_choice[1])
                 self._write_report_credit_off_marker()
             return False
+        self._credit_committed_seq = seq  # the database now holds this save
+        return self._finish_report_credit_save(enabled, name, seq)
+
+    def _finish_report_credit_save(self, enabled: bool, name: str, seq: int | None) -> bool:
+        """Apply a credit choice the database already holds; safe to repeat."""
+        marker = self._report_credit_off_marker()
         self._set_report_credit_choice(enabled, name)
         with self._credit_marker_lock:
             # A newer Save may have recorded an opt-out meanwhile; only the
@@ -8989,9 +8996,28 @@ class RBCCommunityMap(QMainWindow):
                     # written unless a later save already reached the database,
                     # so it holds even if that later save fails.
                     if not (enabled and clean_name) and self._credit_saved_seq < seq:
-                        self._save_report_credit_locked(False, name, seq)
+                        try:
+                            self._save_report_credit_locked(False, name, seq)
+                        except Exception as e:  # the marker written above still holds
+                            logging.error("Report credit save failed: %s", type(e).__name__)
                     return
-                saved = self._save_report_credit_locked(enabled, name, seq)
+                try:
+                    saved = self._save_report_credit_locked(enabled, name, seq)
+                except Exception as e:
+                    # Anything besides a database error (handled inside) must
+                    # still settle this save and warn the user; otherwise
+                    # reports stay uncredited for the session (AUD-073). Only
+                    # the type is logged so the credited name stays out.
+                    logging.error("Report credit save failed: %s", type(e).__name__)
+                    saved = False
+                    if self._credit_committed_seq == seq:
+                        # The database already holds this choice, so finish
+                        # applying it rather than warn that nothing changed.
+                        try:
+                            saved = self._finish_report_credit_save(
+                                bool(enabled and clean_name), clean_name, seq)
+                        except Exception as retry_error:
+                            logging.error("Report credit save failed: %s", type(retry_error).__name__)
                 self._credit_applied_seq = seq
                 if saved:
                     self._credit_saved_seq = seq

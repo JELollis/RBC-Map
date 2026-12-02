@@ -35,7 +35,7 @@ MODULE_CONSTANTS = {
     "REPORT_CREDIT_MAX_LEN", "REPORT_CREDIT_EXPLANATION", "REPORTING_CONSENT_TEXT",
     "REPORT_LOCATION_URL", "REPORT_TIMEOUT",
 }
-METHODS = ("_load_report_credit", "save_report_credit", "_save_report_credit_locked", "_report_credit_off_marker",
+METHODS = ("_load_report_credit", "save_report_credit", "_save_report_credit_locked", "_finish_report_credit_save", "_report_credit_off_marker",
            "_write_report_credit_off_marker",
            "_set_report_credit_choice", "_start_report_credit_save", "_on_report_credit_saved", "open_report_credit_dialog", "_flush_reports")
 
@@ -93,6 +93,7 @@ def _window(namespace: dict, conn: sqlite3.Connection):
     window._credit_save_seq = 0
     window._credit_applied_seq = 0
     window._credit_saved_seq = 0
+    window._credit_committed_seq = 0
     window._credit_marker_lock = threading.Lock()
     window._credit_opt_out_held = False
     window._credit_pending_choice = (False, "")
@@ -473,6 +474,83 @@ def check_dialog_save_does_not_block_ui() -> None:
     assert window.report_credit_choice == (False, "Main Vamp")
 
 
+def check_worker_exception_settles_save() -> None:
+    """AUD-073: an unexpected error in the save worker still settles the save,
+    warns the user and keeps the name out of the log, so later saves work."""
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    real_save = window._save_report_credit_locked
+
+    def boom(*_args, **_kwargs):
+        raise TypeError("Main Vamp")  # the message must not reach the log
+
+    window._save_report_credit_locked = boom
+    window._start_report_credit_save(True, "Main Vamp")
+    records = []
+    handler = logging.Handler()
+    handler.emit = records.append
+    logging.getLogger().addHandler(handler)
+    try:
+        _send_all(ns)
+    finally:
+        logging.getLogger().removeHandler(handler)
+    assert window._credit_applied_seq == window._credit_save_seq, "the failed save is settled"
+    assert window.report_credit_choice == (False, "")
+    assert records and all("Main Vamp" not in r.getMessage() for r in records), "name kept out of the log"
+    QApplication.processEvents()
+    ns["QMessageBox"].warning.assert_called_once()
+
+    # A superseded opt-out whose write raises is logged, not fatal.
+    window._start_report_credit_save(False, "Main Vamp")
+    window._start_report_credit_save(True, "Main Vamp")
+    window._save_report_credit_locked = real_save
+    superseded = ns["queued"].pop(0)
+    window._save_report_credit_locked = boom
+    superseded()
+    window._save_report_credit_locked = real_save
+    _send_all(ns)
+    assert window.report_credit_choice == (True, "Main Vamp"), "the next save credits again"
+    window._flush_reports([{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}])
+    _send_all(ns)
+    assert ns["posts"][-1]["reports"][0].get("credit") == "Main Vamp", ns["posts"][-1]
+
+    # CodeRabbit on #70: an error after the new choice was applied is not
+    # reported as "not changed", since reports already carry the new name.
+    ns["QMessageBox"].warning.reset_mock()
+    real_set = window._set_report_credit_choice
+
+    failures = [TypeError("late")]
+
+    def apply_then_fail(enabled, name):
+        real_set(enabled, name)
+        if failures:
+            raise failures.pop()
+
+    window._set_report_credit_choice = apply_then_fail
+    window._start_report_credit_save(True, "Main Two")
+    _send_all(ns)
+    window._set_report_credit_choice = real_set
+    assert window.report_credit_choice == (True, "Main Two")
+    assert window._credit_saved_seq == window._credit_save_seq, "counted as saved"
+    QApplication.processEvents()
+    ns["QMessageBox"].warning.assert_not_called()
+
+    # Codex on #70: an opt-out then an opt-in to the same name whose save
+    # fails before the commit must warn, not count as saved because the old
+    # in-memory choice happens to match.
+    window._start_report_credit_save(False, "Main Two")
+    window._start_report_credit_save(True, "Main Two")
+    good_sqlite = ns["sqlite3"]
+    ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=TypeError("early")), Error=sqlite3.Error)
+    _send_all(ns)
+    ns["sqlite3"] = good_sqlite
+    assert window._credit_opt_out_held, "the opt-out still holds"
+    assert window._credit_saved_seq != window._credit_save_seq
+    QApplication.processEvents()
+    ns["QMessageBox"].warning.assert_called_once()
+
+
 def check_dialog() -> None:
     seen = {}
 
@@ -528,6 +606,7 @@ def main() -> None:
     check_saves_apply_in_order_and_opt_out_is_durable()
     check_reopened_dialog_shows_pending_choice()
     check_dialog_save_does_not_block_ui()
+    check_worker_exception_settles_save()
     check_dialog()
     del app
     print("Report credit checks passed.")
