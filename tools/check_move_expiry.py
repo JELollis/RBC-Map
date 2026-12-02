@@ -156,11 +156,12 @@ def check_sync_keeps_newer_learned_locations() -> None:
         },
         "guilds": {},
     }
-    window = SimpleNamespace(_move_expiry_refresh_owed=False)
+    window = SimpleNamespace(_move_expiry_refresh_owed=False, _map_data_generation=0)
     ns["update_database_with_json"](window, snapshot)
     assert window._move_expiry_refresh_owed is True, (
         "a committed sync owes a map reload at once, so a save before the reload refreshes first"
     )
+    assert window._map_data_generation == 2, "the sync bumps the generation before and after its commit"
     shops = _locations(conn, "shops")
     assert shops["Feed Shop"] == ("Cobalt", "28th"), "the feed wins where nothing newer was seen"
     assert shops["Seen Before Move"] == ("Cobalt", "29th"), "a sighting older than the snapshot loses"
@@ -194,9 +195,11 @@ def check_timer_and_refresh() -> None:
 
     ns["QTimer"] = FakeTimer
     ns["utc_now_text"] = lambda: AFTER
-    methods = [_class_method("expire_moved_locations_now"), _class_method("_schedule_move_expiry")]
+    methods = [_class_method("expire_moved_locations_now"), _class_method("_schedule_move_expiry"),
+               _class_method("_reload_owed_map")]
     exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), ns)
     window = SimpleNamespace(refresh_map_data_from_db=Mock())
+    window._reload_owed_map = lambda: ns["_reload_owed_map"](window)
     window._schedule_move_expiry = lambda *a, **k: ns["_schedule_move_expiry"](window, *a, **k)
     window.expire_moved_locations_now = lambda: ns["expire_moved_locations_now"](window)
     ns["expire_moved_locations_now"](window)
@@ -238,6 +241,23 @@ def check_timer_and_refresh() -> None:
     ns["expire_moved_locations_now"](window)  # nothing new to clear; the owed reload runs
     assert reads.call_count == 2, "the owed reload is retried"
     assert window._move_expiry_refresh_owed is False, "only a successful reload clears the debt"
+
+    # A sync that commits while the reload reads (startup worker) may leave the
+    # reload holding old rows: it must stay owed, and the next pass reloads.
+    def reload_overlapping_sync():
+        window._move_expiry_refresh_owed = True  # the sync marks before committing
+        window._map_data_generation = getattr(window, "_map_data_generation", 0) + 1
+        window._map_data_generation += 1  # ... and commits after this read
+        return True
+
+    window.refresh_map_data_from_db = reload_overlapping_sync
+    window._move_expiry_refresh_owed = True
+    ns["expire_moved_locations_now"](window)
+    assert window._move_expiry_refresh_owed is True, "a reload that overlapped a sync commit stays owed"
+    window.refresh_map_data_from_db = Mock(return_value=True)
+    ns["expire_moved_locations_now"](window)
+    window.refresh_map_data_from_db.assert_called_once()
+    assert window._move_expiry_refresh_owed is False, "the next reload after the sync settles it"
 
     # A retry waits less than a minute when a move is due sooner.
     soon = (datetime.now(timezone.utc) + timedelta(seconds=20)).strftime("%Y-%m-%d %H:%M:%S")
@@ -481,13 +501,16 @@ def check_wiring() -> None:
     for method in ("_on_startup_update_finished", "update_data"):
         source = ast.unparse(_class_method(method))
         assert "expire_moved_locations_now" in source, f"{method} must re-arm expiry"
-        # The reload owed by the sync stays owed unless it succeeds, so the next save or pass retries it.
-        assert "self._move_expiry_refresh_owed = self.refresh_map_data_from_db() is False" in source, (
-            f"{method} must keep a failed post-sync reload owed"
-        )
+        # The reload owed by the sync stays owed unless it is current, so the next save or pass retries it.
+        assert "self._reload_owed_map()" in source, f"{method} must settle the post-sync reload via _reload_owed_map"
     sync = ast.unparse(_class_method("update_database_with_json"))
-    assert sync.index("self._move_expiry_refresh_owed = True") < sync.index("conn.commit()"), (
+    commit = sync.index("conn.commit()")
+    assert sync.index("self._move_expiry_refresh_owed = True") < commit, (
         "the reload is owed before the sync commits, so no save can see new data with an old map"
+    )
+    after = sync[commit:]
+    assert "self._map_data_generation += 1" in after and "self._move_expiry_refresh_owed = True" in after, (
+        "the sync bumps the generation and re-marks the reload after committing"
     )
     initialize = ast.unparse(next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "initialize_database"))
     assert "ensure_mover_learned_at" in initialize and "expire_moved_locations" in initialize

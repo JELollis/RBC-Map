@@ -3423,8 +3423,11 @@ class RBCCommunityMap(QMainWindow):
 
         # Self-learning building cache
         self._seen_buildings: set[tuple[str, str, str]] = set()
-        # True while a map reload after a move-time clear is still owed.
+        # True while a map reload after a move-time clear or a sync is still owed.
         self._move_expiry_refresh_owed = False
+        # Bumped by each sync around its commit; a reload that overlapped one
+        # may have read the old rows, so it leaves the reload owed.
+        self._map_data_generation = 0
 
         # Crowdsourced reporting prefs (populated by _init_reporting_prefs()).
         self.location_reporting_enabled = True
@@ -3685,15 +3688,28 @@ class RBCCommunityMap(QMainWindow):
         # in-memory map (used by Power Reference) never keeps cleared spots.
         # The reload stays owed until one actually succeeds.
         if cleared or getattr(self, "_move_expiry_refresh_owed", False):
-            try:
-                reloaded = self.refresh_map_data_from_db() is not False
-            except Exception as e:
-                logging.warning(f"Map refresh after move-time expiry failed: {e}")
-                reloaded = False
-            self._move_expiry_refresh_owed = not reloaded
-            if not reloaded:
+            if not self._reload_owed_map():
                 logging.warning("Map still shows cleared locations; retrying the reload shortly")
         self._schedule_move_expiry(upcoming, retry=getattr(self, "_move_expiry_refresh_owed", False))
+
+    def _reload_owed_map(self) -> bool:
+        """Reload the in-memory map; settle the owed reload only if it is current.
+
+        A sync on the startup worker may commit while this reads. It bumps
+        ``_map_data_generation`` before and after its commit, so a reload that
+        overlapped it (and may hold the old rows) leaves the reload owed for the
+        next pass. Returns whether the reload itself succeeded.
+        """
+        generation = getattr(self, "_map_data_generation", 0)
+        try:
+            reloaded = self.refresh_map_data_from_db() is not False
+        except Exception as e:
+            logging.warning(f"Map reload failed: {e}")
+            reloaded = False
+        self._move_expiry_refresh_owed = not (
+            reloaded and getattr(self, "_map_data_generation", 0) == generation
+        )
+        return reloaded
 
     def _schedule_move_expiry(self, upcoming: str | None, retry: bool = False) -> None:
         """Fire expire_moved_locations_now just after the next move time.
@@ -3731,8 +3747,7 @@ class RBCCommunityMap(QMainWindow):
             # Reload building/coordinate mappings so freshly written locations and
             # crowdsourced buildings appear without a restart (runs on UI thread).
             if ok:
-                # Owed until a reload succeeds; a failure is retried by the next pass.
-                self._move_expiry_refresh_owed = self.refresh_map_data_from_db() is False
+                self._reload_owed_map()  # stays owed (and is retried) unless current
             # The sync may carry a new move time; re-arm the expiry timer.
             self.expire_moved_locations_now()
         except Exception as e:
@@ -8064,8 +8079,7 @@ class RBCCommunityMap(QMainWindow):
             # Crowdsourced non-mover buildings are independent of the locations
             # cooldown, so always pull them; then refresh the map in one pass.
             self.fetch_and_merge_community_buildings(timeout=5)
-            # Owed until a reload succeeds; a failure is retried by the next pass.
-            self._move_expiry_refresh_owed = self.refresh_map_data_from_db() is False
+            self._reload_owed_map()  # stays owed (and is retried) unless current
             self.expire_moved_locations_now()  # re-arm for the new move time
             return True
 
@@ -8225,9 +8239,14 @@ class RBCCommunityMap(QMainWindow):
                 # commits until a reload succeeds. Mark the reload owed before
                 # committing (this runs on a worker at startup), so a guild save
                 # at any point after the commit reloads first; a failed commit
-                # only costs one extra reload (AUD-057).
+                # only costs one extra reload. Bump the generation on both sides
+                # of the commit so a reload that overlapped it, and may have read
+                # the old rows, can't settle the debt (AUD-057).
                 self._move_expiry_refresh_owed = True
+                self._map_data_generation = getattr(self, "_map_data_generation", 0) + 1
                 conn.commit()
+                self._map_data_generation += 1
+                self._move_expiry_refresh_owed = True
                 logging.info(f"Database updated with {len(data.get('guilds', {}))} guilds and {len(data.get('shops', {}))} shops.")
 
         except Exception as e:
