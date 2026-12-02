@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import logging
+import os
 import re
 import sqlite3
 import tempfile
@@ -31,7 +32,7 @@ METHODS = (
     "_upsert_mover", "_known_mover_names", "_pick_known_name", "_apply_learned_mover", "_mark_reported",
     "learn_locations_from_barman_tips", "learn_guild_from_arrival", "extract_coordinates_from_html",
     "load_location_reporting_setting", "on_reporting_action_toggled", "toggle_location_reporting",
-    "prompt_first_run_reporting_choice",
+    "prompt_first_run_reporting_choice", "_reporting_off_marker",
 )
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "hidden_guild.html"
 CURLY_SCROLLS = "Scrolls ‘n’ Stuff"
@@ -63,7 +64,7 @@ def _namespace(conn: sqlite3.Connection, connect=None) -> dict:
     assert len(nodes) == len(MODULE_NAMES) + len(MODULE_CONSTANTS), "barman tip helpers missing"
     namespace = {
         "re": re, "logging": logging, "datetime": datetime, "timezone": timezone, "QWebEnginePage": QWebEnginePage, "BeautifulSoup": BeautifulSoup, "DB_PATH": None, "QMessageBox": Mock(),
-        "sqlite3": SimpleNamespace(connect=connect or (lambda _: conn), Error=sqlite3.Error),
+        "sqlite3": SimpleNamespace(connect=connect or (lambda _: conn), Error=sqlite3.Error), "os": os,
     }
     load_location_name_helpers(namespace)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MAIN), "exec"), namespace)
@@ -397,6 +398,49 @@ def check_hidden_guild_arrival() -> None:
     assert _locations(conn, "guilds") == before
 
 
+def check_failed_opt_out_survives_restart() -> None:
+    """Turning reporting off must hold after a restart even if the save fails."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE settings (setting_name TEXT PRIMARY KEY, setting_value BLOB)")
+        db.execute("INSERT INTO settings VALUES ('locations_reporting_enabled', 1)")
+        ns = _namespace(db)
+        ns["DB_PATH"] = Path(tmp) / "rbc_map_data.db"
+        db.execute("INSERT INTO settings VALUES ('locations_reporting_terms', ?)", (ns["REPORTING_TERMS_VERSION"],))
+        marker = Path(tmp) / "reporting_off"
+
+        locked = _namespace(db, connect=Mock(side_effect=sqlite3.Error("database is locked")))
+        locked["DB_PATH"] = ns["DB_PATH"]
+        window = _window(locked)
+        window.location_reporting_enabled = True
+        window.toggle_location_reporting(False)
+        assert window.location_reporting_enabled is False
+        assert marker.exists(), "a failed opt-out save is recorded beside the database"
+
+        restarted = _window(ns)  # the database still says on
+        restarted.load_location_reporting_setting()
+        assert restarted.location_reporting_enabled is False, "the opt-out holds after a restart"
+        assert restarted._reporting_pref_was_unset is False, "and the user is not prompted again"
+
+        locked["QMessageBox"] = Mock()
+        window.toggle_location_reporting(True)  # opting in can't be saved either
+        assert marker.exists(), "the opt-out marker stays until an opt-in is saved"
+        locked["QMessageBox"].warning.assert_called_once()
+        assert "off again" in locked["QMessageBox"].warning.call_args.args[2]
+
+        restarted.toggle_location_reporting(True)  # opting in again (saved) clears the marker
+        assert not marker.exists()
+        again = _window(ns)
+        again.load_location_reporting_setting()
+        assert again.location_reporting_enabled is True
+
+        # Neither the database nor the marker can be written: the user is warned.
+        locked["DB_PATH"] = Path(tmp) / "missing" / "rbc_map_data.db"
+        locked["QMessageBox"] = Mock()
+        window.toggle_location_reporting(False)
+        locked["QMessageBox"].warning.assert_called_once()
+
+
 def check_reporting_consent() -> None:
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE TABLE settings (setting_name TEXT PRIMARY KEY, setting_value BLOB)")
@@ -453,6 +497,8 @@ def check_reporting_consent() -> None:
     assert dict(conn.execute("SELECT setting_name, setting_value FROM settings")) == {
         "locations_reporting_enabled": 1, "locations_reporting_terms": ns["REPORTING_TERMS_VERSION"],
     }
+
+    check_failed_opt_out_survives_restart()
 
     broken_ns = _namespace(conn, connect=Mock(side_effect=sqlite3.Error("unreadable")))
     broken = _window(broken_ns)
