@@ -563,12 +563,13 @@ def check_worker_exception_settles_save() -> None:
 
 
 def check_consent_dialog_fits_short_screen() -> None:
-    """Devin on #71: with a short screen the text scrolls and the buttons stay visible."""
+    """Devin on #71: with a short screen the text scrolls and the buttons stay
+    visible; Buffy: on a narrow screen the dialog fits the width too."""
     seen = {}
 
     class ShortScreen(QDialog):
         def screen(self):
-            geometry = SimpleNamespace(height=lambda: 360)
+            geometry = SimpleNamespace(height=lambda: 360, width=lambda: 360)
             return SimpleNamespace(availableGeometry=lambda: geometry)
 
         def exec(self):
@@ -577,6 +578,7 @@ def check_consent_dialog_fits_short_screen() -> None:
             scroll = self.findChild(QScrollArea)
             agree = next(b for b in self.findChildren(QPushButton) if b.text() == "I Agree")
             seen["dialog"] = self.height()
+            seen["width"] = self.width()
             seen["scrolls"] = scroll.widget().height() > scroll.viewport().height()
             seen["agree_bottom"] = agree.mapTo(self, agree.rect().bottomLeft()).y()
             return QDialog.DialogCode.Rejected
@@ -586,6 +588,7 @@ def check_consent_dialog_fits_short_screen() -> None:
     window = _window(ns, conn)
     _opt_in(window)
     assert seen["dialog"] <= 360 - 40, seen
+    assert seen["width"] <= 360 - 40, seen
     assert seen["scrolls"], "the terms scroll instead of pushing the buttons off screen"
     assert seen["agree_bottom"] < seen["dialog"], seen
 
@@ -653,6 +656,14 @@ def check_consent_opt_out_saved_before_sharing() -> None:
     stored = _settings(conn)
     assert stored["report_credit_enabled"] in (0, "0"), "opt-out stored before the worker runs"
     assert stored["report_credit"] == "Main A", "the name is kept for next time"
+
+    # Buffy on #71: an unexpected error in that save must not stop sharing
+    # from turning on (the caller turns it on right after).
+    _send_all(ns)
+    window.save_report_credit(True, "Main A")
+    window._save_credit_off_now = Mock(side_effect=RuntimeError("boom"))
+    _opt_in(window)
+    assert window._save_credit_off_now.called and ns["queued"]
 
 
 def check_dialog() -> None:

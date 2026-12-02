@@ -8904,7 +8904,11 @@ class RBCCommunityMap(QMainWindow):
         """
         dialog = QDialog(self)
         dialog.setWindowTitle(title)
-        dialog_width = 520
+        # Fit the screen both ways: the text scrolls only vertically.
+        screen = dialog.screen()
+        available_area = screen.availableGeometry() if screen else None
+        available = available_area.height() if available_area else 768
+        dialog_width = min(520, max(280, (available_area.width() if available_area else 1024) - 40))
         dialog.setFixedWidth(dialog_width)
         layout = QVBoxLayout(dialog)
 
@@ -8966,8 +8970,6 @@ class RBCCommunityMap(QMainWindow):
             label.setMinimumHeight(label.heightForWidth(text_width))
         # Show all the text when it fits; otherwise leave room on the screen
         # for the credit controls, the buttons and the title bar.
-        screen = dialog.screen()
-        available = screen.availableGeometry().height() if screen else 768
         controls = (enabled_box.sizeHint().height() + name_box.sizeHint().height()
                     + QPushButton(agree_text).sizeHint().height() + 120)
         text_scroll.setFixedHeight(max(80, min(text_box.sizeHint().height(), available - controls)))
@@ -9003,17 +9005,27 @@ class RBCCommunityMap(QMainWindow):
         shown = getattr(self, "_consent_dialog_credit", None) or self._shown_report_credit()
         self._consent_dialog_credit = None
         marker = self._report_credit_off_marker()
-        unsaved_opt_out = self._credit_opt_out_held and not (marker and os.path.exists(marker))
-        if (wanted == shown or not (wanted[0] or shown[0])) and not (not wanted[0] and unsaved_opt_out):
-            # Unchanged, or off before and after. An opt-out held only in
-            # memory (neither the database nor the marker took it) is retried.
+        unchanged = wanted == shown
+        both_off = not wanted[0] and not shown[0]
+        # An opt-out held only in memory (neither the database nor the marker
+        # took it) is saved again even though the answer looks unchanged.
+        retry_unsaved_opt_out = (
+            not wanted[0] and self._credit_opt_out_held
+            and not (marker and os.path.exists(marker))
+        )
+        if (unchanged or both_off) and not retry_unsaved_opt_out:
             return
         self._start_report_credit_save(*wanted)
         if not wanted[0] and not (marker and os.path.exists(marker)):
             # The marker couldn't be written. Sharing is about to be saved as
             # on, so store the opt-out now too: a crash before the worker's
             # save must not restart with sharing on and the old credit on.
-            self._save_credit_off_now()
+            try:
+                self._save_credit_off_now()
+            except Exception as e:
+                # Sharing must still turn on as agreed; the worker's save and
+                # the held opt-out keep credit off meanwhile.
+                logging.error("Credit opt-out save failed: %s", type(e).__name__)
 
     def _save_credit_off_now(self) -> None:
         """Store only report_credit_enabled = 0; the worker saves the rest."""
