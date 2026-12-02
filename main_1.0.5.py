@@ -6569,7 +6569,6 @@ class RBCCommunityMap(QMainWindow):
                         if sig not in self._seen_buildings:
                             self._seen_buildings.add(sig)
                             pending_reports.append(it)
-                    conn.commit()
             finally:
                 conn.close()
             logging.debug(f"Auto-learned {len(items)} building(s) from page.")
