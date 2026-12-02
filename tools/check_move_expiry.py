@@ -485,6 +485,10 @@ def check_wiring() -> None:
         assert "self._move_expiry_refresh_owed = self.refresh_map_data_from_db() is False" in source, (
             f"{method} must keep a failed post-sync reload owed"
         )
+    sync = ast.unparse(_class_method("update_database_with_json"))
+    assert sync.index("self._move_expiry_refresh_owed = True") < sync.index("conn.commit()"), (
+        "the reload is owed before the sync commits, so no save can see new data with an old map"
+    )
     initialize = ast.unparse(next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "initialize_database"))
     assert "ensure_mover_learned_at" in initialize and "expire_moved_locations" in initialize
 

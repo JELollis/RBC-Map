@@ -8221,11 +8221,13 @@ class RBCCommunityMap(QMainWindow):
                         (server_last_updated,),
                     )
 
-                conn.commit()
-                # The in-memory map is now behind the database until a reload
-                # succeeds; mark it owed at once so a guild save in between
-                # (or after a later step fails) reloads first (AUD-057).
+                # The in-memory map is behind the database from the moment this
+                # commits until a reload succeeds. Mark the reload owed before
+                # committing (this runs on a worker at startup), so a guild save
+                # at any point after the commit reloads first; a failed commit
+                # only costs one extra reload (AUD-057).
                 self._move_expiry_refresh_owed = True
+                conn.commit()
                 logging.info(f"Database updated with {len(data.get('guilds', {}))} guilds and {len(data.get('shops', {}))} shops.")
 
         except Exception as e:
