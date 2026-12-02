@@ -756,6 +756,19 @@ def check_stale_dialog_name_is_saved() -> None:
     assert ns["posts"][-1]["reports"][0]["credit"] == "Main B"
 
 
+def check_unchecked_credit_saves_no_name() -> None:
+    """Devin on #71: with credit unchecked the name box is only a prefill, so
+    agreeing must not store that character and offer it next time."""
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    assert window.report_credit_choice == (False, ""), "nothing stored yet"
+    window._consent_dialog_credit = (False, "Thrall One")   # prefilled, shown off
+    assert window._apply_consent_credit(False, "Thrall One") is True
+    assert not ns["queued"], "an unchecked credit starts no save"
+    assert _settings(conn) == {}, "no character name was stored"
+
+
 def check_db_lock_serializes_overlapping_writes() -> None:
     """CodeRabbit on #71: the settings lock, not only the sequence guard, keeps
     a save and the fallback opt-out from interleaving. Records the database
@@ -919,6 +932,7 @@ def main() -> None:
     check_consent_opt_out_saved_before_sharing()
     check_old_save_cannot_undo_opt_out()
     check_stale_dialog_name_is_saved()
+    check_unchecked_credit_saves_no_name()
     check_failed_credit_read_saves_the_off_it_shows()
     check_opt_out_without_storage_keeps_sharing_off()
     check_db_lock_serializes_overlapping_writes()

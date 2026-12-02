@@ -9055,7 +9055,11 @@ class RBCCommunityMap(QMainWindow):
             and not (marker and os.path.exists(marker))
         )
         read_failed_off = not wanted[0] and getattr(self, "_credit_read_failed", False)
-        if ((unchanged or both_off) and wanted == settled
+        # With credit off the name box is only a prefill, so two offs match
+        # whatever each carries; saving then would store a name nobody chose
+        # and later dialogs would offer it (Devin on #71).
+        matches_settled = wanted == settled or (both_off and not settled[0])
+        if ((unchanged or both_off) and matches_settled
                 and not retry_unsaved_opt_out and not read_failed_off):
             return True
         self._start_report_credit_save(*wanted)
