@@ -108,6 +108,11 @@ pre {
 <h2>What’s New in 1.0.6</h2>
 <ul>
 <li>Reporter credit is chosen in the dialog where you agree to share discovered locations, in its own checkbox; nothing is credited unless you tick it. People who already share see the dialog once more so they can choose.</li>
+<li>If you already share, sharing pauses once after the update and the dialog is shown again with the new credit option; it resumes only if you agree.</li>
+<li>Turning off Contribute Discovered Locations now holds after a restart even when the setting cannot be saved to the database, for example while it is locked; if the opt-out cannot be stored at all, the app says the setting may turn back on at restart.</li>
+</ul>
+<h3>Previously in 1.0.5</h3>
+<ul>
 <li>Drag the divider to resize the navigation panel. The minimap scales with the panel, and the minimum width keeps the character buttons visible.</li>
 <li>Characters with a saved password can sign in when no usable session cookie is available.</li>
 <li>The app uses the operating system keyring for saved passwords and session cookies by default. On Linux, it requires a working, unlocked credential backend. If you cannot use one, launch with <code>RBC_MAP_CREDENTIAL_STORAGE=sqlite python main_1.0.6.py</code> to use a separate <code>RBC-Map-SQLite</code> profile. Add your characters again in this profile, which stores saved passwords and cookies in plaintext.</li>
