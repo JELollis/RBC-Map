@@ -81,7 +81,7 @@ def _window(namespace: dict, conn: sqlite3.Connection):
     window.client_id = "client"
     window.characters = [{"name": "Thrall One"}, {"name": "Main Vamp"}, {"name": "Thrall One"}]
     window.selected_character = {"name": "Thrall One"}
-    window.report_credit_enabled, window.report_credit = window._load_report_credit()
+    window.report_credit_choice = window._load_report_credit()
     return window
 
 
@@ -93,7 +93,7 @@ def check_defaults_and_cleaning() -> None:
     conn = _db()
     ns = _namespace(conn)
     window = _window(ns, conn)
-    assert (window.report_credit_enabled, window.report_credit) == (False, ""), "credit must start off"
+    assert window.report_credit_choice == (False, ""), "credit must start off"
 
     # A stored name alone is not an opt-in.
     conn.execute("INSERT INTO settings VALUES ('report_credit', 'Main Vamp')")
@@ -144,7 +144,7 @@ def check_payload_carries_credit_only_when_opted_in() -> None:
 
     # Opting in without a name is not an opt-in.
     assert window.save_report_credit(True, "   ")
-    assert window.report_credit_enabled is False
+    assert window.report_credit_choice == (False, "")
 
     # Reporting off still sends nothing at all.
     window.save_report_credit(True, "Main Vamp")
@@ -171,13 +171,52 @@ def check_settings_read_at_send_time() -> None:
     window._flush_reports(report)            # batch built while credit is off
     window.save_report_credit(True, "Other Main")
     _send_all(ns)
-    assert ns["posts"][-1]["reports"][0]["credit"] == "Other Main"
+    assert "credit" not in ns["posts"][-1]["reports"][0], "a sighting batched with credit off stays uncredited"
+
+    window._flush_reports(report)            # batched for "Other Main", renamed before send
+    window.save_report_credit(True, "Third Main")
+    _send_all(ns)
+    assert "credit" not in ns["posts"][-1]["reports"][0], "a renamed credit never lands on an older batch"
+
+    window._flush_reports(report)            # unchanged choice is sent
+    _send_all(ns)
+    assert ns["posts"][-1]["reports"][0]["credit"] == "Third Main"
 
     count = len(ns["posts"])
     window._flush_reports(report)            # reporting turned off before send
     window.location_reporting_enabled = False
     _send_all(ns)
     assert len(ns["posts"]) == count, "nothing is sent once reporting is off"
+
+
+def check_send_reads_one_snapshot() -> None:
+    """CWE-362: a save that lands while the send thread is reading the choice
+    can't pair the old "on" with the new name."""
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    window.location_reporting_enabled = True
+    report = [{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}]
+    window.save_report_credit(True, "Main Vamp")
+    window._flush_reports(report)
+
+    reads = []
+
+    class SaveDuringRead(type(window)):
+        def __getattribute__(self, attr):
+            value = object.__getattribute__(self, attr)
+            if attr == "report_credit_choice" and not reads:
+                reads.append(value)
+                # The user turns credit off and renames while the send runs.
+                object.__getattribute__(self, "save_report_credit")(False, "Other Main")
+            return value
+
+    window.__class__ = SaveDuringRead
+    _send_all(ns)
+    window.__class__ = SaveDuringRead.__mro__[1]
+    sent = ns["posts"][-1]["reports"][0]
+    assert sent.get("credit") in (None, "Main Vamp"), sent
+    assert "Other Main" not in str(ns["posts"]), "a disabled name must never be sent"
 
 
 def check_dialog() -> None:
@@ -207,7 +246,7 @@ def check_dialog() -> None:
     assert seen["name_enabled_when_off"] is False
     assert seen["save_enabled_without_name"] is False
     assert seen["save_enabled_with_name"] is True
-    assert (window.report_credit_enabled, window.report_credit) == (True, "Main Vamp")
+    assert window.report_credit_choice == (True, "Main Vamp")
     assert _settings(conn)["report_credit"] == "Main Vamp"
 
     class CancelledDialog(QDialog):
@@ -218,7 +257,7 @@ def check_dialog() -> None:
     ns = _namespace(conn, CancelledDialog)
     window = _window(ns, conn)
     window.open_report_credit_dialog()
-    assert (window.report_credit_enabled, window.report_credit) == (True, "Main Vamp"), "cancel changes nothing"
+    assert window.report_credit_choice == (True, "Main Vamp"), "cancel changes nothing"
 
 
 def main() -> None:
@@ -226,6 +265,7 @@ def main() -> None:
     check_defaults_and_cleaning()
     check_payload_carries_credit_only_when_opted_in()
     check_settings_read_at_send_time()
+    check_send_reads_one_snapshot()
     check_dialog()
     del app
     print("Report credit checks passed.")

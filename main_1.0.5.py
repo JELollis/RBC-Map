@@ -3602,8 +3602,9 @@ class RBCCommunityMap(QMainWindow):
         # Crowdsourced reporting prefs (populated by _init_reporting_prefs()).
         self.location_reporting_enabled = True
         self.client_id = None
-        self.report_credit_enabled = False
-        self.report_credit = ""
+        # (enabled, name), always replaced as one tuple so the report thread
+        # never sees the flag from one save and the name from another.
+        self.report_credit_choice: tuple[bool, str] = (False, "")
         self._reporting_pref_was_unset = False
 
         # -----------------------
@@ -3752,7 +3753,7 @@ class RBCCommunityMap(QMainWindow):
         """
         self.load_location_reporting_setting()
         self.client_id = self._get_or_create_client_id()
-        self.report_credit_enabled, self.report_credit = self._load_report_credit()
+        self.report_credit_choice = self._load_report_credit()
 
     @splash_message(lambda self: self.splash, "Building interface")
     def _init_ui_components(self) -> None:
@@ -7010,6 +7011,7 @@ class RBCCommunityMap(QMainWindow):
         if not reports or not self.location_reporting_enabled:
             return
 
+        built_choice = self.report_credit_choice
         observed_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         payload = {
             "reports": [
@@ -7027,11 +7029,14 @@ class RBCCommunityMap(QMainWindow):
         }
 
         def _send() -> None:
-            # Read the opt-ins at send time, not when the batch was built, so
-            # turning reporting or credit off also covers a batch still queued.
+            # Check the opt-ins again at send time, so turning reporting or
+            # credit off also covers a batch still queued. Credit goes out only
+            # if it was on, for the same name, both when the sightings were
+            # batched and now (one snapshot of the tuple, CWE-362/367).
             if not self.location_reporting_enabled:
                 return
-            credit = self.report_credit if self.report_credit_enabled else ""
+            enabled, name = self.report_credit_choice
+            credit = name if enabled and (enabled, name) == built_choice else ""
             body = payload
             if credit:
                 body = {"reports": [{**r, "credit": credit} for r in payload["reports"]]}
@@ -8736,11 +8741,7 @@ class RBCCommunityMap(QMainWindow):
         except sqlite3.Error as e:
             logging.error(f"Failed to save report credit: {e}")
             return False
-        # Off first, then the name, then on: a send running on another thread
-        # never pairs "on" with a name the user just replaced.
-        self.report_credit_enabled = False
-        self.report_credit = name
-        self.report_credit_enabled = enabled
+        self.report_credit_choice = (enabled, name)  # one atomic replacement
         # The name stays out of the log: users attach logs to public issues.
         logging.info("Report credit %s", "on" if enabled else "off")
         return True
@@ -8761,7 +8762,8 @@ class RBCCommunityMap(QMainWindow):
         layout.addWidget(explanation)
 
         enabled_box = QCheckBox("Credit the locations I share to this character:")
-        enabled_box.setChecked(bool(self.report_credit_enabled))
+        saved_enabled, saved_name = self.report_credit_choice
+        enabled_box.setChecked(bool(saved_enabled))
         layout.addWidget(enabled_box)
 
         name_box = QComboBox()
@@ -8775,7 +8777,7 @@ class RBCCommunityMap(QMainWindow):
             if name and name not in names:
                 names.append(name)
         name_box.addItems(names)
-        current = self.report_credit or (
+        current = saved_name or (
             clean_report_credit((getattr(self, "selected_character", None) or {}).get("name"))
         )
         name_box.setCurrentText(current or (names[0] if names else ""))
