@@ -8811,9 +8811,13 @@ class RBCCommunityMap(QMainWindow):
             marker = self._report_credit_off_marker()
             if marker and os.path.exists(marker):
                 enabled = False  # an opt-out the database couldn't save
+            self._credit_read_failed = False
             return bool(enabled and name), name
         except sqlite3.Error as e:
             logging.warning(f"Could not read report credit; reports stay uncredited: {e}")
+            # The off returned below is a fallback, not a stored choice, so
+            # agreeing to it has to save the opt-out (CodeRabbit on #71).
+            self._credit_read_failed = True
         return False, ""
 
     def _report_credit_off_marker(self) -> str | None:
@@ -9037,6 +9041,11 @@ class RBCCommunityMap(QMainWindow):
         shown = getattr(self, "_consent_dialog_credit", None) or self._shown_report_credit()
         self._consent_dialog_credit = None
         marker = self._report_credit_off_marker()
+        # What is actually in effect now. A rename that failed while the dialog
+        # was open leaves the older name settled, so accepting the name the
+        # dialog showed must save it rather than resume sharing that credits
+        # the older name the user never saw (Codex on #71).
+        settled = self._shown_report_credit()
         unchanged = wanted == shown
         both_off = not wanted[0] and not shown[0]
         # An opt-out held only in memory (neither the database nor the marker
@@ -9045,7 +9054,9 @@ class RBCCommunityMap(QMainWindow):
             not wanted[0] and self._credit_opt_out_held
             and not (marker and os.path.exists(marker))
         )
-        if (unchanged or both_off) and not retry_unsaved_opt_out:
+        read_failed_off = not wanted[0] and getattr(self, "_credit_read_failed", False)
+        if ((unchanged or both_off) and wanted == settled
+                and not retry_unsaved_opt_out and not read_failed_off):
             return True
         self._start_report_credit_save(*wanted)
         if not wanted[0] and not (marker and os.path.exists(marker)):

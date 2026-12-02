@@ -596,9 +596,9 @@ def check_consent_dialog_fits_short_screen() -> None:
 
 
 def check_consent_baseline_is_what_was_shown() -> None:
-    """CodeRabbit on #71: a pending save that settles while the dialog is open
-    doesn't turn an unchanged answer into a new save; an opt-out held only in
-    memory is retried."""
+    """CodeRabbit on #71: a pending rename that fails while the dialog is open
+    leaves the older name settled, so agreeing to the name the dialog showed
+    saves it (Codex); an opt-out held only in memory is retried."""
     conn = _db()
     state = {}
 
@@ -617,7 +617,11 @@ def check_consent_baseline_is_what_was_shown() -> None:
     _opt_in(window)
     ns["sqlite3"] = good_sqlite
     assert state["shown"] == "Main B"
-    assert not ns["queued"], "agreeing to what was shown starts no save"
+    # Codex on #71: the failed rename left Main A settled, so agreeing to what
+    # the dialog showed saves Main B instead of resuming with Main A.
+    assert len(ns["queued"]) == 1, "the shown name is saved, not skipped"
+    _send_all(ns)
+    assert window.report_credit_choice == (True, "Main B")
 
     # Opt-out held only in memory (database and marker both failed): agreeing
     # with credit still unchecked retries it.
@@ -720,48 +724,121 @@ def check_opt_out_without_storage_keeps_sharing_off() -> None:
     _send_all(ns)
 
 
+def check_stale_dialog_name_is_saved() -> None:
+    """Codex on #71: a rename that fails while the dialog is open leaves the
+    older name settled, so accepting the name the dialog showed saves it again
+    instead of resuming sharing that credits the older name."""
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    report = [{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}]
+    assert window.save_report_credit(True, "Main A")
+    window._start_report_credit_save(True, "Main B")   # the dialog shows Main B
+    good = ns["sqlite3"]
+    ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
+                                    Error=sqlite3.Error)
+    _send_all(ns)                                       # the rename fails
+    ns["sqlite3"] = good
+    assert window.report_credit_choice == (True, "Main A"), "the older name is settled"
+    assert window._credit_save_seq == window._credit_applied_seq
+
+    window._consent_dialog_credit = (True, "Main B")    # what the dialog showed
+    assert window._apply_consent_credit(True, "Main B") is True
+    assert len(ns["queued"]) == 1, "the shown name is saved again, not skipped"
+
+    window._flush_reports(report)
+    ns["queued"].pop()()        # the report goes out while the rename is pending
+    assert "credit" not in ns["posts"][-1]["reports"][0], "the older name is never sent"
+    ns["queued"].pop(0)()       # the rename applies
+    assert window._load_report_credit() == (True, "Main B")
+    window._flush_reports(report)
+    _send_all(ns)
+    assert ns["posts"][-1]["reports"][0]["credit"] == "Main B"
+
+
 def check_db_lock_serializes_overlapping_writes() -> None:
-    """CodeRabbit on #71 nitpick: the settings lock, not only the sequence
-    guard, keeps a save and the fallback opt-out from interleaving."""
+    """CodeRabbit on #71: the settings lock, not only the sequence guard, keeps
+    a save and the fallback opt-out from interleaving. Records the database
+    writes themselves, so a correct save may still return after the opt-out."""
     conn = _db()
     ns = _namespace(conn)
     window = _window(ns, conn)
     assert window.save_report_credit(True, "Main A")
     seq = window._credit_save_seq   # still current, so the guard will not skip
 
+    writes: list[int] = []
     entered, release = threading.Event(), threading.Event()
+    paused = []
 
-    def slow_connect(path):
-        entered.set()
-        assert release.wait(5), "test timed out"
-        return conn
+    class RecordingConn:
+        def execute(self, sql, params=()):
+            value = None
+            if params and len(params) >= 2 and params[0] == "report_credit_enabled":
+                value = params[1]          # the parameterised settings write
+            elif not params and "report_credit_enabled" in sql:
+                value = 0                  # the literal opt-out row
+            if value is not None:
+                writes.append(value)
+                if value == 1 and not paused:
+                    paused.append(True)   # pause the save inside its own write
+                    entered.set()
+                    assert release.wait(5), "test timed out"
+            return conn.execute(sql, params)
 
-    ns["sqlite3"] = SimpleNamespace(connect=slow_connect, Error=sqlite3.Error)
-    order: list[str] = []
+        def commit(self):
+            return conn.commit()
+
+        def cursor(self):
+            return conn.cursor()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    ns["sqlite3"] = SimpleNamespace(connect=lambda _: RecordingConn(), Error=sqlite3.Error)
 
     def older() -> None:
         window._save_report_credit_locked(True, "Main B", seq)
-        order.append("older")
 
     saver = threading.Thread(target=older)
     saver.start()
     assert entered.wait(5), "the save never reached its write"
 
-    def fallback() -> None:
-        window._save_credit_off_now()
-        order.append("opt-out")
-
-    writer = threading.Thread(target=fallback)
+    writer = threading.Thread(target=window._save_credit_off_now)
     writer.start()
     writer.join(0.2)
-    assert writer.is_alive(), "the opt-out must wait for the write in progress"
-    assert order == [], order
+    assert writer.is_alive(), "the opt-out waits for the lock, not the report send"
+    assert writes == [1], "the opt-out must not write while the save holds the lock"
 
     release.set()
     saver.join(5)
     writer.join(5)
-    assert order == ["older", "opt-out"], order
+    assert writes == [1, 0], writes
     assert _settings(conn)["report_credit_enabled"] in (0, "0"), "the opt-out is the last word"
+
+
+def check_failed_credit_read_saves_the_off_it_shows() -> None:
+    """CodeRabbit on #71: when the credit read fails the dialog shows off as a
+    fallback, so agreeing stores that opt-out instead of treating it as
+    unchanged and letting an older enabled name come back at restart."""
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    assert window.save_report_credit(True, "Main A")
+    good = ns["sqlite3"]
+    ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
+                                    Error=sqlite3.Error)
+    assert window._load_report_credit() == (False, ""), "a failed read shows off"
+    assert window._credit_read_failed is True
+    ns["sqlite3"] = good
+    window.report_credit_choice = (False, "")   # what the failed read left in effect
+
+    assert window._apply_consent_credit(False, "") is True
+    assert len(ns["queued"]) == 1, "the off that was shown is saved, not skipped"
+    _send_all(ns)
+    assert _settings(conn)["report_credit_enabled"] in (0, "0")
 
 
 def check_dialog() -> None:
@@ -841,6 +918,8 @@ def main() -> None:
     check_consent_baseline_is_what_was_shown()
     check_consent_opt_out_saved_before_sharing()
     check_old_save_cannot_undo_opt_out()
+    check_stale_dialog_name_is_saved()
+    check_failed_credit_read_saves_the_off_it_shows()
     check_opt_out_without_storage_keeps_sharing_off()
     check_db_lock_serializes_overlapping_writes()
     check_consent_dialog_fits_short_screen()
