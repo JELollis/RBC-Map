@@ -3725,8 +3725,8 @@ class RBCCommunityMap(QMainWindow):
                 self.refresh_all_dropdowns()
             # Reload building/coordinate mappings so freshly written locations and
             # crowdsourced buildings appear without a restart (runs on UI thread).
-            if ok:
-                self.refresh_map_data_from_db()
+            if ok and self.refresh_map_data_from_db() is False:
+                self._move_expiry_refresh_owed = True  # retried by the next pass
             # The sync may carry a new move time; re-arm the expiry timer.
             self.expire_moved_locations_now()
         except Exception as e:
@@ -8058,7 +8058,8 @@ class RBCCommunityMap(QMainWindow):
             # Crowdsourced non-mover buildings are independent of the locations
             # cooldown, so always pull them; then refresh the map in one pass.
             self.fetch_and_merge_community_buildings(timeout=5)
-            self.refresh_map_data_from_db()
+            if self.refresh_map_data_from_db() is False:
+                self._move_expiry_refresh_owed = True  # retried by the next pass
             self.expire_moved_locations_now()  # re-arm for the new move time
             return True
 
@@ -10854,9 +10855,11 @@ class PowersDialog(QDialog):
         # A guild can move (or its location expire) while this window is open.
         # Use the map's current location; missions never move.
         if guild and not str(guild).startswith("Peacekeepers Mission"):
+            # Apply any move whose time has passed (the timer may not have fired
+            # yet, e.g. right after resume) and any owed map reload, so an
+            # expired square is never saved.
+            self.parent.expire_moved_locations_now()
             if getattr(self.parent, "_move_expiry_refresh_owed", False):
-                self.parent.expire_moved_locations_now()
-                if self.parent._move_expiry_refresh_owed:
                     QMessageBox.warning(
                         self,
                         "Location Refresh Pending",

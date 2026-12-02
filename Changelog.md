@@ -1196,3 +1196,6 @@ were never released separately; their changes ship here as 1.0.5.
   update's snapshot was taken, instead of resetting them.
 - Local sightings also survive equal-second snapshot timestamps. Power Reference
   waits for an owed expiry reload before saving a moving guild's destination.
+- Setting a guild destination from Power Reference first applies any move
+  whose time has passed and any map reload still owed, so an expired guild
+  square is never saved.

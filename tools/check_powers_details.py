@@ -106,6 +106,7 @@ def check_destinations(tree: ast.Module) -> None:
         )
         window.selected_character = {"id": 2}
         window.update_minimap = Mock()
+        window.expire_moved_locations_now = Mock()  # every guild save applies passed moves first
         window.selected_route_label, window.manual_route_selection = "Transit Route", True
         window.guilds_coordinates = {
             "Empaths Guild 1": (135, 109),

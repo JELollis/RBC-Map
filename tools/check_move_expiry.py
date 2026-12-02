@@ -151,6 +151,8 @@ def check_sync_keeps_newer_learned_locations() -> None:
             "a": {"display": "Feed Shop", "column": "Cobalt", "row": "28th"},
             "b": {"display": "Seen Before Move", "column": "Cobalt", "row": "29th"},
             "c": {"display": "Seen After Move", "column": "Cobalt", "row": "30th"},
+            # The tie disagrees with the local sighting, which must still win.
+            "d": {"display": "Same Second", "column": "Cobalt", "row": "31st"},
         },
         "guilds": {},
     }
@@ -404,7 +406,8 @@ def check_power_reference_uses_current_location() -> None:
     exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), ns)
 
     def dialog(guilds):
-        parent = SimpleNamespace(guilds_coordinates=guilds, selected_character={"id": 1}, set_map_destination=Mock())
+        parent = SimpleNamespace(guilds_coordinates=guilds, selected_character={"id": 1}, set_map_destination=Mock(),
+                                 expire_moved_locations_now=Mock())
         d = SimpleNamespace(parent=parent, set_destination_button=_Button(guild="Thieves Guild 1", Column=111, Row=51))
         d._configure_destination_button = lambda guild, col, row: ns["_configure_destination_button"](d, guild, col, row)
         return d
@@ -412,6 +415,9 @@ def check_power_reference_uses_current_location() -> None:
     moved = dialog({"Thieves Guild 1": (120, 60)})
     ns["set_destination"](moved)
     moved.parent.set_map_destination.assert_called_once_with(1, (120, 60)), "saves the guild's current spot"
+    # Every guild save applies any passed move first, even with no reload owed
+    # (the timer may not have fired yet, e.g. right after resume).
+    moved.parent.expire_moved_locations_now.assert_called_once_with()
 
     ns["QMessageBox"].reset_mock()
     expired = dialog({})
@@ -456,7 +462,12 @@ def check_wiring() -> None:
         "launch clears expired locations before the background fetch"
     )
     for method in ("_on_startup_update_finished", "update_data"):
-        assert "expire_moved_locations_now" in ast.unparse(_class_method(method)), f"{method} must re-arm expiry"
+        source = ast.unparse(_class_method(method))
+        assert "expire_moved_locations_now" in source, f"{method} must re-arm expiry"
+        # A failed map reload after a sync must be owed, so the next save or pass retries it.
+        assert "self.refresh_map_data_from_db() is False" in source and "_move_expiry_refresh_owed = True" in source, (
+            f"{method} must mark a failed post-sync reload as owed"
+        )
     initialize = ast.unparse(next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "initialize_database"))
     assert "ensure_mover_learned_at" in initialize and "expire_moved_locations" in initialize
 
