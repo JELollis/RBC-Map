@@ -9002,7 +9002,9 @@ class RBCCommunityMap(QMainWindow):
                     # reports stay uncredited for the session (AUD-073). Only
                     # the type is logged so the credited name stays out.
                     logging.error("Report credit save failed: %s", type(e).__name__)
-                    saved = False
+                    # If the choice was already applied (the error came after
+                    # the commit), say so instead of warning it didn't change.
+                    saved = self.report_credit_choice == (bool(enabled and clean_name), clean_name)
                 self._credit_applied_seq = seq
                 if saved:
                     self._credit_saved_seq = seq

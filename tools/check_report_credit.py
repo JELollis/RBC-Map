@@ -514,6 +514,24 @@ def check_worker_exception_settles_save() -> None:
     _send_all(ns)
     assert ns["posts"][-1]["reports"][0].get("credit") == "Main Vamp", ns["posts"][-1]
 
+    # CodeRabbit on #70: an error after the new choice was applied is not
+    # reported as "not changed", since reports already carry the new name.
+    ns["QMessageBox"].warning.reset_mock()
+    real_set = window._set_report_credit_choice
+
+    def apply_then_fail(enabled, name):
+        real_set(enabled, name)
+        raise TypeError("late")
+
+    window._set_report_credit_choice = apply_then_fail
+    window._start_report_credit_save(True, "Main Two")
+    _send_all(ns)
+    window._set_report_credit_choice = real_set
+    assert window.report_credit_choice == (True, "Main Two")
+    assert window._credit_saved_seq == window._credit_save_seq, "counted as saved"
+    QApplication.processEvents()
+    ns["QMessageBox"].warning.assert_not_called()
+
 
 def check_dialog() -> None:
     seen = {}
