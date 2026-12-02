@@ -1,4 +1,4 @@
-"""Regression checks for the opt-in reporter credit (Settings -> Credit My Reports).
+"""Regression checks for the opt-in reporter credit (chosen in the reporting opt-in dialog).
 
 Reports carry a ``credit`` name only while the user opted in, the name is the
 one they chose (a saved character or a typed main), and it stays within the
@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import logging
 import os
+import pathlib
 import sqlite3
 import threading
 import time
@@ -21,8 +22,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt, Signal  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
-    QApplication, QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QPushButton,
-    QVBoxLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QPushButton,
+    QScrollArea, QStyle, QVBoxLayout, QWidget,
 )
 
 from entry_point import main_path  # noqa: E402
@@ -37,7 +38,8 @@ MODULE_CONSTANTS = {
 }
 METHODS = ("_load_report_credit", "save_report_credit", "_save_report_credit_locked", "_finish_report_credit_save", "_report_credit_off_marker",
            "_write_report_credit_off_marker",
-           "_set_report_credit_choice", "_start_report_credit_save", "_on_report_credit_saved", "open_report_credit_dialog", "_flush_reports")
+           "_set_report_credit_choice", "_start_report_credit_save", "_on_report_credit_saved", "_shown_report_credit", "_ask_reporting_consent",
+           "_apply_consent_credit", "_save_credit_off_now", "_flush_reports")
 
 
 def _namespace(conn: sqlite3.Connection, dialog_cls=QDialog) -> dict:
@@ -68,6 +70,7 @@ def _namespace(conn: sqlite3.Connection, dialog_cls=QDialog) -> dict:
         "Qt": Qt, "QDialog": dialog_cls, "QVBoxLayout": QVBoxLayout, "QHBoxLayout": QHBoxLayout,
         "QLabel": QLabel, "QCheckBox": QCheckBox, "QComboBox": QComboBox,
         "QPushButton": QPushButton, "QMessageBox": Mock(),
+        "QWidget": QWidget, "QScrollArea": QScrollArea, "QFrame": QFrame, "QStyle": QStyle,
         "posts": posts, "queued": queued,
     }
     exec(compile(ast.Module(body=nodes + methods, type_ignores=[]), str(MAIN), "exec"), namespace)
@@ -90,6 +93,7 @@ def _window(namespace: dict, conn: sqlite3.Connection):
     window.selected_character = {"name": "Thrall One"}
     window._report_send_lock = threading.Lock()
     window._credit_save_lock = threading.Lock()
+    window._credit_db_lock = threading.Lock()
     window._credit_save_seq = 0
     window._credit_applied_seq = 0
     window._credit_saved_seq = 0
@@ -121,8 +125,17 @@ def check_defaults_and_cleaning() -> None:
     assert len(clean("x" * 200)) == ns["REPORT_CREDIT_MAX_LEN"] == 64
 
     consent = ns["REPORTING_CONSENT_TEXT"]
-    assert "Credit My Reports" in consent and "never includes your character" not in consent
+    assert "credit your reports below" in consent and "never includes your character" not in consent
     assert "published" in ns["REPORT_CREDIT_EXPLANATION"]
+
+
+def _opt_in(window) -> None:
+    """Settings → Contribute Discovered Locations: the consent dialog's credit part."""
+    agreed, enabled, name = window._ask_reporting_consent(
+        "Contribute Discovered Locations", "Agree?", "I Agree", "Cancel", agree_is_default=False,
+    )
+    if agreed:
+        window._apply_consent_credit(enabled, name)
 
 
 def _send_all(ns: dict) -> None:
@@ -418,7 +431,7 @@ def check_reopened_dialog_shows_pending_choice() -> None:
     window = _window(ns, conn)
     window.save_report_credit(True, "Main A")
     window._start_report_credit_save(True, "Main B")  # still pending
-    window.open_report_credit_dialog()
+    _opt_in(window)
     assert seen == {"name": "Main B", "on": True}, seen
     _send_all(ns)
 
@@ -432,12 +445,12 @@ def check_reopened_dialog_shows_pending_choice() -> None:
     _send_all(ns)
     ns["sqlite3"] = good_sqlite
     assert window._credit_opt_out_held
-    window.open_report_credit_dialog()
+    _opt_in(window)
     assert seen["on"] is False, seen
 
     # Devin on #69: a pending opt-in after a held opt-out shows as on.
     window._start_report_credit_save(True, "Main C")
-    window.open_report_credit_dialog()
+    _opt_in(window)
     assert seen == {"name": "Main C", "on": True}, seen
     _send_all(ns)
 
@@ -466,7 +479,7 @@ def check_dialog_save_does_not_block_ui() -> None:
     window._flush_reports([{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}])
     assert started.wait(5)
     began = time.monotonic()
-    window.open_report_credit_dialog()  # Save while the report is in flight
+    _opt_in(window)  # Save while the report is in flight
     assert time.monotonic() - began < 0.5, "Save returned to the event loop at once"
     assert window._credit_save_thread.is_alive(), "the save waits off the Qt thread"
     release.set()
@@ -551,6 +564,296 @@ def check_worker_exception_settles_save() -> None:
     ns["QMessageBox"].warning.assert_called_once()
 
 
+def check_consent_dialog_fits_short_screen() -> None:
+    """Devin on #71: with a short screen the text scrolls and the buttons stay
+    visible; Buffy: on a narrow screen the dialog fits the width too."""
+    seen = {}
+
+    class ShortScreen(QDialog):
+        def screen(self):
+            geometry = SimpleNamespace(height=lambda: 360, width=lambda: 360)
+            return SimpleNamespace(availableGeometry=lambda: geometry)
+
+        def exec(self):
+            self.show()
+            QApplication.processEvents()
+            scroll = self.findChild(QScrollArea)
+            agree = next(b for b in self.findChildren(QPushButton) if b.text() == "I Agree")
+            seen["dialog"] = self.height()
+            seen["width"] = self.width()
+            seen["scrolls"] = scroll.widget().height() > scroll.viewport().height()
+            seen["agree_bottom"] = agree.mapTo(self, agree.rect().bottomLeft()).y()
+            return QDialog.DialogCode.Rejected
+
+    conn = _db()
+    ns = _namespace(conn, ShortScreen)
+    window = _window(ns, conn)
+    _opt_in(window)
+    assert seen["dialog"] <= 360 - 40, seen
+    assert seen["width"] <= 360 - 40, seen
+    assert seen["scrolls"], "the terms scroll instead of pushing the buttons off screen"
+    assert seen["agree_bottom"] < seen["dialog"], seen
+
+
+def check_consent_baseline_is_what_was_shown() -> None:
+    """CodeRabbit on #71: a pending rename that fails while the dialog is open
+    leaves the older name settled, so agreeing to the name the dialog showed
+    saves it (Codex); an opt-out held only in memory is retried."""
+    conn = _db()
+    state = {}
+
+    class SettleWhileOpen(QDialog):
+        def exec(self):
+            state["shown"] = self.findChild(QComboBox).currentText()
+            _send_all(state["ns"])  # the pending rename finishes (and fails) meanwhile
+            return QDialog.DialogCode.Accepted
+
+    ns = state["ns"] = _namespace(conn, SettleWhileOpen)
+    window = _window(ns, conn)
+    window.save_report_credit(True, "Main A")
+    window._start_report_credit_save(True, "Main B")  # pending
+    good_sqlite = ns["sqlite3"]
+    ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("locked")), Error=sqlite3.Error)
+    _opt_in(window)
+    ns["sqlite3"] = good_sqlite
+    assert state["shown"] == "Main B"
+    # Codex on #71: the failed rename left Main A settled, so agreeing to what
+    # the dialog showed saves Main B instead of resuming with Main A.
+    assert len(ns["queued"]) == 1, "the shown name is saved, not skipped"
+    _send_all(ns)
+    assert window.report_credit_choice == (True, "Main B")
+
+    # Opt-out held only in memory (database and marker both failed): agreeing
+    # with credit still unchecked retries it.
+    window._credit_opt_out_held = True
+    window.report_credit_choice = (False, "Main A")
+
+    class AgreeAsShown(QDialog):
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+    ns2 = _namespace(conn, AgreeAsShown)
+    for name in ("_shown_report_credit", "_ask_reporting_consent", "_apply_consent_credit"):
+        setattr(window, name, ns2[name].__get__(window))
+    ns2["queued"] = ns["queued"]
+    _opt_in(window)
+    assert ns["queued"], "an unsaved opt-out is saved again"
+    _send_all(ns)
+    assert _settings(conn)["report_credit_enabled"] in (0, "0")
+
+
+def check_consent_opt_out_saved_before_sharing() -> None:
+    """CodeRabbit on #71: with no marker on disk, an opt-out chosen in the
+    consent dialog reaches the database before sharing is turned on, even if
+    the worker's save never runs (the app is killed first)."""
+    conn = _db()
+
+    class UncheckCredit(QDialog):
+        def exec(self):
+            self.findChild(QCheckBox).setChecked(False)
+            return QDialog.DialogCode.Accepted
+
+    ns = _namespace(conn, UncheckCredit)
+    window = _window(ns, conn)
+    window.save_report_credit(True, "Main A")
+    window._write_report_credit_off_marker = lambda: False  # marker can't be written
+    _opt_in(window)
+    assert ns["queued"], "the full save still runs on the worker"
+    stored = _settings(conn)
+    assert stored["report_credit_enabled"] in (0, "0"), "opt-out stored before the worker runs"
+    assert stored["report_credit"] == "Main A", "the name is kept for next time"
+
+    # Buffy on #71: an unexpected error in that save must not stop sharing
+    # from turning on (the caller turns it on right after).
+    _send_all(ns)
+    window.save_report_credit(True, "Main A")
+    window._save_credit_off_now = Mock(side_effect=RuntimeError("boom"))
+    _opt_in(window)
+    assert window._save_credit_off_now.called and ns["queued"]
+
+
+def check_old_save_cannot_undo_opt_out() -> None:
+    """CodeRabbit on #71: a save already past its sequence check must not write
+    the old enabled name after the fallback opt-out row, or a restart could
+    share again with the credit the user just turned off."""
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    assert window.save_report_credit(True, "Main A")
+    assert _settings(conn) == {"report_credit_enabled": "1", "report_credit": "Main A"}
+
+    window._start_report_credit_save(True, "Main B")  # a rename, still unsaved
+    older_seq = window._credit_save_seq
+    window._apply_consent_credit(False, "Main A")     # what the dialog's opt-out does
+    assert _settings(conn)["report_credit_enabled"] in (0, "0"), "the opt-out row is written"
+
+    # The older rename was already past its check when the opt-out arrived.
+    assert window._save_report_credit_locked(True, "Main B", older_seq) is False
+    assert _settings(conn)["report_credit_enabled"] in (0, "0"), "the opt-out is not undone"
+    _send_all(ns)
+    assert window._load_report_credit()[0] is False, "off at restart from the database alone"
+    assert window.report_credit_choice[0] is False
+
+
+def check_opt_out_without_storage_keeps_sharing_off() -> None:
+    """CodeRabbit on #71: sharing does not start when the credit opt-out could
+    be stored neither in the marker file nor in the database, or a restart
+    would share again with the credit the user just unchecked."""
+    import tempfile
+
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    assert window.save_report_credit(True, "Main A")
+    good = ns["sqlite3"]
+    ns["sqlite3"] = SimpleNamespace(
+        connect=Mock(side_effect=sqlite3.Error("database is locked")), Error=sqlite3.Error)
+
+    # DB_PATH is None, so the marker cannot be written either.
+    assert window._apply_consent_credit(False, "Main A") is False
+    assert _settings(conn)["report_credit_enabled"] == "1", "nothing durable was written"
+
+    # A writable marker makes the same opt-out durable without the row.
+    with tempfile.TemporaryDirectory() as tmp:
+        ns["DB_PATH"] = pathlib.Path(tmp) / "rbc_map_data.db"
+        assert window._apply_consent_credit(False, "Main A") is True
+        assert (pathlib.Path(tmp) / "report_credit_off").exists()
+        assert window._apply_consent_credit(True, "Main A") is True
+
+    ns["sqlite3"] = good
+    _send_all(ns)
+
+
+def check_stale_dialog_name_is_saved() -> None:
+    """Codex on #71: a rename that fails while the dialog is open leaves the
+    older name settled, so accepting the name the dialog showed saves it again
+    instead of resuming sharing that credits the older name."""
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    report = [{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}]
+    assert window.save_report_credit(True, "Main A")
+    window._start_report_credit_save(True, "Main B")   # the dialog shows Main B
+    good = ns["sqlite3"]
+    ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
+                                    Error=sqlite3.Error)
+    _send_all(ns)                                       # the rename fails
+    ns["sqlite3"] = good
+    assert window.report_credit_choice == (True, "Main A"), "the older name is settled"
+    assert window._credit_save_seq == window._credit_applied_seq
+
+    window._consent_dialog_credit = (True, "Main B")    # what the dialog showed
+    assert window._apply_consent_credit(True, "Main B") is True
+    assert len(ns["queued"]) == 1, "the shown name is saved again, not skipped"
+
+    window._flush_reports(report)
+    ns["queued"].pop()()        # the report goes out while the rename is pending
+    assert "credit" not in ns["posts"][-1]["reports"][0], "the older name is never sent"
+    ns["queued"].pop(0)()       # the rename applies
+    assert window._load_report_credit() == (True, "Main B")
+    window._flush_reports(report)
+    _send_all(ns)
+    assert ns["posts"][-1]["reports"][0]["credit"] == "Main B"
+
+
+def check_unchecked_credit_saves_no_name() -> None:
+    """Devin on #71: with credit unchecked the name box is only a prefill, so
+    agreeing must not store that character and offer it next time."""
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    assert window.report_credit_choice == (False, ""), "nothing stored yet"
+    window._consent_dialog_credit = (False, "Thrall One")   # prefilled, shown off
+    assert window._apply_consent_credit(False, "Thrall One") is True
+    assert not ns["queued"], "an unchecked credit starts no save"
+    assert _settings(conn) == {}, "no character name was stored"
+
+
+def check_db_lock_serializes_overlapping_writes() -> None:
+    """CodeRabbit on #71: the settings lock, not only the sequence guard, keeps
+    a save and the fallback opt-out from interleaving. Records the database
+    writes themselves, so a correct save may still return after the opt-out."""
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    assert window.save_report_credit(True, "Main A")
+    seq = window._credit_save_seq   # still current, so the guard will not skip
+
+    writes: list[int] = []
+    entered, release = threading.Event(), threading.Event()
+    paused = []
+
+    class RecordingConn:
+        def execute(self, sql, params=()):
+            value = None
+            if params and len(params) >= 2 and params[0] == "report_credit_enabled":
+                value = params[1]          # the parameterised settings write
+            elif not params and "report_credit_enabled" in sql:
+                value = 0                  # the literal opt-out row
+            if value is not None:
+                writes.append(value)
+                if value == 1 and not paused:
+                    paused.append(True)   # pause the save inside its own write
+                    entered.set()
+                    assert release.wait(5), "test timed out"
+            return conn.execute(sql, params)
+
+        def commit(self):
+            return conn.commit()
+
+        def cursor(self):
+            return conn.cursor()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    ns["sqlite3"] = SimpleNamespace(connect=lambda _: RecordingConn(), Error=sqlite3.Error)
+
+    def older() -> None:
+        window._save_report_credit_locked(True, "Main B", seq)
+
+    saver = threading.Thread(target=older)
+    saver.start()
+    assert entered.wait(5), "the save never reached its write"
+
+    writer = threading.Thread(target=window._save_credit_off_now)
+    writer.start()
+    writer.join(0.2)
+    assert writer.is_alive(), "the opt-out waits for the lock, not the report send"
+    assert writes == [1], "the opt-out must not write while the save holds the lock"
+
+    release.set()
+    saver.join(5)
+    writer.join(5)
+    assert writes == [1, 0], writes
+    assert _settings(conn)["report_credit_enabled"] in (0, "0"), "the opt-out is the last word"
+
+
+def check_failed_credit_read_saves_the_off_it_shows() -> None:
+    """CodeRabbit on #71: when the credit read fails the dialog shows off as a
+    fallback, so agreeing stores that opt-out instead of treating it as
+    unchanged and letting an older enabled name come back at restart."""
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    assert window.save_report_credit(True, "Main A")
+    good = ns["sqlite3"]
+    ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
+                                    Error=sqlite3.Error)
+    assert window._load_report_credit() == (False, ""), "a failed read shows off"
+    assert window._credit_read_failed is True
+    ns["sqlite3"] = good
+    window.report_credit_choice = (False, "")   # what the failed read left in effect
+
+    assert window._apply_consent_credit(False, "") is True
+    assert len(ns["queued"]) == 1, "the off that was shown is saved, not skipped"
+    _send_all(ns)
+    assert _settings(conn)["report_credit_enabled"] in (0, "0")
+
+
 def check_dialog() -> None:
     seen = {}
 
@@ -558,7 +861,8 @@ def check_dialog() -> None:
         def exec(self):
             combo = self.findChild(QComboBox)
             box = self.findChild(QCheckBox)
-            save = next(b for b in self.findChildren(QPushButton) if b.text() == "Save")
+            save = next(b for b in self.findChildren(QPushButton) if b.text() == "I Agree")
+            seen["labels"] = [label.text() for label in self.findChildren(QLabel)]
             seen["items"] = [combo.itemText(i) for i in range(combo.count())]
             seen["initial"] = combo.currentText()
             seen["name_enabled_when_off"] = combo.isEnabled()
@@ -572,7 +876,7 @@ def check_dialog() -> None:
     conn = _db()
     ns = _namespace(conn, ScriptedDialog)
     window = _window(ns, conn)
-    window.open_report_credit_dialog()
+    _opt_in(window)
     assert window.report_credit_choice == (False, ""), "the save runs off the Qt thread"
     _send_all(ns)  # the queued credit-save thread
     QApplication.processEvents()
@@ -582,6 +886,8 @@ def check_dialog() -> None:
     assert seen["name_enabled_when_off"] is False
     assert seen["save_enabled_without_name"] is False
     assert seen["save_enabled_with_name"] is True
+    assert ns["REPORTING_CONSENT_TEXT"] in seen["labels"], "the terms are in the same dialog"
+    assert ns["REPORT_CREDIT_EXPLANATION"] in seen["labels"]
     assert window.report_credit_choice == (True, "Main Vamp")
     assert _settings(conn)["report_credit"] == "Main Vamp"
 
@@ -592,8 +898,22 @@ def check_dialog() -> None:
 
     ns = _namespace(conn, CancelledDialog)
     window = _window(ns, conn)
-    window.open_report_credit_dialog()
+    _opt_in(window)
     assert window.report_credit_choice == (True, "Main Vamp"), "cancel changes nothing"
+    assert not ns["queued"], "and starts no save"
+
+    class AgreeUnchanged(QDialog):
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+    ns = _namespace(conn, AgreeUnchanged)
+    window = _window(ns, conn)
+    _opt_in(window)
+    assert not ns["queued"], "agreeing without changing credit saves nothing"
+    conn.execute("UPDATE settings SET setting_value = '0' WHERE setting_name = 'report_credit_enabled'")
+    window = _window(ns, conn)
+    _opt_in(window)
+    assert not ns["queued"], "credit left off stays off without a save"
 
 
 def main() -> None:
@@ -608,6 +928,15 @@ def main() -> None:
     check_dialog_save_does_not_block_ui()
     check_worker_exception_settles_save()
     check_dialog()
+    check_consent_baseline_is_what_was_shown()
+    check_consent_opt_out_saved_before_sharing()
+    check_old_save_cannot_undo_opt_out()
+    check_stale_dialog_name_is_saved()
+    check_unchecked_credit_saves_no_name()
+    check_failed_credit_read_saves_the_off_it_shows()
+    check_opt_out_without_storage_keeps_sharing_off()
+    check_db_lock_serializes_overlapping_writes()
+    check_consent_dialog_fits_short_screen()
     del app
     print("Report credit checks passed.")
 

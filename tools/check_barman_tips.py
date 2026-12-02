@@ -12,7 +12,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import Mock
 
 from bs4 import BeautifulSoup
 from PySide6.QtWebEngineCore import QWebEnginePage
@@ -476,20 +476,52 @@ def check_reporting_consent() -> None:
     # The startup re-consent prompt, end to end, for both answers.
     for agree in (False, True):
         old = stored(1)  # opted in under the earlier terms
-        box = Mock()
-        message_box = MagicMock(return_value=box)
-        box.exec.return_value = message_box.StandardButton.Yes if agree else message_box.StandardButton.No
-        ns["QMessageBox"] = message_box
+        old._ask_reporting_consent = Mock(return_value=(agree, True, "Main Vamp"))
+        order = []
+        old._apply_consent_credit = Mock(side_effect=lambda *a: (order.append("credit"), True)[1])
+        real_toggle = old.toggle_location_reporting
+        old.toggle_location_reporting = lambda on: (order.append("reporting"), real_toggle(on))
         old.reporting_action = Mock()
         old.prompt_first_run_reporting_choice()
-        assert "terms have changed" in box.setText.call_args.args[0], "re-consent uses its own headline"
-        assert box.setInformativeText.call_args.args[0] == text, "and shows the full current terms"
+        assert "terms have changed" in old._ask_reporting_consent.call_args.args[1], "re-consent uses its own headline"
+        assert old._ask_reporting_consent.call_args.kwargs["agree_is_default"] is True
         assert old.location_reporting_enabled is agree
+        if agree:
+            old._apply_consent_credit.assert_called_once_with(True, "Main Vamp")
+            assert order == ["credit", "reporting"], "credit applies before reporting resumes"
+        else:
+            old._apply_consent_credit.assert_not_called()  # declining leaves credit alone
         old.reporting_action.setChecked.assert_called_once_with(agree)
         restarted = _window(ns)  # next launch reads what the prompt saved
         restarted.load_location_reporting_setting()
         assert restarted.location_reporting_enabled is agree, "the answer persists"
         assert restarted._reporting_pref_was_unset is False, "no prompt again after either answer"
+
+    # CodeRabbit on #71: an opt-out that could be stored nowhere keeps sharing
+    # off, from both the startup prompt and the Settings toggle.
+    ns["QMessageBox"] = Mock()
+    gated = stored(1)  # opted in under the earlier terms, so the prompt asks again
+    gated._ask_reporting_consent = Mock(return_value=(True, False, "Main Vamp"))
+    gated._apply_consent_credit = Mock(return_value=False)
+    seen = []
+    real_toggle = gated.toggle_location_reporting
+    gated.toggle_location_reporting = lambda on: (seen.append(on), real_toggle(on))[1]
+    gated.reporting_action = Mock()
+    gated.prompt_first_run_reporting_choice()
+    assert seen == [False], "no sharing when the credit opt-out is not durable"
+    gated.reporting_action.setChecked.assert_called_once_with(False)
+    ns["QMessageBox"].warning.assert_called_once()
+
+    ns["QMessageBox"] = Mock()
+    settings_gated = _window(ns)
+    settings_gated._ask_reporting_consent = Mock(return_value=(True, False, "Main Vamp"))
+    settings_gated._apply_consent_credit = Mock(return_value=False)
+    settings_gated.toggle_location_reporting = Mock()
+    settings_gated.reporting_action = Mock()
+    settings_gated.on_reporting_action_toggled(True)
+    settings_gated.toggle_location_reporting.assert_not_called()
+    settings_gated.reporting_action.setChecked.assert_called_once_with(False)
+    ns["QMessageBox"].warning.assert_called_once()
 
     # Agreeing records the terms version with the opt-in.
     conn.execute("DELETE FROM settings")
@@ -507,24 +539,26 @@ def check_reporting_consent() -> None:
 
     # Opting in from Settings requires agreeing to the same terms.
     for agreed in (True, False):
-        box = Mock()
-        agree_button = object()
-        box.addButton.side_effect = [agree_button, None]
-        box.clickedButton.return_value = agree_button if agreed else None
-        ns["QMessageBox"] = Mock(return_value=box)
-        window.toggle_location_reporting = Mock()
+        window._ask_reporting_consent = Mock(return_value=(agreed, False, "Main Vamp"))
+        order = []
+        window._apply_consent_credit = Mock(side_effect=lambda *a: (order.append("credit"), True)[1])
+        window.toggle_location_reporting = Mock(side_effect=lambda *a: order.append("reporting"))
         window.reporting_action = Mock()
         window.on_reporting_action_toggled(True)
-        assert box.setInformativeText.call_args.args[0] == text
+        assert window._ask_reporting_consent.call_args.args[2:4] == ("I Agree", "Cancel")
+        assert window._ask_reporting_consent.call_args.kwargs["agree_is_default"] is False
         if agreed:
             window.toggle_location_reporting.assert_called_once_with(True)
+            window._apply_consent_credit.assert_called_once_with(False, "Main Vamp")
+            assert order == ["credit", "reporting"], "a credit opt-out applies before reporting resumes"
         else:
             window.toggle_location_reporting.assert_not_called()
+            window._apply_consent_credit.assert_not_called()
             window.reporting_action.setChecked.assert_called_once_with(False)
 
     # Turning it off needs no agreement.
     window.toggle_location_reporting = Mock()
-    ns["QMessageBox"] = Mock(side_effect=AssertionError("no dialog when opting out"))
+    window._ask_reporting_consent = Mock(side_effect=AssertionError("no dialog when opting out"))
     window.on_reporting_action_toggled(False)
     window.toggle_location_reporting.assert_called_once_with(False)
 
