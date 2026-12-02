@@ -3730,8 +3730,9 @@ class RBCCommunityMap(QMainWindow):
                 self.refresh_all_dropdowns()
             # Reload building/coordinate mappings so freshly written locations and
             # crowdsourced buildings appear without a restart (runs on UI thread).
-            if ok and self.refresh_map_data_from_db() is False:
-                self._move_expiry_refresh_owed = True  # retried by the next pass
+            if ok:
+                # Owed until a reload succeeds; a failure is retried by the next pass.
+                self._move_expiry_refresh_owed = self.refresh_map_data_from_db() is False
             # The sync may carry a new move time; re-arm the expiry timer.
             self.expire_moved_locations_now()
         except Exception as e:
@@ -8063,8 +8064,8 @@ class RBCCommunityMap(QMainWindow):
             # Crowdsourced non-mover buildings are independent of the locations
             # cooldown, so always pull them; then refresh the map in one pass.
             self.fetch_and_merge_community_buildings(timeout=5)
-            if self.refresh_map_data_from_db() is False:
-                self._move_expiry_refresh_owed = True  # retried by the next pass
+            # Owed until a reload succeeds; a failure is retried by the next pass.
+            self._move_expiry_refresh_owed = self.refresh_map_data_from_db() is False
             self.expire_moved_locations_now()  # re-arm for the new move time
             return True
 
@@ -8221,6 +8222,10 @@ class RBCCommunityMap(QMainWindow):
                     )
 
                 conn.commit()
+                # The in-memory map is now behind the database until a reload
+                # succeeds; mark it owed at once so a guild save in between
+                # (or after a later step fails) reloads first (AUD-057).
+                self._move_expiry_refresh_owed = True
                 logging.info(f"Database updated with {len(data.get('guilds', {}))} guilds and {len(data.get('shops', {}))} shops.")
 
         except Exception as e:

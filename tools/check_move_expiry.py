@@ -156,7 +156,11 @@ def check_sync_keeps_newer_learned_locations() -> None:
         },
         "guilds": {},
     }
-    ns["update_database_with_json"](SimpleNamespace(), snapshot)
+    window = SimpleNamespace(_move_expiry_refresh_owed=False)
+    ns["update_database_with_json"](window, snapshot)
+    assert window._move_expiry_refresh_owed is True, (
+        "a committed sync owes a map reload at once, so a save before the reload refreshes first"
+    )
     shops = _locations(conn, "shops")
     assert shops["Feed Shop"] == ("Cobalt", "28th"), "the feed wins where nothing newer was seen"
     assert shops["Seen Before Move"] == ("Cobalt", "29th"), "a sighting older than the snapshot loses"
@@ -477,9 +481,9 @@ def check_wiring() -> None:
     for method in ("_on_startup_update_finished", "update_data"):
         source = ast.unparse(_class_method(method))
         assert "expire_moved_locations_now" in source, f"{method} must re-arm expiry"
-        # A failed map reload after a sync must be owed, so the next save or pass retries it.
-        assert "self.refresh_map_data_from_db() is False" in source and "_move_expiry_refresh_owed = True" in source, (
-            f"{method} must mark a failed post-sync reload as owed"
+        # The reload owed by the sync stays owed unless it succeeds, so the next save or pass retries it.
+        assert "self._move_expiry_refresh_owed = self.refresh_map_data_from_db() is False" in source, (
+            f"{method} must keep a failed post-sync reload owed"
         )
     initialize = ast.unparse(next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "initialize_database"))
     assert "ensure_mover_learned_at" in initialize and "expire_moved_locations" in initialize
