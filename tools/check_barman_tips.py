@@ -17,6 +17,7 @@ from bs4 import BeautifulSoup
 from PySide6.QtWebEngineCore import QWebEnginePage
 
 from entry_point import main_path
+from location_name_helpers import load_location_name_helpers
 
 
 MAIN = main_path()
@@ -64,6 +65,7 @@ def _namespace(conn: sqlite3.Connection, connect=None) -> dict:
         "re": re, "logging": logging, "datetime": datetime, "timezone": timezone, "QWebEnginePage": QWebEnginePage, "BeautifulSoup": BeautifulSoup, "DB_PATH": None, "QMessageBox": Mock(),
         "sqlite3": SimpleNamespace(connect=connect or (lambda _: conn), Error=sqlite3.Error),
     }
+    load_location_name_helpers(namespace)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MAIN), "exec"), namespace)
     exec(compile(ast.Module(body=_class_methods(*METHODS), type_ignores=[]), str(MAIN), "exec"), namespace)
     return namespace
@@ -77,11 +79,10 @@ def _db() -> sqlite3.Connection:
         INSERT INTO shops (Name, `Column`, Row) VALUES
             ('Checkers Pawn Shop', 'NA', 'NA'),
             ('Scrolls R Us', 'Steel', '2nd'),
-            ('Scrolls n Stuff', 'NA', 'NA'),
-            ('Hermans Scrolls', 'NA', 'NA');
+            ('Scrolls ''n'' Stuff', 'NA', 'NA'),
+            ('Herman''s Scrolls', 'NA', 'NA');
         INSERT INTO guilds (Name, `Column`, Row) VALUES ('Travellers Guild 1', 'NA', 'NA'), ('Allurists Guild 1', 'NA', 'NA');
     """)
-    conn.execute("INSERT INTO shops (Name, `Column`, Row) VALUES (?, 'NA', 'NA')", (CURLY_SCROLLS,))
     return conn
 
 
@@ -206,14 +207,20 @@ def check_quotes_and_city_limits() -> None:
     conn = _db()
     window = _window(_namespace(conn))
     window.learn_locations_from_barman_tips(_tip("SCROLLS 'N' STUFF", "Western City Limits", "Northern City Limits"))
-    assert _locations(conn, "shops")[CURLY_SCROLLS] == ("WCL", "NCL"), (
+    assert _locations(conn, "shops")["Scrolls 'n' Stuff"] == ("WCL", "NCL"), (
         "the spelling with quotes matches, and city limits are stored canonically"
     )
-    assert _locations(conn, "shops")["Scrolls n Stuff"] == ("NA", "NA"), "only the spelling in the tip is updated"
+    # The game prints curly quotes; the location lands on the real name (AUD-059).
+    conn = _db()
+    window = _window(_namespace(conn))
+    window.learn_locations_from_barman_tips(_tip(CURLY_SCROLLS, "Umbrella", "27th"))
+    shops = _locations(conn, "shops")
+    assert shops["Scrolls 'n' Stuff"] == ("Umbrella", "27th") and CURLY_SCROLLS not in shops, shops
 
-    # Catalog names drop apostrophes that the game prints.
-    window.learn_locations_from_barman_tips(_tip("Herman's Scrolls", "Umbrella", "27th"))
-    assert _locations(conn, "shops")["Hermans Scrolls"] == ("Umbrella", "27th")
+    # A tip without the apostrophe still finds the real name.
+    window.learn_locations_from_barman_tips(_tip("Hermans Scrolls", "Umbrella", "27th"))
+    shops = _locations(conn, "shops")
+    assert shops["Herman's Scrolls"] == ("Umbrella", "27th") and "Hermans Scrolls" not in shops, shops
 
 
 def check_seeded_guild_names_before_sync() -> None:
@@ -238,6 +245,7 @@ def check_seeded_guild_names_before_sync() -> None:
             seed_packaged_css_profiles=lambda _conn: None,
             ensure_mover_learned_at=lambda _conn: None,
             expire_moved_locations=lambda _conn, _now: False,
+            merge_location_name_variants=lambda _conn: 0,
             utc_now_text=lambda: "2026-01-01 00:00:00",
         )
         exec(compile(ast.Module(body=startup, type_ignores=[]), str(MAIN), "exec"), init_ns)

@@ -7,6 +7,7 @@ import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 from entry_point import main_path
+from location_name_helpers import load_location_name_helpers
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -100,6 +101,7 @@ def legacy_border_rows_are_normalized_in_place():
         "re": re,
         "sqlite3": sqlite3,
     }
+    load_location_name_helpers(namespace)
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(MAIN), "exec"), namespace)
 
     conn = sqlite3.connect(":memory:")

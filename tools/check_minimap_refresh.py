@@ -10,6 +10,7 @@ from types import MethodType, SimpleNamespace
 
 from bs4 import BeautifulSoup
 from entry_point import main_path
+from location_name_helpers import load_location_name_helpers
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -53,6 +54,7 @@ def _load_methods(names):
         "sqlite3": sqlite3,
         "timezone": timezone,
     }
+    load_location_name_helpers(namespace)
     exec(compile(ast.Module(body=helper_nodes, type_ignores=[]), str(MAIN), "exec"), namespace)
     exec(compile(ast.Module(body=wanted, type_ignores=[]), str(MAIN), "exec"), namespace)
     return namespace

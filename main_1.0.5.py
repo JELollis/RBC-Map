@@ -326,6 +326,143 @@ def strip_quotes(text: str | None) -> str:
     return re.sub(r"['\"]", "", fold_quotes(text))
 
 
+# Real location names (AUD-059). Each data source spells some locations its own
+# way (AViewInTheDark retypes quotes and calls pawn shops "Porn", the bot's
+# building seed dropped apostrophes), so every name is stored under its real
+# spelling and the map only teaches locations. Names not listed keep their
+# spelling. Keep in step with the scraper's CANONICAL_LOCATION_NAMES.
+LOCATION_REAL_NAMES: dict[str, tuple[str, ...]] = {
+    "shop": (
+        "Ace Pawn", "Checkers Pawn Shop", "Dark Desires", "Discount Magic",
+        "Discount Potions", "Discount Scrolls", "Herman's Scrolls", "Interesting Times",
+        "McPotions", "Paper and Scrolls", "Potable Potions", "Potion Distillery",
+        "Potionworks", "Reversi Pawn", "Scrollmania", "Scrolls 'n' Stuff", "Scrolls R Us",
+        "Scrollworks", "Silver Apothecary", "Sparks", "Spinners Pawn", "The Magic Box",
+        "The Potion Shoppe", "White Light", "Ye Olde Scrolles",
+    ),
+    "guild": (
+        "Allurists Guild", "Empaths Guild", "Immolators Guild", "Thieves Guild",
+        "Travellers Guild", "Peacekeepers Mission",
+    ),
+    "pub": ("Baker's Tavern", "Fiddler's Tavern", "Freeman's Tavern", "The Ferryman's Arms"),
+    "lair": ("D'dary Manor", "deaths embrace's Shadow Keep"),
+}
+# Whole-word misspellings fixed in any location name.
+LOCATION_NAME_WORD_ALIASES: tuple[tuple[str, str], ...] = (("Porn", "Pawn"),)
+# Tables and report kinds that share one list of real names.
+_LOCATION_NAME_KINDS = {
+    "shops": "shop", "guilds": "guild", "taverns": "pub", "tavern": "pub", "userbuildings": "lair",
+}
+
+
+def _apply_location_word_aliases(name: str) -> str:
+    for wrong, right in LOCATION_NAME_WORD_ALIASES:
+        name = re.sub(rf"\b{re.escape(wrong)}\b", right, name, flags=re.IGNORECASE)
+    return name
+
+
+def location_name_key(name: str | None) -> str:
+    """Spelling-insensitive key: quotes, case, spacing and punctuation ignored."""
+    return re.sub(r"[^0-9a-z]", "", _apply_location_word_aliases(fold_quotes(name)).casefold())
+
+
+_REAL_NAME_BY_KEY: dict[tuple[str, str], str] = {
+    (kind, location_name_key(real)): real
+    for kind, names in LOCATION_REAL_NAMES.items()
+    for real in names
+}
+
+
+def _split_guild_number(kind: str, name: str) -> tuple[str, str]:
+    if kind == "guild":
+        numbered = re.match(r"^(.*?)\s+(\d+)$", name)
+        if numbered:
+            return numbered.group(1), " " + numbered.group(2)
+    return name, ""
+
+
+def real_location_name(kind: str, name: str | None) -> str:
+    """Return the real spelling of ``name`` (a guild keeps its trailing number).
+
+    ``kind`` is a building kind ("shop", "pub", "lair", ...) or a table name.
+    """
+    value = re.sub(r"\s+", " ", (name or "").strip())
+    if not value:
+        return value
+    kind = _LOCATION_NAME_KINDS.get(kind, kind)
+    base, suffix = _split_guild_number(kind, value)
+    real = _REAL_NAME_BY_KEY.get((kind, location_name_key(base)))
+    return (real or _apply_location_word_aliases(base)) + suffix
+
+
+def is_listed_real_name(kind: str, name: str | None) -> bool:
+    """Whether ``name`` is exactly a real name from LOCATION_REAL_NAMES."""
+    kind = _LOCATION_NAME_KINDS.get(kind, kind)
+    base, _suffix = _split_guild_number(kind, (name or "").strip())
+    return _REAL_NAME_BY_KEY.get((kind, location_name_key(base))) == base
+
+
+def merge_location_name_variants(conn: "sqlite3.Connection") -> int:
+    """Store every location under its real name and merge spelling duplicates (AUD-059).
+
+    Shops/guilds with the same real name collapse into the row that knows a
+    location (then the newest sighting). Fixed buildings collapse per square.
+    The shop catalog follows the shop names. Returns the number of rows
+    removed or renamed.
+    """
+    cur = conn.cursor()
+    changed = 0
+    shop_names: dict[str, str] = {}  # spelling key -> the shop row's final name
+    for table, kind in (("shops", "shop"), ("guilds", "guild")):
+        groups: dict[str, list[tuple]] = {}
+        for row in cur.execute(f"SELECT ID, Name, `Column`, Row, learned_at, last_scraped FROM {table}"):
+            groups.setdefault(location_name_key(real_location_name(kind, row[1])), []).append(row)
+        for members in groups.values():
+            keeper = max(members, key=lambda r: (
+                str(r[2] or "NA").upper() != "NA" and str(r[3] or "NA").upper() != "NA",
+                str(r[4] or ""), str(r[5] or ""), r[0],
+            ))
+            name = next((real_location_name(kind, r[1]) for r in members
+                         if is_listed_real_name(kind, real_location_name(kind, r[1]))),
+                        real_location_name(kind, keeper[1]))
+            extra = [r[0] for r in members if r[0] != keeper[0]]
+            if extra:
+                cur.execute(f"DELETE FROM {table} WHERE ID IN ({', '.join('?' for _ in extra)})", extra)
+                changed += len(extra)
+            if keeper[1] != name:
+                cur.execute(f"UPDATE {table} SET Name = ? WHERE ID = ?", (name, keeper[0]))
+                changed += 1
+            if table == "shops":
+                shop_names[location_name_key(name)] = name
+    for table, kind in (("taverns", "pub"), ("userbuildings", "lair"), ("banks", "bank"),
+                        ("transits", "transit"), ("placesofinterest", "placeofinterest")):
+        groups = {}
+        for row in cur.execute(f"SELECT ID, Name, `Column`, Row FROM {table} ORDER BY ID"):
+            square = (canonical_street_label(row[2]), canonical_street_label(row[3]))
+            groups.setdefault((location_name_key(real_location_name(kind, row[1])), square), []).append(row)
+        for members in groups.values():
+            keeper = members[0]
+            name = next((real_location_name(kind, r[1]) for r in members
+                         if is_listed_real_name(kind, real_location_name(kind, r[1]))),
+                        real_location_name(kind, keeper[1]))
+            extra = [r[0] for r in members[1:]]
+            if extra:
+                cur.execute(f"DELETE FROM {table} WHERE ID IN ({', '.join('?' for _ in extra)})", extra)
+                changed += len(extra)
+            if keeper[1] != name:
+                cur.execute(f"UPDATE {table} SET Name = ? WHERE ID = ?", (name, keeper[0]))
+                changed += 1
+    # The catalog follows the shop rows, so the Damage Calculator's exact-name
+    # lookup still finds the inventory of a merged unlisted spelling.
+    for (shop_name,) in cur.execute("SELECT DISTINCT shop_name FROM shop_items WHERE shop_name IS NOT NULL").fetchall():
+        real = real_location_name("shop", shop_name)
+        real = shop_names.get(location_name_key(real), real)
+        if real != shop_name:
+            cur.execute("UPDATE shop_items SET shop_name = ? WHERE shop_name = ?", (real, shop_name))
+            changed += 1
+    return changed
+
+
 def barman_tip_pattern(name: str) -> re.Pattern:
     """Match '<name>[,] [is] right by|next to <column> and <row>[ today].' in strip_quotes() text."""
     return re.compile(
@@ -2540,6 +2677,12 @@ def initialize_database(db_path: str = DB_PATH) -> bool:
             )
             if expire_moved_locations(conn, utc_now_text()):
                 logging.info("Cleared shop/guild locations past their move time")
+            # Older seeds and bot data stored some names in other spellings.
+            # After expiry, so a spelling whose move time passed is already
+            # cleared and the merge keeps a row that is still valid.
+            merged = merge_location_name_variants(conn)
+            if merged:
+                logging.info("Gave %d location row(s) their real names (AUD-059)", merged)
             logging.info(f"Database initialized successfully at {db_path}")
             return True
     except sqlite3.Error as e:
@@ -6491,7 +6634,12 @@ class RBCCommunityMap(QMainWindow):
         override = self._BUILDING_NAME_OVERRIDES.get(cls)
         if override:
             return override
-        raw = el.get_text(" ", strip=True) or (el.get("title") or "")
+        # Keep the page's own spacing: joining text pieces with a space turned
+        # a name split around an apostrophe into "D 'dary Manor" (AUD-059).
+        # Line breaks still separate words.
+        for br in el.find_all("br"):
+            br.replace_with(" ")
+        raw = re.sub(r"\s+", " ", el.get_text("")).strip() or (el.get("title") or "")
         if cls == "transit":
             raw = re.sub(r"\s+Station\s*$", "", raw, flags=re.IGNORECASE)
         return self.normalize_building_name(raw)
@@ -6545,6 +6693,7 @@ class RBCCommunityMap(QMainWindow):
         name_col = mapping["name_col"]
         if cls == "transit":
             name = re.sub(r"\s+Station\s*$", "", name, flags=re.IGNORECASE).strip()
+        name = real_location_name(cls, name)  # map/feed spellings resolve to the real name
         col = canonical_street_label(col)
         row = canonical_street_label(row)
 
@@ -6586,23 +6735,28 @@ class RBCCommunityMap(QMainWindow):
                             )
                         return "updated"
                     return None
-            cur.execute(f"SELECT ID, `Column`, Row FROM {table} WHERE {name_col}=? ORDER BY ID", (name,))
-            matching = next(
-                (
-                    entry
-                    for entry in cur.fetchall()
-                    if canonical_street_label(entry[1]) == col
-                    and canonical_street_label(entry[2]) == row
-                ),
-                None,
+            # The same building on this square under another spelling is this
+            # building (AUD-059): fixed buildings never get a second row.
+            col_aliases = street_aliases(col)
+            row_aliases = street_aliases(row)
+            cur.execute(
+                f"SELECT ID, {name_col}, `Column`, Row FROM {table} "
+                f"WHERE `Column` IN ({', '.join('?' for _ in col_aliases)}) "
+                f"AND Row IN ({', '.join('?' for _ in row_aliases)}) ORDER BY ID",
+                [*col_aliases, *row_aliases],
             )
+            key = location_name_key(name)
+            matching = next((entry for entry in cur.fetchall() if location_name_key(entry[1]) == key), None)
             if matching:
-                if matching[1] != col or matching[2] != row:
+                if matching[2] != col or matching[3] != row:
                     cur.execute(
                         f"UPDATE {table} SET `Column`=?, Row=? WHERE ID=?",
                         (col, row, matching[0]),
                     )
                     return "updated"
+                if matching[1] != name and is_listed_real_name(cls, name):
+                    # Only a real name replaces a stored spelling; nothing moved.
+                    cur.execute(f"UPDATE {table} SET {name_col}=? WHERE ID=?", (name, matching[0]))
                 return None
             cur.execute(
                 f"INSERT INTO {table} (`Column`, Row, {name_col}) VALUES (?, ?, ?)",
@@ -6624,6 +6778,7 @@ class RBCCommunityMap(QMainWindow):
         taken before it and expires at the next move time (AUD-057).
         """
         singular = table[:-1]
+        name = real_location_name(table, name)  # e.g. a hidden guild's or a tip's spelling
         seen_at = utc_now_text()
         cur.execute(f"SELECT `Column`, Row FROM {table} WHERE Name=?", (name,))
         row0 = cur.fetchone()
@@ -8147,11 +8302,23 @@ class RBCCommunityMap(QMainWindow):
                                (shops_next, scrape_timestamp)
                                )
 
+                # Two feed spellings of one place resolve to the same real name
+                # (AUD-059); a later one without a location must not overwrite
+                # one with a location from the same snapshot.
+                located_in_feed: set[tuple[str, str]] = set()
+
+                def _feed_has_location(col, row) -> bool:
+                    return str(col or "NA").upper() != "NA" and str(row or "NA").upper() != "NA"
+
                 # Insert guilds
                 for key, entry in data.get("guilds", {}).items():
-                    name = entry.get("display", key)
+                    name = real_location_name("guild", entry.get("display", key))
                     col = entry.get("column", "NA")
                     row = entry.get("row", "NA")
+                    if not _feed_has_location(col, row) and ("guilds", name) in located_in_feed:
+                        continue
+                    if _feed_has_location(col, row):
+                        located_in_feed.add(("guilds", name))
                     cursor.execute("""
                         INSERT OR REPLACE INTO guilds (Name, `Column`, `Row`, `next_update`, `last_scraped`)
                         VALUES (?, ?, ?, ?, ?)""",
@@ -8160,9 +8327,13 @@ class RBCCommunityMap(QMainWindow):
 
                 # Insert shops
                 for key, entry in data.get("shops", {}).items():
-                    name = entry.get("display", key)
+                    name = real_location_name("shop", entry.get("display", key))
                     col = entry.get("column", "NA")
                     row = entry.get("row", "NA")
+                    if not _feed_has_location(col, row) and ("shops", name) in located_in_feed:
+                        continue
+                    if _feed_has_location(col, row):
+                        located_in_feed.add(("shops", name))
                     cursor.execute("""
                         INSERT OR REPLACE INTO shops (Name, `Column`, `Row`, `next_update`, `last_scraped`)
                         VALUES (?, ?, ?, ?, ?)""",
@@ -9214,7 +9385,7 @@ class CSSCustomizationDialog(QDialog):
             with sqlite3.connect(DB_PATH) as conn:
                 cur = conn.cursor()
                 cur.execute("SELECT profile_name FROM css_profiles")
-                profiles = [r[0] for r in cur.fetchall()]
+                profiles = sorted((r[0] for r in cur.fetchall()), key=str.casefold)
             self.profile_dropdown.clear()
             self.profile_dropdown.addItems(profiles)
         except sqlite3.Error as e:
@@ -9563,7 +9734,10 @@ class SetDestinationDialog(QDialog):
         dropdown.clear()
         dropdown.addItem(placeholder)
         values = [str(item) for item in items]
-        dropdown.addItems(sorted(values) if sort_items else values)
+        # Alphabetical ignoring case, so lowercase names (a player's lair) and
+        # newly learned locations sort in place. Streets pass sort_items=False:
+        # ABC streets keep map order, numbered streets keep ID order.
+        dropdown.addItems(sorted(values, key=str.casefold) if sort_items else values)
 
     def populate_recent_destinations(self) -> None:
         """
@@ -10089,7 +10263,7 @@ class ShoppingListTool(QDialog):
             self.sqlite_cursor.execute(
                 "SELECT DISTINCT shop_name FROM shop_items"
             )
-            shops = [row[0] for row in self.sqlite_cursor.fetchall()]
+            shops = sorted((row[0] for row in self.sqlite_cursor.fetchall()), key=str.casefold)
             self.shop_combobox.addItems(shops)
         except sqlite3.Error as exc:
             logging.error("Failed to populate shop dropdown: %s", exc)
@@ -10487,7 +10661,7 @@ class DamageCalculator(QDialog):
                 if self._inventory_is_valid(inventory):
                     self.shops[shop] = inventory
 
-            self.shop_dropdown.addItems(sorted(self.shops.keys()))
+            self.shop_dropdown.addItems(sorted(self.shops.keys(), key=str.casefold))
 
             # Default to Discount Magic if present
             if "Discount Magic" in self.shops:
@@ -11229,7 +11403,7 @@ class DiscordServerDialog(QDialog):
             with sqlite3.connect(self.db_path) as conn:
                 cursor = conn.cursor()
                 cursor.execute(
-                    "SELECT name, invite_link FROM discord_servers ORDER BY name ASC"
+                    "SELECT name, invite_link FROM discord_servers ORDER BY name COLLATE NOCASE ASC"
                 )
                 servers = cursor.fetchall()
 

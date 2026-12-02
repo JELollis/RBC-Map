@@ -1199,3 +1199,15 @@ were never released separately; their changes ship here as 1.0.5.
 - Setting a guild destination from Power Reference first applies any move
   whose time has passed and any map reload still owed, so an expired guild
   square is never saved.
+- Locations are stored under their real names. The location feed, the
+  community data and the bot's building seed spelled some places differently
+  (for example "Bakers Tavern" for "Baker's Tavern", "Scrolls ‘n’ Stuff" for
+  "Scrolls 'n' Stuff", "Ace Porn" for "Ace Pawn"), which put duplicate
+  entries in the dropdowns and left one copy without a location. Every
+  spelling now resolves to the real name, existing duplicates are merged at
+  startup (keeping the copy that knows a location), and learning from the map
+  or a barman tip only updates a location. Building names are also read with
+  the page's own spacing, which had produced "D 'dary Manor".
+- Location dropdowns sort alphabetically ignoring case, so lowercase names
+  and newly learned locations appear in order. Street dropdowns keep their
+  order: ABC streets as they appear on the map, numbered streets by number.
