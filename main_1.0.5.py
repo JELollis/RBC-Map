@@ -517,8 +517,9 @@ REPORT_LOCATION_URL = "https://lollis-home.ddns.net/api/report-location"
 
 # Version of REPORTING_CONSENT_TEXT a user agreed to (stored with the opt-in).
 # Bump it whenever the terms change, so existing opt-ins are asked again.
-# 1 = original prompt (said positions were never sent); 2 = current terms.
-REPORTING_TERMS_VERSION = 2
+# 1 = original prompt (said positions were never sent); 2 = positions sent;
+# 3 = optional reporter credit added to the prompt.
+REPORTING_TERMS_VERSION = 3
 
 # Shown at the first-run prompt and whenever reporting is turned on in Settings.
 # Keep in step with README "Data and privacy".
