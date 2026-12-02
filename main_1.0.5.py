@@ -8732,7 +8732,8 @@ class RBCCommunityMap(QMainWindow):
             return False
         self.report_credit_enabled = enabled
         self.report_credit = name
-        logging.info("Report credit %s", f"set to {name!r}" if enabled else "off")
+        # The name stays out of the log: users attach logs to public issues.
+        logging.info("Report credit %s", "on" if enabled else "off")
         return True
 
     def open_report_credit_dialog(self) -> None:
