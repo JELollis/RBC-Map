@@ -1219,3 +1219,7 @@ were never released separately; their changes ship here as 1.0.5.
   location. Credit is off by default and is sent only while Contribute
   Discovered Locations is on. The sharing terms now say a character name is
   included only with this option on.
+- Turning off Contribute Discovered Locations now holds after a restart even
+  when the setting can't be saved to the database (for example while it is
+  locked): the opt-out is kept in a small file beside the database, and if
+  that fails too, the app says the setting may turn back on at restart.

@@ -8611,7 +8611,12 @@ class RBCCommunityMap(QMainWindow):
                     "('locations_reporting_enabled', 'locations_reporting_terms')"
                 ).fetchall())
             enabled = stored.get("locations_reporting_enabled")
-            if enabled is None:
+            marker = self._reporting_off_marker()
+            if marker and os.path.exists(marker):
+                # An opt-out the database couldn't save (see toggle_location_reporting).
+                self._reporting_pref_was_unset = False
+                self.location_reporting_enabled = False
+            elif enabled is None:
                 self._reporting_pref_was_unset = True
                 # Nothing is sent until the user opts in at the first-run prompt.
                 self.location_reporting_enabled = False
@@ -8649,14 +8654,27 @@ class RBCCommunityMap(QMainWindow):
                 return
         self.toggle_location_reporting(checked)
 
+    def _reporting_off_marker(self) -> str | None:
+        """Path of the file that records an opt-out the database didn't save."""
+        if not DB_PATH:
+            return None
+        return os.path.join(os.path.dirname(str(DB_PATH)), "reporting_off")
+
     def toggle_location_reporting(self, enabled: bool) -> None:
         """Enable/disable sharing discovered locations with the bot; persist it.
 
         Mirrors :meth:`toggle_keybind_config`: update in-memory state and write
         the choice to the ``settings`` table so it survives restarts. Takes
         effect immediately (checked by the reporter before every send).
+
+        Turning it off must survive a restart even when the database write
+        fails (for example while the database is locked): the opt-out is then
+        recorded in a marker file beside the database, which keeps reporting
+        off at startup until the user turns it on again. If neither can be
+        saved, the user is told that it is off only until the app closes.
         """
         self.location_reporting_enabled = bool(enabled)
+        marker = self._reporting_off_marker()
         try:
             with sqlite3.connect(DB_PATH) as conn:
                 upsert = """
@@ -8672,6 +8690,31 @@ class RBCCommunityMap(QMainWindow):
             logging.info("Location reporting %s", "enabled" if enabled else "disabled")
         except sqlite3.Error as e:
             logging.error(f"Failed to save reporting preference: {e}")
+            if enabled:
+                return  # the marker, if any, stays: reporting resumes off after a restart
+            try:
+                if not marker:
+                    raise OSError("no data folder")
+                with open(marker, "w", encoding="utf-8") as f:
+                    f.write("Contribute Discovered Locations was turned off.\n")
+                logging.info("Saved the reporting opt-out to %s", marker)
+            except OSError as marker_error:
+                logging.error(f"Failed to record the reporting opt-out: {marker_error}")
+                QMessageBox.warning(
+                    self, "Contribute Discovered Locations",
+                    "Location sharing is off now, but the setting couldn't be saved, "
+                    "so it may turn back on the next time the app starts. Turn it off "
+                    "again under Settings after restarting.",
+                )
+            return
+        # Saved: the database holds the choice, so an old marker is no longer needed.
+        if marker:
+            try:
+                os.remove(marker)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                logging.warning(f"Could not remove the reporting opt-out marker: {e}")
 
     def prompt_first_run_reporting_choice(self) -> None:
         """Ask once whether to contribute discovered locations, and store it.
