@@ -3558,6 +3558,10 @@ class RBCCommunityMap(QMainWindow):
     Main application class for the RBC Community Map.
     """
 
+    # (saved, wanted_enabled), emitted by the credit-save thread (see
+    # _start_report_credit_save) and handled on the Qt thread.
+    report_credit_saved = Signal(bool, bool)
+
     def __init__(self, splash=None):
         super().__init__()
 
@@ -3609,6 +3613,9 @@ class RBCCommunityMap(QMainWindow):
         # a credit save while it replaces the choice: once a save returns, no
         # later POST carries the old choice (CWE-367).
         self._report_send_lock = threading.Lock()
+        # Serializes credit saves, which run off the Qt thread.
+        self._credit_save_lock = threading.Lock()
+        self._credit_save_thread = None
         self._reporting_pref_was_unset = False
 
         # -----------------------
@@ -8803,6 +8810,10 @@ class RBCCommunityMap(QMainWindow):
         file beside the database, which keeps credit off at startup until a
         later save succeeds. A failed opt-in or rename changes nothing.
         """
+        with self._credit_save_lock:
+            return self._save_report_credit_locked(enabled, name)
+
+    def _save_report_credit_locked(self, enabled: bool, name: str) -> bool:
         name = clean_report_credit(name)
         enabled = bool(enabled and name)
         marker = self._report_credit_off_marker()
@@ -8908,16 +8919,42 @@ class RBCCommunityMap(QMainWindow):
 
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        if not self.save_report_credit(enabled_box.isChecked(), name_box.currentText()):
-            if enabled_box.isChecked():
-                message = "Could not save the credit setting, so it was not changed."
-            else:
-                message = (
-                    "Credit is off now, but the setting couldn't be saved to the "
-                    "database. It stays off after a restart unless that couldn't be "
-                    "recorded either; check Settings → Credit My Reports after restarting."
-                )
-            QMessageBox.warning(self, "Credit My Reports", message)
+        self._start_report_credit_save(enabled_box.isChecked(), name_box.currentText())
+
+    def _start_report_credit_save(self, enabled: bool, name: str) -> None:
+        """Save the credit choice on a worker thread.
+
+        The save waits for any report already being sent (see
+        :meth:`_set_report_credit_choice`), which can take as long as that
+        request, so it must not run on the Qt thread. The result comes back
+        through :attr:`report_credit_saved`.
+        """
+        if not getattr(self, "_credit_save_connected", False):
+            self.report_credit_saved.connect(
+                self._on_report_credit_saved, Qt.ConnectionType.QueuedConnection
+            )
+            self._credit_save_connected = True
+
+        def _run() -> None:
+            saved = self.save_report_credit(enabled, name)
+            self.report_credit_saved.emit(saved, bool(enabled))
+
+        self._credit_save_thread = threading.Thread(target=_run, name="report-credit-save", daemon=True)
+        self._credit_save_thread.start()
+
+    def _on_report_credit_saved(self, saved: bool, wanted_enabled: bool) -> None:
+        """Qt thread: tell the user when a credit choice couldn't be saved."""
+        if saved:
+            return
+        if wanted_enabled:
+            message = "Could not save the credit setting, so it was not changed."
+        else:
+            message = (
+                "Credit is off now, but the setting couldn't be saved to the "
+                "database. It stays off after a restart unless that couldn't be "
+                "recorded either; check Settings → Credit My Reports after restarting."
+            )
+        QMessageBox.warning(self, "Credit My Reports", message)
 
     def _get_or_create_client_id(self) -> str:
         """Return this install's anonymous reporting id, creating one if needed.

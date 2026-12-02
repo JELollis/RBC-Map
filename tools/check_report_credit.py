@@ -12,12 +12,14 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import Qt, Signal  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QPushButton,
     QVBoxLayout,
@@ -33,7 +35,8 @@ MODULE_CONSTANTS = {
     "REPORT_CREDIT_MAX_LEN", "REPORT_CREDIT_EXPLANATION", "REPORTING_CONSENT_TEXT",
     "REPORT_LOCATION_URL", "REPORT_TIMEOUT",
 }
-METHODS = ("_load_report_credit", "save_report_credit", "_report_credit_off_marker", "_set_report_credit_choice", "open_report_credit_dialog", "_flush_reports")
+METHODS = ("_load_report_credit", "save_report_credit", "_save_report_credit_locked", "_report_credit_off_marker",
+           "_set_report_credit_choice", "_start_report_credit_save", "_on_report_credit_saved", "open_report_credit_dialog", "_flush_reports")
 
 
 def _namespace(conn: sqlite3.Connection, dialog_cls=QDialog) -> dict:
@@ -61,7 +64,7 @@ def _namespace(conn: sqlite3.Connection, dialog_cls=QDialog) -> dict:
             RequestException=Exception,
         ),
         "threading": SimpleNamespace(Thread=_thread, Lock=threading.Lock),
-        "QDialog": dialog_cls, "QVBoxLayout": QVBoxLayout, "QHBoxLayout": QHBoxLayout,
+        "Qt": Qt, "QDialog": dialog_cls, "QVBoxLayout": QVBoxLayout, "QHBoxLayout": QHBoxLayout,
         "QLabel": QLabel, "QCheckBox": QCheckBox, "QComboBox": QComboBox,
         "QPushButton": QPushButton, "QMessageBox": Mock(),
         "posts": posts, "queued": queued,
@@ -77,12 +80,15 @@ def _db() -> sqlite3.Connection:
 
 
 def _window(namespace: dict, conn: sqlite3.Connection):
-    window = type("Window", (QDialog,), {name: namespace[name] for name in METHODS})()
+    attrs = {name: namespace[name] for name in METHODS}
+    attrs["report_credit_saved"] = Signal(bool, bool)
+    window = type("Window", (QDialog,), attrs)()
     window.location_reporting_enabled = True
     window.client_id = "client"
     window.characters = [{"name": "Thrall One"}, {"name": "Main Vamp"}, {"name": "Thrall One"}]
     window.selected_character = {"name": "Thrall One"}
     window._report_send_lock = threading.Lock()
+    window._credit_save_lock = threading.Lock()
     window.report_credit_choice = window._load_report_credit()
     return window
 
@@ -263,6 +269,38 @@ def check_failed_opt_out_still_stops_credit() -> None:
         assert not marker.exists() and window._load_report_credit() == (True, "Main Vamp")
 
 
+def check_dialog_save_does_not_block_ui() -> None:
+    """Devin: Save must not freeze the map while a report is mid-send."""
+    conn = _db()
+
+    class TurnOff(QDialog):
+        def exec(self):
+            self.findChild(QCheckBox).setChecked(False)
+            return QDialog.DialogCode.Accepted
+
+    ns = _namespace(conn, TurnOff)
+    ns["threading"] = threading  # real threads for this check
+    window = _window(ns, conn)
+    window.save_report_credit(True, "Main Vamp")
+    started, release = threading.Event(), threading.Event()
+
+    def slow_post(url, json, timeout):
+        started.set()
+        assert release.wait(5), "test timed out"
+        return SimpleNamespace(status_code=200)
+
+    ns["requests"].post = slow_post
+    window._flush_reports([{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}])
+    assert started.wait(5)
+    began = time.monotonic()
+    window.open_report_credit_dialog()  # Save while the report is in flight
+    assert time.monotonic() - began < 0.5, "Save returned to the event loop at once"
+    assert window._credit_save_thread.is_alive(), "the save waits off the Qt thread"
+    release.set()
+    window._credit_save_thread.join(5)
+    assert window.report_credit_choice == (False, "Main Vamp")
+
+
 def check_dialog() -> None:
     seen = {}
 
@@ -285,6 +323,10 @@ def check_dialog() -> None:
     ns = _namespace(conn, ScriptedDialog)
     window = _window(ns, conn)
     window.open_report_credit_dialog()
+    assert window.report_credit_choice == (False, ""), "the save runs off the Qt thread"
+    _send_all(ns)  # the queued credit-save thread
+    QApplication.processEvents()
+    ns["QMessageBox"].warning.assert_not_called()
     assert seen["items"] == ["Thrall One", "Main Vamp"], seen
     assert seen["initial"] == "Thrall One", "defaults to the active character"
     assert seen["name_enabled_when_off"] is False
@@ -311,6 +353,7 @@ def main() -> None:
     check_settings_read_at_send_time()
     check_save_waits_for_send_in_flight()
     check_failed_opt_out_still_stops_credit()
+    check_dialog_save_does_not_block_ui()
     check_dialog()
     del app
     print("Report credit checks passed.")
