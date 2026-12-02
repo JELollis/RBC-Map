@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -130,6 +131,7 @@ def load_update_method():
         "DB_PATH": None,
         "BUILDING_CLASS_MAP": building_map,
         "MOVER_TABLES": ("shops", "guilds"),
+        "MAP_DATA_LOCK": threading.Lock(),
     }
     exec(compile(ast.Module(body=[methods[0]], type_ignores=[]), str(MAIN), "exec"), namespace)
     return namespace["update_database_with_json"], namespace

@@ -248,6 +248,9 @@ GUILD_NAMES = tuple(
 MOVER_TABLES = ("shops", "guilds")
 MOVE_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"  # UTC, as stored in next_update
 MOVE_EXPIRY_RECHECK_MS = 60_000  # longest wait between move-time checks
+# Guards the owed-reload flag and map-data generation together: the startup
+# sync updates them on a worker while the UI thread settles a reload.
+MAP_DATA_LOCK = Lock()
 
 
 def utc_now_text() -> str:
@@ -3706,9 +3709,12 @@ class RBCCommunityMap(QMainWindow):
         except Exception as e:
             logging.warning(f"Map reload failed: {e}")
             reloaded = False
-        self._move_expiry_refresh_owed = not (
-            reloaded and getattr(self, "_map_data_generation", 0) == generation
-        )
+        # Compare and settle in one step, so a sync that commits and re-marks the
+        # reload in between can't have its newer debt erased.
+        with MAP_DATA_LOCK:
+            self._move_expiry_refresh_owed = not (
+                reloaded and getattr(self, "_map_data_generation", 0) == generation
+            )
         return reloaded
 
     def _schedule_move_expiry(self, upcoming: str | None, retry: bool = False) -> None:
@@ -8246,11 +8252,13 @@ class RBCCommunityMap(QMainWindow):
                 # only costs one extra reload. Bump the generation on both sides
                 # of the commit so a reload that overlapped it, and may have read
                 # the old rows, can't settle the debt (AUD-057).
-                self._move_expiry_refresh_owed = True
-                self._map_data_generation = getattr(self, "_map_data_generation", 0) + 1
+                with MAP_DATA_LOCK:
+                    self._move_expiry_refresh_owed = True
+                    self._map_data_generation = getattr(self, "_map_data_generation", 0) + 1
                 conn.commit()
-                self._map_data_generation += 1
-                self._move_expiry_refresh_owed = True
+                with MAP_DATA_LOCK:
+                    self._map_data_generation += 1
+                    self._move_expiry_refresh_owed = True
                 logging.info(f"Database updated with {len(data.get('guilds', {}))} guilds and {len(data.get('shops', {}))} shops.")
 
         except Exception as e:

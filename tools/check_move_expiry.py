@@ -20,7 +20,7 @@ TREE = ast.parse(MAIN.read_text(encoding="utf-8"))
 MODULE_FUNCTIONS = {
     "utc_now_text", "ensure_mover_learned_at", "table_move_time", "expire_moved_locations", "next_move_time",
 }
-MODULE_CONSTANTS = {"MOVER_TABLES", "MOVE_TIME_FORMAT", "MOVE_EXPIRY_RECHECK_MS", "BUILDING_CLASS_MAP"}
+MODULE_CONSTANTS = {"MOVER_TABLES", "MOVE_TIME_FORMAT", "MOVE_EXPIRY_RECHECK_MS", "BUILDING_CLASS_MAP", "MAP_DATA_LOCK"}
 
 MOVE = "2026-12-02 03:40:00"
 BEFORE = "2026-12-02 03:00:00"
@@ -34,7 +34,8 @@ def _namespace(**extra) -> dict:
         if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) and n.targets[0].id in MODULE_CONSTANTS
     ]
     assert len(nodes) == len(MODULE_FUNCTIONS) + len(MODULE_CONSTANTS), "move-time helpers missing"
-    namespace = {"sqlite3": sqlite3, "datetime": datetime, "timezone": timezone, "logging": logging}
+    namespace = {"sqlite3": sqlite3, "datetime": datetime, "timezone": timezone, "logging": logging,
+                 "Lock": threading.Lock}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MAIN), "exec"), namespace)
     namespace.update(extra)  # test overrides (e.g. a fixed clock) win over the real helpers
     return namespace
@@ -541,6 +542,8 @@ def check_wiring() -> None:
         # The reload owed by the sync stays owed unless it is current, so the next save or pass retries it.
         assert "self._reload_owed_map()" in source, f"{method} must settle the post-sync reload via _reload_owed_map"
     sync = ast.unparse(_class_method("update_database_with_json"))
+    settle = ast.unparse(_class_method("_reload_owed_map"))
+    assert "with MAP_DATA_LOCK:" in settle, "the generation compare and the flag update are one locked step"
     commit = sync.index("conn.commit()")
     assert sync.index("self._move_expiry_refresh_owed = True") < commit, (
         "the reload is owed before the sync commits, so no save can see new data with an old map"
