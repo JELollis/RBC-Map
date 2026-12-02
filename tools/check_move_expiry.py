@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from entry_point import main_path
+from location_name_helpers import load_location_name_helpers
 
 
 MAIN = main_path()
@@ -36,6 +37,7 @@ def _namespace(**extra) -> dict:
     assert len(nodes) == len(MODULE_FUNCTIONS) + len(MODULE_CONSTANTS), "move-time helpers missing"
     namespace = {"sqlite3": sqlite3, "datetime": datetime, "timezone": timezone, "logging": logging,
                  "Lock": threading.Lock}
+    load_location_name_helpers(namespace)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MAIN), "exec"), namespace)
     namespace.update(extra)  # test overrides (e.g. a fixed clock) win over the real helpers
     return namespace

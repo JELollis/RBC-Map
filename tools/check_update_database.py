@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from entry_point import main_path
+from location_name_helpers import load_location_name_helpers
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -133,6 +134,7 @@ def load_update_method():
         "MOVER_TABLES": ("shops", "guilds"),
         "MAP_DATA_LOCK": threading.Lock(),
     }
+    load_location_name_helpers(namespace)
     exec(compile(ast.Module(body=[methods[0]], type_ignores=[]), str(MAIN), "exec"), namespace)
     return namespace["update_database_with_json"], namespace
 
@@ -215,6 +217,7 @@ def load_transit_helpers():
         "BUILDING_CLASS_MAP": building_map,
         "MOVER_TABLES": ("shops", "guilds"),
     }
+    load_location_name_helpers(namespace)
     exec(compile(ast.Module(body=helper_nodes, type_ignores=[]), str(MAIN), "exec"), namespace)
     exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), namespace)
     return namespace
@@ -229,6 +232,9 @@ class FakeBuildingSpan:
 
     def get(self, name: str):
         return self.text if name == "title" else None
+
+    def find_all(self, *_args, **_kwargs):
+        return []  # no <br> line breaks inside these spans
 
 
 def transit_names_are_canonical_and_unique(root: Path) -> None:
@@ -376,6 +382,7 @@ def shops_remain_available_without_coordinates(root: Path) -> None:
         GUILD_NAMES=(),
         ensure_mover_learned_at=lambda _conn: None,
         expire_moved_locations=lambda _conn, _now: False,
+        merge_location_name_variants=lambda _conn: 0,
         utc_now_text=lambda: "2026-01-01 00:00:00",
     )
     assert initialize(db)
