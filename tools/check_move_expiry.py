@@ -185,7 +185,12 @@ def check_sync_keeps_newer_learned_locations() -> None:
             return self.inner.__exit__(*exc)
 
         def commit(self):
-            racing._reload_owed_map()  # reads before the commit, after the first bump
+            # The sync must already owe the reload here, or a save in this window
+            # (which reloads only when owed, like expire_moved_locations_now) would
+            # use the old map once the commit lands.
+            assert racing._move_expiry_refresh_owed is True, "the reload is owed before the commit"
+            if racing._move_expiry_refresh_owed:  # the same guard as the real pass
+                racing._reload_owed_map()  # reads before the commit, after the first bump
             assert racing._move_expiry_refresh_owed is False, "the racing reload saw no generation change"
             self.inner.commit()
 
