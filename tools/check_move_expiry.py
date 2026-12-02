@@ -549,6 +549,16 @@ def check_wiring() -> None:
     assert "self._map_data_generation += 1" in after and "self._move_expiry_refresh_owed = True" in after, (
         "the sync bumps the generation and re-marks the reload after committing"
     )
+    # A failing dropdown refresh must not skip the reload or the expiry re-arm.
+    ns = {"logging": Mock()}
+    exec(compile(ast.Module(body=[_class_method("_on_startup_update_finished")], type_ignores=[]), str(MAIN), "exec"), ns)
+    window = SimpleNamespace(
+        refresh_all_dropdowns=Mock(side_effect=RuntimeError("combo gone")),
+        _reload_owed_map=Mock(), expire_moved_locations_now=Mock(), _set_status=Mock(),
+    )
+    ns["_on_startup_update_finished"](window, True, "done")
+    window._reload_owed_map.assert_called_once()
+    window.expire_moved_locations_now.assert_called_once()
     initialize = ast.unparse(next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "initialize_database"))
     assert "ensure_mover_learned_at" in initialize and "expire_moved_locations" in initialize
 

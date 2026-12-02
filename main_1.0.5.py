@@ -3744,6 +3744,10 @@ class RBCCommunityMap(QMainWindow):
         try:
             if hasattr(self, "refresh_all_dropdowns"):
                 self.refresh_all_dropdowns()
+        except Exception as e:
+            # A dropdown failure must not skip the map reload or the expiry re-arm.
+            logging.warning(f"Post-startup dropdown refresh error: {e}")
+        try:
             # Reload building/coordinate mappings so freshly written locations and
             # crowdsourced buildings appear without a restart (runs on UI thread).
             if ok:
