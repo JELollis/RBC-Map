@@ -8672,8 +8672,11 @@ class RBCCommunityMap(QMainWindow):
                 self.reporting_action.setChecked(False)
                 self.reporting_action.blockSignals(False)
                 return
-            self.toggle_location_reporting(True)
+            # Credit first: a pending credit save keeps reports uncredited, so
+            # a dropped name is never sent while reporting turns on (the save
+            # warning below can run the event loop).
             self._apply_consent_credit(credit_enabled, credit_name)
+            self.toggle_location_reporting(True)
             return
         self.toggle_location_reporting(False)
 
@@ -8760,9 +8763,10 @@ class RBCCommunityMap(QMainWindow):
         enabled, credit_enabled, credit_name = self._ask_reporting_consent(
             "Contribute Discovered Locations?", heading, "Yes", "No", agree_is_default=True,
         )
-        self.toggle_location_reporting(enabled)
         if enabled:
+            # Credit first, as in on_reporting_action_toggled.
             self._apply_consent_credit(credit_enabled, credit_name)
+        self.toggle_location_reporting(enabled)
         self._reporting_pref_was_unset = False
         # Sync the menu check without re-triggering the persist handler.
         if hasattr(self, "reporting_action") and self.reporting_action is not None:

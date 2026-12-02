@@ -477,7 +477,10 @@ def check_reporting_consent() -> None:
     for agree in (False, True):
         old = stored(1)  # opted in under the earlier terms
         old._ask_reporting_consent = Mock(return_value=(agree, True, "Main Vamp"))
-        old._apply_consent_credit = Mock()
+        order = []
+        old._apply_consent_credit = Mock(side_effect=lambda *a: order.append("credit"))
+        real_toggle = old.toggle_location_reporting
+        old.toggle_location_reporting = lambda on: (order.append("reporting"), real_toggle(on))
         old.reporting_action = Mock()
         old.prompt_first_run_reporting_choice()
         assert "terms have changed" in old._ask_reporting_consent.call_args.args[1], "re-consent uses its own headline"
@@ -485,6 +488,7 @@ def check_reporting_consent() -> None:
         assert old.location_reporting_enabled is agree
         if agree:
             old._apply_consent_credit.assert_called_once_with(True, "Main Vamp")
+            assert order == ["credit", "reporting"], "credit applies before reporting resumes"
         else:
             old._apply_consent_credit.assert_not_called()  # declining leaves credit alone
         old.reporting_action.setChecked.assert_called_once_with(agree)
@@ -510,8 +514,9 @@ def check_reporting_consent() -> None:
     # Opting in from Settings requires agreeing to the same terms.
     for agreed in (True, False):
         window._ask_reporting_consent = Mock(return_value=(agreed, False, "Main Vamp"))
-        window._apply_consent_credit = Mock()
-        window.toggle_location_reporting = Mock()
+        order = []
+        window._apply_consent_credit = Mock(side_effect=lambda *a: order.append("credit"))
+        window.toggle_location_reporting = Mock(side_effect=lambda *a: order.append("reporting"))
         window.reporting_action = Mock()
         window.on_reporting_action_toggled(True)
         assert window._ask_reporting_consent.call_args.args[2:4] == ("I Agree", "Cancel")
@@ -519,6 +524,7 @@ def check_reporting_consent() -> None:
         if agreed:
             window.toggle_location_reporting.assert_called_once_with(True)
             window._apply_consent_credit.assert_called_once_with(False, "Main Vamp")
+            assert order == ["credit", "reporting"], "a credit opt-out applies before reporting resumes"
         else:
             window.toggle_location_reporting.assert_not_called()
             window._apply_consent_credit.assert_not_called()
