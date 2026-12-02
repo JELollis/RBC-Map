@@ -3616,6 +3616,7 @@ class RBCCommunityMap(QMainWindow):
         self._report_send_lock = threading.Lock()
         # Serializes credit saves, which run off the Qt thread.
         self._credit_save_lock = threading.Lock()
+        self._credit_db_lock = threading.Lock()  # short: only the settings row write
         self._credit_save_thread = None
         self._credit_save_seq = 0  # last credit save the user asked for
         self._credit_applied_seq = 0  # last credit save that finished
@@ -8841,15 +8842,21 @@ class RBCCommunityMap(QMainWindow):
         enabled = bool(enabled and name)
         marker = self._report_credit_off_marker()
         try:
-            with sqlite3.connect(DB_PATH) as conn:
-                upsert = """
-                    INSERT INTO settings (setting_name, setting_value)
-                    VALUES (?, ?)
-                    ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
-                """
-                conn.execute(upsert, ("report_credit_enabled", 1 if enabled else 0))
-                conn.execute(upsert, ("report_credit", name))
-                conn.commit()
+            with self._credit_db_lock:
+                if enabled and seq is not None and seq != self._credit_save_seq:
+                    # A newer Save replaced this one after the worker's first
+                    # check, and that Save may already have written an opt-out
+                    # row: committing the old name here would undo it.
+                    return False
+                with sqlite3.connect(DB_PATH) as conn:
+                    upsert = """
+                        INSERT INTO settings (setting_name, setting_value)
+                        VALUES (?, ?)
+                        ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
+                    """
+                    conn.execute(upsert, ("report_credit_enabled", 1 if enabled else 0))
+                    conn.execute(upsert, ("report_credit", name))
+                    conn.commit()
         except sqlite3.Error as e:
             logging.error(f"Failed to save report credit: {e}")
             if not enabled:
@@ -9029,19 +9036,30 @@ class RBCCommunityMap(QMainWindow):
                 logging.error("Credit opt-out save failed: %s", type(e).__name__)
 
     def _save_credit_off_now(self) -> None:
-        """Store only report_credit_enabled = 0; the worker saves the rest."""
-        try:
-            with sqlite3.connect(DB_PATH) as conn:
-                conn.execute(
-                    """
-                    INSERT INTO settings (setting_name, setting_value)
-                    VALUES ('report_credit_enabled', 0)
-                    ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
-                    """
-                )
-                conn.commit()
-        except sqlite3.Error as e:
-            logging.error(f"Failed to save the credit opt-out: {e}")
+        """Store only report_credit_enabled = 0; the worker saves the rest.
+
+        Takes the short settings-write lock, not the credit-save lock: a save
+        that already passed its sequence check re-checks it under this same
+        lock before it writes, so it cannot commit the enabled name after this
+        row and leave sharing on with the credit the user just turned off if
+        the app is killed before the newer worker runs (CodeRabbit on #71).
+        Holding it never waits for a report being sent. This path only runs
+        when the opt-out marker could not be written, so the database row is
+        the only durable record of the opt-out.
+        """
+        with self._credit_db_lock:
+            try:
+                with sqlite3.connect(DB_PATH) as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO settings (setting_name, setting_value)
+                        VALUES ('report_credit_enabled', 0)
+                        ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
+                        """
+                    )
+                    conn.commit()
+            except sqlite3.Error as e:
+                logging.error(f"Failed to save the credit opt-out: {e}")
 
     def _start_report_credit_save(self, enabled: bool, name: str) -> None:
         """Save the credit choice on a worker thread.

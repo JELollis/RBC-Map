@@ -92,6 +92,7 @@ def _window(namespace: dict, conn: sqlite3.Connection):
     window.selected_character = {"name": "Thrall One"}
     window._report_send_lock = threading.Lock()
     window._credit_save_lock = threading.Lock()
+    window._credit_db_lock = threading.Lock()
     window._credit_save_seq = 0
     window._credit_applied_seq = 0
     window._credit_saved_seq = 0
@@ -666,6 +667,29 @@ def check_consent_opt_out_saved_before_sharing() -> None:
     assert window._save_credit_off_now.called and ns["queued"]
 
 
+def check_old_save_cannot_undo_opt_out() -> None:
+    """CodeRabbit on #71: a save already past its sequence check must not write
+    the old enabled name after the fallback opt-out row, or a restart could
+    share again with the credit the user just turned off."""
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    assert window.save_report_credit(True, "Main A")
+    assert _settings(conn) == {"report_credit_enabled": "1", "report_credit": "Main A"}
+
+    window._start_report_credit_save(True, "Main B")  # a rename, still unsaved
+    older_seq = window._credit_save_seq
+    window._apply_consent_credit(False, "Main A")     # what the dialog's opt-out does
+    assert _settings(conn)["report_credit_enabled"] in (0, "0"), "the opt-out row is written"
+
+    # The older rename was already past its check when the opt-out arrived.
+    assert window._save_report_credit_locked(True, "Main B", older_seq) is False
+    assert _settings(conn)["report_credit_enabled"] in (0, "0"), "the opt-out is not undone"
+    _send_all(ns)
+    assert window._load_report_credit()[0] is False, "off at restart from the database alone"
+    assert window.report_credit_choice[0] is False
+
+
 def check_dialog() -> None:
     seen = {}
 
@@ -742,6 +766,7 @@ def main() -> None:
     check_dialog()
     check_consent_baseline_is_what_was_shown()
     check_consent_opt_out_saved_before_sharing()
+    check_old_save_cannot_undo_opt_out()
     check_consent_dialog_fits_short_screen()
     del app
     print("Report credit checks passed.")
