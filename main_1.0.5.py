@@ -8901,18 +8901,28 @@ class RBCCommunityMap(QMainWindow):
         dialog.setFixedWidth(dialog_width)
         layout = QVBoxLayout(dialog)
 
+        # The text scrolls, so the controls below stay on screen with large
+        # fonts or a short screen.
+        text_box = QWidget()
+        text_layout = QVBoxLayout(text_box)
+        text_layout.setContentsMargins(0, 0, 0, 0)
         heading_label = QLabel(heading)
         heading_label.setWordWrap(True)
         heading_label.setStyleSheet("font-weight: bold;")
-        layout.addWidget(heading_label)
+        text_layout.addWidget(heading_label)
         terms = QLabel(REPORTING_CONSENT_TEXT)
         terms.setWordWrap(True)
-        layout.addWidget(terms)
-
-        layout.addSpacing(8)  # the optional credit part starts here
+        text_layout.addWidget(terms)
+        text_layout.addSpacing(8)  # the optional credit part starts here
         explanation = QLabel(REPORT_CREDIT_EXPLANATION)
         explanation.setWordWrap(True)
-        layout.addWidget(explanation)
+        text_layout.addWidget(explanation)
+        text_scroll = QScrollArea()
+        text_scroll.setWidgetResizable(True)
+        text_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        text_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        text_scroll.setWidget(text_box)
+        layout.addWidget(text_scroll)
 
         saved_enabled, saved_name = self._shown_report_credit()
         enabled_box = QCheckBox("Credit the locations I share to this character:")
@@ -8937,11 +8947,20 @@ class RBCCommunityMap(QMainWindow):
         layout.addWidget(name_box)
 
         # Qt sizes a window from its labels' unwrapped hints, which clips
-        # long wrapped text; reserve each label's wrapped height instead.
+        # long wrapped text; reserve each label's wrapped height instead
+        # (leaving room for the scroll bar).
         margins = layout.contentsMargins()
-        text_width = dialog_width - margins.left() - margins.right()
+        text_width = (dialog_width - margins.left() - margins.right()
+                      - dialog.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent))
         for label in (heading_label, terms, explanation):
             label.setMinimumHeight(label.heightForWidth(text_width))
+        # Show all the text when it fits; otherwise leave room on the screen
+        # for the credit controls, the buttons and the title bar.
+        screen = dialog.screen()
+        available = screen.availableGeometry().height() if screen else 768
+        controls = (enabled_box.sizeHint().height() + name_box.sizeHint().height()
+                    + QPushButton(agree_text).sizeHint().height() + 120)
+        text_scroll.setFixedHeight(max(80, min(text_box.sizeHint().height(), available - controls)))
 
         buttons = QHBoxLayout()
         buttons.addStretch(1)

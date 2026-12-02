@@ -21,8 +21,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt, Signal  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
-    QApplication, QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QPushButton,
-    QVBoxLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QPushButton,
+    QScrollArea, QStyle, QVBoxLayout, QWidget,
 )
 
 from entry_point import main_path  # noqa: E402
@@ -69,6 +69,7 @@ def _namespace(conn: sqlite3.Connection, dialog_cls=QDialog) -> dict:
         "Qt": Qt, "QDialog": dialog_cls, "QVBoxLayout": QVBoxLayout, "QHBoxLayout": QHBoxLayout,
         "QLabel": QLabel, "QCheckBox": QCheckBox, "QComboBox": QComboBox,
         "QPushButton": QPushButton, "QMessageBox": Mock(),
+        "QWidget": QWidget, "QScrollArea": QScrollArea, "QFrame": QFrame, "QStyle": QStyle,
         "posts": posts, "queued": queued,
     }
     exec(compile(ast.Module(body=nodes + methods, type_ignores=[]), str(MAIN), "exec"), namespace)
@@ -543,6 +544,34 @@ def check_worker_exception_settles_save() -> None:
     ns["QMessageBox"].warning.assert_not_called()
 
 
+def check_consent_dialog_fits_short_screen() -> None:
+    """Devin on #71: with a short screen the text scrolls and the buttons stay visible."""
+    seen = {}
+
+    class ShortScreen(QDialog):
+        def screen(self):
+            geometry = SimpleNamespace(height=lambda: 360)
+            return SimpleNamespace(availableGeometry=lambda: geometry)
+
+        def exec(self):
+            self.show()
+            QApplication.processEvents()
+            scroll = self.findChild(QScrollArea)
+            agree = next(b for b in self.findChildren(QPushButton) if b.text() == "I Agree")
+            seen["dialog"] = self.height()
+            seen["scrolls"] = scroll.widget().height() > scroll.viewport().height()
+            seen["agree_bottom"] = agree.mapTo(self, agree.rect().bottomLeft()).y()
+            return QDialog.DialogCode.Rejected
+
+    conn = _db()
+    ns = _namespace(conn, ShortScreen)
+    window = _window(ns, conn)
+    _opt_in(window)
+    assert seen["dialog"] <= 360 - 40, seen
+    assert seen["scrolls"], "the terms scroll instead of pushing the buttons off screen"
+    assert seen["agree_bottom"] < seen["dialog"], seen
+
+
 def check_dialog() -> None:
     seen = {}
 
@@ -617,6 +646,7 @@ def main() -> None:
     check_dialog_save_does_not_block_ui()
     check_worker_exception_settles_save()
     check_dialog()
+    check_consent_dialog_fits_short_screen()
     del app
     print("Report credit checks passed.")
 
