@@ -33,7 +33,7 @@ MODULE_CONSTANTS = {
     "REPORT_CREDIT_MAX_LEN", "REPORT_CREDIT_EXPLANATION", "REPORTING_CONSENT_TEXT",
     "REPORT_LOCATION_URL", "REPORT_TIMEOUT",
 }
-METHODS = ("_load_report_credit", "save_report_credit", "open_report_credit_dialog", "_flush_reports")
+METHODS = ("_load_report_credit", "save_report_credit", "_report_credit_off_marker", "_set_report_credit_choice", "open_report_credit_dialog", "_flush_reports")
 
 
 def _namespace(conn: sqlite3.Connection, dialog_cls=QDialog) -> dict:
@@ -53,7 +53,7 @@ def _namespace(conn: sqlite3.Connection, dialog_cls=QDialog) -> dict:
         return SimpleNamespace(start=lambda: queued.append(target))
 
     namespace = {
-        "logging": logging, "datetime": datetime, "timezone": timezone, "DB_PATH": None,
+        "logging": logging, "os": os, "datetime": datetime, "timezone": timezone, "DB_PATH": None,
         "VERSION_NUMBER": "test",
         "sqlite3": SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error),
         "requests": SimpleNamespace(
@@ -231,6 +231,38 @@ def check_save_waits_for_send_in_flight() -> None:
     assert "Other Main" not in str(sent), "a disabled name is never sent"
 
 
+def check_failed_opt_out_still_stops_credit() -> None:
+    """Turning credit off takes effect even when the database can't save it."""
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        conn = _db()
+        ns = _namespace(conn)
+        ns["DB_PATH"] = Path(tmp) / "rbc_map_data.db"
+        window = _window(ns, conn)
+        assert window.save_report_credit(True, "Main Vamp")
+        marker = Path(tmp) / "report_credit_off"
+        report = [{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}]
+
+        good_sqlite = ns["sqlite3"]
+        ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
+                                        Error=sqlite3.Error)
+        assert window.save_report_credit(True, "Other Main") is False
+        assert window.report_credit_choice == (True, "Main Vamp"), "a failed opt-in or rename changes nothing"
+        assert window.save_report_credit(False, "Main Vamp") is False
+        assert window.report_credit_choice == (False, "Main Vamp"), "a failed opt-out still applies now"
+        assert marker.exists(), "and is recorded beside the database"
+        window._flush_reports(report)
+        _send_all(ns)
+        assert "credit" not in ns["posts"][-1]["reports"][0]
+
+        ns["sqlite3"] = good_sqlite  # the database still says on: the marker wins at restart
+        assert window._load_report_credit() == (False, "Main Vamp")
+        assert window.save_report_credit(True, "Main Vamp")  # a saved choice clears it
+        assert not marker.exists() and window._load_report_credit() == (True, "Main Vamp")
+
+
 def check_dialog() -> None:
     seen = {}
 
@@ -278,6 +310,7 @@ def main() -> None:
     check_payload_carries_credit_only_when_opted_in()
     check_settings_read_at_send_time()
     check_save_waits_for_send_in_flight()
+    check_failed_opt_out_still_stops_credit()
     check_dialog()
     del app
     print("Report credit checks passed.")

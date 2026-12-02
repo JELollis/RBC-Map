@@ -8772,19 +8772,40 @@ class RBCCommunityMap(QMainWindow):
                 ).fetchall())
             name = clean_report_credit(stored.get("report_credit"))
             enabled = str(stored.get("report_credit_enabled") or "0").strip() == "1"
+            marker = self._report_credit_off_marker()
+            if marker and os.path.exists(marker):
+                enabled = False  # an opt-out the database couldn't save
             return bool(enabled and name), name
         except sqlite3.Error as e:
             logging.warning(f"Could not read report credit; reports stay uncredited: {e}")
         return False, ""
+
+    def _report_credit_off_marker(self) -> str | None:
+        """Path of the file that records a credit opt-out the database didn't save."""
+        if not DB_PATH:
+            return None
+        return os.path.join(os.path.dirname(str(DB_PATH)), "report_credit_off")
+
+    def _set_report_credit_choice(self, enabled: bool, name: str) -> None:
+        # Waits (at most REPORT_TIMEOUT) for a report already being sent, so
+        # when this returns no later request uses the old choice.
+        with self._report_send_lock:
+            self.report_credit_choice = (enabled, name)  # one atomic replacement
 
     def save_report_credit(self, enabled: bool, name: str) -> bool:
         """Persist the reporter-credit choice; return True when it was saved.
 
         Turning credit on needs a name. The name is kept when credit is turned
         off, so turning it back on offers the same character again.
+
+        Turning credit off always takes effect, even when the database write
+        fails: the opt-out then applies in memory and is recorded in a marker
+        file beside the database, which keeps credit off at startup until a
+        later save succeeds. A failed opt-in or rename changes nothing.
         """
         name = clean_report_credit(name)
         enabled = bool(enabled and name)
+        marker = self._report_credit_off_marker()
         try:
             with sqlite3.connect(DB_PATH) as conn:
                 upsert = """
@@ -8797,11 +8818,24 @@ class RBCCommunityMap(QMainWindow):
                 conn.commit()
         except sqlite3.Error as e:
             logging.error(f"Failed to save report credit: {e}")
+            if not enabled:
+                self._set_report_credit_choice(False, self.report_credit_choice[1])
+                try:
+                    if not marker:
+                        raise OSError("no data folder")
+                    with open(marker, "w", encoding="utf-8") as f:
+                        f.write("Credit My Reports was turned off.\n")
+                except OSError as marker_error:
+                    logging.error(f"Failed to record the credit opt-out: {marker_error}")
             return False
-        # Waits (at most REPORT_TIMEOUT) for a report already being sent, so
-        # when this returns no later request uses the old choice.
-        with self._report_send_lock:
-            self.report_credit_choice = (enabled, name)  # one atomic replacement
+        self._set_report_credit_choice(enabled, name)
+        if marker:
+            try:
+                os.remove(marker)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                logging.warning(f"Could not remove the credit opt-out marker: {e}")
         # The name stays out of the log: users attach logs to public issues.
         logging.info("Report credit %s", "on" if enabled else "off")
         return True
@@ -8875,7 +8909,15 @@ class RBCCommunityMap(QMainWindow):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         if not self.save_report_credit(enabled_box.isChecked(), name_box.currentText()):
-            QMessageBox.warning(self, "Credit My Reports", "Could not save the credit setting.")
+            if enabled_box.isChecked():
+                message = "Could not save the credit setting, so it was not changed."
+            else:
+                message = (
+                    "Credit is off now, but the setting couldn't be saved to the "
+                    "database. It stays off after a restart unless that couldn't be "
+                    "recorded either; check Settings → Credit My Reports after restarting."
+                )
+            QMessageBox.warning(self, "Credit My Reports", message)
 
     def _get_or_create_client_id(self) -> str:
         """Return this install's anonymous reporting id, creating one if needed.
