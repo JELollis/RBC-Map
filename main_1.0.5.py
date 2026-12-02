@@ -3488,68 +3488,6 @@ class StartupUpdateWorker(QObject):
             )
             self.finished.emit(False, "Startup update failed")
 
-# ---------------------------------------------------------------------
-# QtNetwork-based Startup Update (PLACEHOLDER / NOT ACTIVE)
-# ---------------------------------------------------------------------
-#
-# This is an alternative implementation of StartupUpdateWorker using
-# QNetworkAccessManager instead of `requests`.
-#
-# Intended for:
-# - Future testing
-# - Event-loop-friendly networking
-# - Better integration with Qt threading and shutdown
-#
-# NOT ACTIVE:
-# - This code is intentionally commented out
-# - No signals are connected
-# - No behavior is changed by its presence
-#
-# ---------------------------------------------------------------------
-#
-# from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
-# from PySide6.QtCore import QUrl, QByteArray
-#
-#
-# class StartupUpdateWorkerQt(QObject):
-#     started = Signal()
-#     finished = Signal(bool, str)
-#
-#     def __init__(self, app_ref):
-#         super().__init__()
-#         self.app = app_ref
-#         self.manager = QNetworkAccessManager(self)
-#
-#     def run(self):
-#         """
-#         Conceptual flow:
-#         1. Request token via QNetworkRequest
-#         2. Trigger bot update
-#         3. Poll or delay using QTimer (NOT time.sleep)
-#         4. Fetch locations.json
-#         5. Parse JSON and update database
-#
-#         All steps would be driven by signals:
-#         - finished(QNetworkReply*)
-#         - errorOccurred(...)
-#         """
-#         self.started.emit()
-#
-#         # Example (token request):
-#         # request = QNetworkRequest(QUrl("https://lollis-home.ddns.net/api/request-token.py"))
-#         # reply = self.manager.get(request)
-#         # reply.finished.connect(lambda: self._handle_token_reply(reply))
-#
-#     # def _handle_token_reply(self, reply):
-#     #     if reply.error():
-#     #         self.finished.emit(False, "Startup update failed (network error)")
-#     #         return
-#     #
-#     #     token = bytes(reply.readAll()).decode("utf-8").strip()
-#     #     # Continue chain...
-#
-# ---------------------------------------------------------------------
-
 # -----------------------
 # RBC Community Map Main Class
 # -----------------------
@@ -6614,19 +6552,24 @@ class RBCCommunityMap(QMainWindow):
         pending_reports = []
         map_data_changed = False
         try:
-            with sqlite3.connect(DB_PATH) as conn:
-                cur = conn.cursor()
-                for it in items:
-                    # Idempotent local add/update (re-adds a manually deleted row).
-                    if self._upsert_building(cur, it["cls"], it["name"], it["col"], it["row"]):
-                        map_data_changed = True
-                    # Report each building once per session so the shared files
-                    # gain anything they lack; the server dedups by location.
-                    sig = (it["cls"], it["name"], f"{it['col']}|{it['row']}")
-                    if sig not in self._seen_buildings:
-                        self._seen_buildings.add(sig)
-                        pending_reports.append(it)
-                conn.commit()
+            # Runs on every page load: close the connection explicitly instead
+            # of leaving it to garbage collection (``with conn`` only commits).
+            conn = sqlite3.connect(DB_PATH)
+            try:
+                with conn:
+                    cur = conn.cursor()
+                    for it in items:
+                        # Idempotent local add/update (re-adds a manually deleted row).
+                        if self._upsert_building(cur, it["cls"], it["name"], it["col"], it["row"]):
+                            map_data_changed = True
+                        # Report each building once per session so the shared files
+                        # gain anything they lack; the server dedups by location.
+                        sig = (it["cls"], it["name"], f"{it['col']}|{it['row']}")
+                        if sig not in self._seen_buildings:
+                            self._seen_buildings.add(sig)
+                            pending_reports.append(it)
+            finally:
+                conn.close()
             logging.debug(f"Auto-learned {len(items)} building(s) from page.")
         except Exception as e:
             logging.warning(f"Auto-learn DB step failed: {e}")
@@ -7065,9 +7008,9 @@ class RBCCommunityMap(QMainWindow):
                 settled = self._credit_save_seq == self._credit_applied_seq
                 held_off = self._credit_opt_out_held
                 credit = name if enabled and settled and not held_off and (enabled, name) == built_choice else ""
-                body = payload
-                if credit:
-                    body = {"reports": [{**r, "credit": credit} for r in payload["reports"]]}
+                # A fresh body per send, so nothing shares the batched payload.
+                body = {"reports": [{**r, "credit": credit} if credit else dict(r)
+                                    for r in payload["reports"]]}
                 try:
                     resp = requests.post(REPORT_LOCATION_URL, json=body, timeout=REPORT_TIMEOUT)
                     logging.debug(
@@ -7104,7 +7047,7 @@ class RBCCommunityMap(QMainWindow):
         )
 
         block_size = self.minimap_size // self.zoom_level
-        font_size = max(8, block_size // 4)  # Dynamically adjust font size, with a minimum of 5
+        font_size = max(8, block_size // 4)  # Dynamically adjust font size, with a minimum of 8
         border_size = 1  # Size of the border around each cell
 
         font = painter.font()
@@ -7115,28 +7058,6 @@ class RBCCommunityMap(QMainWindow):
 
         logging.debug(f"Drawing minimap with column_start={self.column_start}, row_start={self.row_start}, "f"zoom_level={self.zoom_level}, block_size={block_size}")
 
-        if self.selected_route_path and len(self.selected_route_path) >= 2:
-            color = PySide6.QtGui.QColor("green") if self.selected_route_label == "Direct Route" else PySide6.QtGui.QColor(170, 0, 170)
-            pen = PySide6.QtGui.QPen(color, 2)
-            painter.setPen(pen)
-
-            for i in range(len(self.selected_route_path) - 1):
-                x1, y1 = self.selected_route_path[i]
-                x2, y2 = self.selected_route_path[i + 1]
-
-                # Convert map coordinates to screen positions
-                col1 = x1 - self.column_start
-                row1 = y1 - self.row_start
-                col2 = x2 - self.column_start
-                row2 = y2 - self.row_start
-
-                tile_size = self.zoom_level  # size in pixels
-                cx1 = col1 * tile_size + tile_size // 2
-                cy1 = row1 * tile_size + tile_size // 2
-                cx2 = col2 * tile_size + tile_size // 2
-                cy2 = row2 * tile_size + tile_size // 2
-
-                painter.drawLine(cx1, cy1, cx2, cy2)
 
         icon_for_style = {
             "bank": "bank", "tavern": "tavern", "transit": "transit",

@@ -77,6 +77,28 @@ def _make_db(conn) -> None:
     conn.commit()
 
 
+CLOSED = []  # connections the learner closed
+
+
+class _KeepOpen:
+    """The test's shared in-memory connection; records close() instead of closing."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def __enter__(self):
+        return self._conn.__enter__()
+
+    def __exit__(self, *exc):
+        return self._conn.__exit__(*exc)
+
+    def close(self):
+        CLOSED.append(self)
+
+
 def _learner_app(conn, refresh_error=None):
     namespace = _load_methods({
         "_building_display_name",
@@ -87,7 +109,7 @@ def _learner_app(conn, refresh_error=None):
         "learn_buildings_from_html",
         "normalize_building_name",
     })
-    namespace["sqlite3"] = SimpleNamespace(Cursor=sqlite3.Cursor, connect=lambda _path: conn)
+    namespace["sqlite3"] = SimpleNamespace(Cursor=sqlite3.Cursor, connect=lambda _path: _KeepOpen(conn))
     namespace["DB_PATH"] = ":memory:"
     reports = []
     refreshes = []
@@ -134,6 +156,7 @@ def learned_shop_refreshes_once_and_reports_once() -> None:
         assert len(reports) == 1
         assert len(refreshes) == 1
         assert conn.execute('SELECT "Column", Row FROM shops').fetchone() == ("Vexation", "16th")
+        assert CLOSED, "the learner closes its connection after each page"
 
         app.learn_buildings_from_html(_shop_html())
         assert len(reports) == 1, "repeat sightings must not be reported"
