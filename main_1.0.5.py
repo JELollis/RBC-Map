@@ -8997,7 +8997,15 @@ class RBCCommunityMap(QMainWindow):
         if saved or (seq and seq != self._credit_save_seq):
             return  # saved, or a later Save replaced this one
         if wanted_enabled and self._credit_opt_out_held:
+            marker = self._report_credit_off_marker()
             message = "Could not save the credit setting, so credit stays off."
+            if not (marker and os.path.exists(marker)):
+                # The earlier opt-out never reached the database or the marker.
+                message += (
+                    " Turning credit off couldn't be recorded either, so it may "
+                    "turn back on after a restart; check Settings → Credit My "
+                    "Reports after restarting."
+                )
         elif wanted_enabled:
             message = "Could not save the credit setting, so it was not changed."
         else:

@@ -334,7 +334,12 @@ def check_saves_apply_in_order_and_opt_out_is_durable() -> None:
         warn = ns["QMessageBox"].warning
         warn.reset_mock()
         window._on_report_credit_saved(False, True, window._credit_save_seq)
-        assert "stays off" in warn.call_args[0][2]
+        assert "stays off" in warn.call_args[0][2] and "restart" not in warn.call_args[0][2]
+        marker.unlink()  # CodeRabbit: the opt-out was never recorded anywhere
+        warn.reset_mock()
+        window._on_report_credit_saved(False, True, window._credit_save_seq)
+        assert "after a restart" in warn.call_args[0][2]
+        window._write_report_credit_off_marker()
         warn.reset_mock()
         window._on_report_credit_saved(False, False, window._credit_save_seq - 1)
         warn.assert_not_called()  # a superseded failure says nothing
