@@ -3618,6 +3618,7 @@ class RBCCommunityMap(QMainWindow):
         self._credit_save_thread = None
         self._credit_save_seq = 0  # last credit save the user asked for
         self._credit_applied_seq = 0  # last credit save that finished
+        self._credit_saved_seq = 0  # last credit save that reached the database
         self._credit_pending_choice = (False, "")  # what that last Save asked for
         # Guards the save sequence together with the opt-out marker, so an
         # older save can't remove a marker a newer opt-out just wrote.
@@ -8985,13 +8986,15 @@ class RBCCommunityMap(QMainWindow):
             with self._credit_save_lock:
                 if seq != self._credit_save_seq:
                     # A later Save replaced this one. An opt-out is still
-                    # written while no later save has finished, so the database
-                    # holds it even if that later save fails.
-                    if not (enabled and clean_name) and self._credit_applied_seq < seq:
+                    # written unless a later save already reached the database,
+                    # so it holds even if that later save fails.
+                    if not (enabled and clean_name) and self._credit_saved_seq < seq:
                         self._save_report_credit_locked(False, name, seq)
                     return
                 saved = self._save_report_credit_locked(enabled, name, seq)
                 self._credit_applied_seq = seq
+                if saved:
+                    self._credit_saved_seq = seq
             self.report_credit_saved.emit(saved, bool(enabled), seq)
 
         self._credit_save_thread = threading.Thread(target=_run, name="report-credit-save", daemon=False)

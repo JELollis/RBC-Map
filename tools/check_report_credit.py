@@ -92,6 +92,7 @@ def _window(namespace: dict, conn: sqlite3.Connection):
     window._credit_save_lock = threading.Lock()
     window._credit_save_seq = 0
     window._credit_applied_seq = 0
+    window._credit_saved_seq = 0
     window._credit_marker_lock = threading.Lock()
     window._credit_opt_out_held = False
     window._credit_pending_choice = (False, "")
@@ -363,6 +364,21 @@ def check_saves_apply_in_order_and_opt_out_is_durable() -> None:
         if marker.exists():
             marker.unlink()
         assert window._load_report_credit()[0] is False, "off at restart from the database alone"
+        assert window.save_report_credit(True, "Main A")
+
+        # Codex on #69: same, but the failing opt-in runs first.
+        window._start_report_credit_save(False, "Main A")
+        window._start_report_credit_save(True, "Main B")
+        marker.unlink()
+        older, newer = ns["queued"].pop(0), ns["queued"].pop(0)
+        ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
+                                        Error=sqlite3.Error)
+        newer()
+        ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+        older()
+        if marker.exists():
+            marker.unlink()
+        assert window._load_report_credit()[0] is False, "the opt-out still reaches the database"
         assert window.save_report_credit(True, "Main A")
 
         # Devin on #69: no credit while a save is pending, and a reopened
