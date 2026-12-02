@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Filename: main_1.0.5
+# Filename: main_1.0.6
 
 """
 ======================
@@ -22,18 +22,18 @@ limitations under the License.
 
 
 =================================
-RBC City Map Application (v1.0.5)
+RBC City Map Application (v1.0.6)
 =================================
 
 This application provides an interactive mapping and character management tool
 for the browser-based vampire RPG **Vampires! The Dark Alleyway**, set in the
 fictional RavenBlack City.
 
-Version 1.0.5 continues the 1.0.0 launch-time API sync and hardens update
-failure reporting and building-payload handling.
-While still packaged as a single file, it redacts credentials from logs, adds
-request timeouts to the manual data update, fixes two latent bugs, and
-consolidates the location-update flow into a single shared code path.
+Version 1.0.6 moves the optional reporter credit into the dialog where you
+agree to share discovered locations: it is its own checkbox, so agreeing to
+share never turns it on, and people who already share are asked once more so
+they see the new option. A credit opt-out is stored before sharing turns on,
+so it survives a restart even when the settings database cannot be written.
 
 Map Coordinate Convention:
 --------------------------
@@ -65,6 +65,18 @@ Key Features:
 - **Damage Calculator**: Plan combat attacks and calculate required weapon damage.
 - **Shopping List Tool**: Calculate item costs and charisma-discounted totals.
 - **Power Reference Dialog**: Browse powers and set guild destinations for training.
+
+Updated in v1.0.6:
+-------------------
+- Reporter credit is chosen in the reporting consent dialog, and nothing is
+  credited unless that box is ticked.
+- The sharing terms are version 3, so existing sharers are asked once more.
+- A credit opt-out is written before sharing turns on and cannot be undone by
+  a save that was already in flight; if it cannot be stored anywhere, sharing
+  stays off with a warning.
+- Fixed: a rename that failed while the dialog was open no longer resumes
+  sharing with the older name, and unchecked credit no longer stores the
+  suggested character.
 
 Updated in v1.0.5:
 -------------------
@@ -190,7 +202,7 @@ REQUIRED_DIRECTORIES = [
     SESSIONS_DIR,
 ]
 
-VERSION_NUMBER = "1.0.5"
+VERSION_NUMBER = "1.0.6"
 
 # Default timeout (seconds) for outbound HTTP calls made on the UI thread.
 HTTP_REQUEST_TIMEOUT = 10
