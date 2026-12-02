@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -129,6 +130,8 @@ def load_update_method():
         "QMessageBox": FakeMessageBox,
         "DB_PATH": None,
         "BUILDING_CLASS_MAP": building_map,
+        "MOVER_TABLES": ("shops", "guilds"),
+        "MAP_DATA_LOCK": threading.Lock(),
     }
     exec(compile(ast.Module(body=[methods[0]], type_ignores=[]), str(MAIN), "exec"), namespace)
     return namespace["update_database_with_json"], namespace
@@ -210,6 +213,7 @@ def load_transit_helpers():
         "logging": logging,
         "sqlite3": sqlite3,
         "BUILDING_CLASS_MAP": building_map,
+        "MOVER_TABLES": ("shops", "guilds"),
     }
     exec(compile(ast.Module(body=helper_nodes, type_ignores=[]), str(MAIN), "exec"), namespace)
     exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), namespace)
@@ -295,9 +299,9 @@ def make_database(path: Path) -> None:
         conn.executescript(
             """
             CREATE TABLE guilds (Name TEXT PRIMARY KEY, "Column" TEXT, "Row" TEXT,
-                                 next_update TEXT, last_scraped TEXT);
+                                 next_update TEXT, last_scraped TEXT, learned_at TEXT);
             CREATE TABLE shops (Name TEXT PRIMARY KEY, "Column" TEXT, "Row" TEXT,
-                                next_update TEXT, last_scraped TEXT);
+                                next_update TEXT, last_scraped TEXT, learned_at TEXT);
             CREATE TABLE shop_items (shop_name TEXT, item_name TEXT, base_price INTEGER,
                                      charisma_level_1 INTEGER, charisma_level_2 INTEGER, charisma_level_3 INTEGER);
             CREATE TABLE settings (setting_name TEXT PRIMARY KEY, setting_value TEXT);
@@ -370,6 +374,9 @@ def shops_remain_available_without_coordinates(root: Path) -> None:
         insert_initial_data=lambda _conn: None,
         seed_packaged_css_profiles=lambda _conn: None,
         GUILD_NAMES=(),
+        ensure_mover_learned_at=lambda _conn: None,
+        expire_moved_locations=lambda _conn, _now: False,
+        utc_now_text=lambda: "2026-01-01 00:00:00",
     )
     assert initialize(db)
     query = 'SELECT Name, "Column", Row FROM shops ORDER BY Name'

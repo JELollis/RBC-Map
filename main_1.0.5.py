@@ -244,6 +244,67 @@ GUILD_NAMES = tuple(
     for number in (1, 2, 3)
 )
 
+# Tables whose rows move on the bot's schedule (AUD-057).
+MOVER_TABLES = ("shops", "guilds")
+MOVE_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"  # UTC, as stored in next_update
+MOVE_EXPIRY_RECHECK_MS = 60_000  # longest wait between move-time checks
+# Guards the owed-reload flag and map-data generation together: the startup
+# sync updates them on a worker while the UI thread settles a reload.
+MAP_DATA_LOCK = Lock()
+
+
+def utc_now_text() -> str:
+    """Current UTC time in the stored move-time format (sorts chronologically)."""
+    return datetime.now(timezone.utc).strftime(MOVE_TIME_FORMAT)
+
+
+def ensure_mover_learned_at(conn: sqlite3.Connection) -> None:
+    """Add the learned_at column to existing shops/guilds tables."""
+    for table in MOVER_TABLES:
+        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if columns and "learned_at" not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN learned_at TIMESTAMP DEFAULT NULL")
+
+
+def table_move_time(conn: sqlite3.Connection, table: str) -> str | None:
+    """The table's move time from the last sync (every synced row shares it)."""
+    (move_at,) = conn.execute(f"SELECT MAX(next_update) FROM {table}").fetchone()
+    return str(move_at) if move_at else None
+
+
+def expire_moved_locations(conn: sqlite3.Connection, now: str) -> bool:
+    """Clear shop/guild locations once their move time has passed (AUD-057).
+
+    Every shop (or guild) moves at the time the bot reports, so after it any
+    location seen before then is stale. Each row is judged against its own
+    move time (``next_update``); a row found only in game has none and uses
+    the table's. Locations seen after the move (``learned_at``) are kept, and
+    Peacekeepers Missions never move.
+
+    Each table is cleared in one UPDATE, so a sync writing new rows (with a
+    later move time) at the same moment cannot have them cleared by a
+    deadline read earlier. Returns True if anything was cleared.
+    """
+    cleared = False
+    for table in MOVER_TABLES:
+        deadline = f"COALESCE(next_update, (SELECT MAX(next_update) FROM {table}))"
+        missions = " AND Name NOT LIKE 'Peacekeepers Mission%'" if table == "guilds" else ""
+        cur = conn.execute(
+            f"UPDATE {table} SET `Column` = 'NA', Row = 'NA' "
+            f"WHERE (`Column` <> 'NA' OR Row <> 'NA') AND {deadline} <= ? "
+            f"AND (learned_at IS NULL OR learned_at < {deadline}){missions}",
+            (now,),
+        )
+        cleared = cleared or cur.rowcount > 0
+    return cleared
+
+
+def next_move_time(conn: sqlite3.Connection, now: str) -> str | None:
+    """The soonest shop/guild move time still in the future, if known."""
+    upcoming = [m for m in (table_move_time(conn, t) for t in MOVER_TABLES) if m and m > now]
+    return min(upcoming) if upcoming else None
+
+
 # Standing on a guild: "You have come upon a hidden guild!<BR /><B>Allurists Guild 1</B>".
 HIDDEN_GUILD_RE = re.compile(
     r"come upon a hidden guild!\s*(?:<br\s*/?>\s*)*<b>(?P<name>[^<]{1,80})</b>",
@@ -1488,7 +1549,8 @@ def create_tables(conn: sqlite3.Connection) -> None:
             `Column` TEXT NOT NULL,
             Row TEXT NOT NULL,
             next_update TIMESTAMP DEFAULT NULL,
-            last_scraped TIMESTAMP DEFAULT NULL
+            last_scraped TIMESTAMP DEFAULT NULL,
+            learned_at TIMESTAMP DEFAULT NULL
         )""",
         """CREATE TABLE IF NOT EXISTS last_active_character (
             character_id INTEGER,
@@ -1540,7 +1602,8 @@ def create_tables(conn: sqlite3.Connection) -> None:
             `Column` TEXT NOT NULL,
             Row TEXT NOT NULL,
             next_update TIMESTAMP DEFAULT NULL,
-            last_scraped TIMESTAMP DEFAULT NULL
+            last_scraped TIMESTAMP DEFAULT NULL,
+            learned_at TIMESTAMP DEFAULT NULL
         )""",
         """CREATE TABLE IF NOT EXISTS taverns (
             ID INTEGER PRIMARY KEY,
@@ -2458,6 +2521,7 @@ def initialize_database(db_path: str = DB_PATH) -> bool:
             # Location indexes must be created after migration: rebuilding
             # shops/guilds drops any indexes created beforehand.
             ensure_location_indexes(conn)
+            ensure_mover_learned_at(conn)
             insert_initial_data(conn)                 # THEN populate defaults
             seed_packaged_css_profiles(conn)
             conn.execute(
@@ -2474,6 +2538,8 @@ def initialize_database(db_path: str = DB_PATH) -> bool:
                 "INSERT OR IGNORE INTO guilds (Name, `Column`, Row) VALUES (?, 'NA', 'NA')",
                 [(name,) for name in GUILD_NAMES],
             )
+            if expire_moved_locations(conn, utc_now_text()):
+                logging.info("Cleared shop/guild locations past their move time")
             logging.info(f"Database initialized successfully at {db_path}")
             return True
     except sqlite3.Error as e:
@@ -3360,6 +3426,11 @@ class RBCCommunityMap(QMainWindow):
 
         # Self-learning building cache
         self._seen_buildings: set[tuple[str, str, str]] = set()
+        # True while a map reload after a move-time clear or a sync is still owed.
+        self._move_expiry_refresh_owed = False
+        # Bumped by each sync around its commit; a reload that overlapped one
+        # may have read the old rows, so it leaves the reload owed.
+        self._map_data_generation = 0
 
         # Crowdsourced reporting prefs (populated by _init_reporting_prefs()).
         self.location_reporting_enabled = True
@@ -3380,7 +3451,9 @@ class RBCCommunityMap(QMainWindow):
         self._init_ui_components()
         self._finalize_setup()
 
-        # Kick off background map update AFTER UI is shown
+        # Clear anything that moved while the app was closed and arm the timer
+        # for the next move, then fetch fresh locations in the background.
+        self.expire_moved_locations_now()
         self._start_startup_update()
 
     # -----------------------
@@ -3591,15 +3664,102 @@ class RBCCommunityMap(QMainWindow):
         if hasattr(self, "_navigation_resize_timer"):
             self._navigation_resize_timer.start(75)
 
+    def expire_moved_locations_now(self) -> None:
+        """Clear locations past their move time, then time the next expiry."""
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                # Take the write lock before reading the clock: if a sync holds
+                # the database across a move time, the check must use the time
+                # after the wait, not before it.
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                now = utc_now_text()
+                cleared = expire_moved_locations(conn, now)
+                conn.commit()
+                upcoming = next_move_time(conn, now)
+        except sqlite3.Error as e:
+            # e.g. the database stayed locked. The clear may already have been
+            # committed, so the map reload is owed too; try again shortly
+            # rather than leaving the single-shot timer unarmed.
+            logging.warning(f"Move-time expiry skipped; retrying shortly: {e}")
+            self._move_expiry_refresh_owed = True
+            self._schedule_move_expiry(None, retry=True)
+            return
+        if cleared:
+            logging.info("Shops/guilds moved; cleared their old locations")
+        # Reload the map after a clear, or if an earlier reload failed, so the
+        # in-memory map (used by Power Reference) never keeps cleared spots.
+        # The reload stays owed until one actually succeeds.
+        if cleared or getattr(self, "_move_expiry_refresh_owed", False):
+            if not self._reload_owed_map():
+                logging.warning("Map still shows cleared locations; retrying the reload shortly")
+        self._schedule_move_expiry(upcoming, retry=getattr(self, "_move_expiry_refresh_owed", False))
+
+    def _reload_owed_map(self) -> bool:
+        """Reload the in-memory map; settle the owed reload only if it is current.
+
+        A sync on the startup worker may commit while this reads. It bumps
+        ``_map_data_generation`` before and after its commit, so a reload that
+        overlapped it (and may hold the old rows) leaves the reload owed for the
+        next pass. Returns whether the reload itself succeeded.
+        """
+        generation = getattr(self, "_map_data_generation", 0)
+        try:
+            reloaded = self.refresh_map_data_from_db() is not False
+        except Exception as e:
+            logging.warning(f"Map reload failed: {e}")
+            reloaded = False
+        # Compare and settle in one step, so a sync that commits and re-marks the
+        # reload in between can't have its newer debt erased.
+        with MAP_DATA_LOCK:
+            self._move_expiry_refresh_owed = not (
+                reloaded and getattr(self, "_map_data_generation", 0) == generation
+            )
+        return reloaded
+
+    def _schedule_move_expiry(self, upcoming: str | None, retry: bool = False) -> None:
+        """Fire expire_moved_locations_now just after the next move time.
+
+        ``retry`` re-checks after MOVE_EXPIRY_RECHECK_MS even without a known
+        move time, after a database error or a failed map reload.
+        """
+        timer = getattr(self, "_move_expiry_timer", None)
+        if timer is None:
+            timer = self._move_expiry_timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self.expire_moved_locations_now)
+        timer.stop()
+        delay_ms = None
+        if upcoming:
+            try:
+                move_at = datetime.strptime(upcoming, MOVE_TIME_FORMAT).replace(tzinfo=timezone.utc)
+                delay_ms = int((move_at - datetime.now(timezone.utc)).total_seconds() * 1000) + 1000
+            except ValueError:
+                logging.warning("Unreadable move time %r; expiry timer not set", upcoming)
+        if delay_ms is None and not retry:
+            return
+        # Qt timers count awake time only (a sleeping laptop pauses them), so
+        # re-check the wall clock at least every minute rather than waiting the
+        # whole interval; each check re-arms the timer. A retry waits at most a
+        # minute, or less if a move is due sooner.
+        wait = MOVE_EXPIRY_RECHECK_MS if delay_ms is None else min(delay_ms, MOVE_EXPIRY_RECHECK_MS)
+        timer.start(max(1000, wait))
+
     def _on_startup_update_finished(self, ok: bool, msg: str):
         # Refresh any UI that depends on DB state (no heavy work here)
         try:
             if hasattr(self, "refresh_all_dropdowns"):
                 self.refresh_all_dropdowns()
+        except Exception as e:
+            # A dropdown failure must not skip the map reload or the expiry re-arm.
+            logging.warning(f"Post-startup dropdown refresh error: {e}")
+        try:
             # Reload building/coordinate mappings so freshly written locations and
             # crowdsourced buildings appear without a restart (runs on UI thread).
             if ok:
-                self.refresh_map_data_from_db()
+                self._reload_owed_map()  # stays owed (and is retried) unless current
+            # The sync may carry a new move time; re-arm the expiry timer.
+            self.expire_moved_locations_now()
         except Exception as e:
             logging.warning(f"Post-startup refresh error: {e}")
         self._set_status(("✅ " if ok else "❌ ") + msg)
@@ -6458,17 +6618,28 @@ class RBCCommunityMap(QMainWindow):
 
     @staticmethod
     def _upsert_mover(cur: sqlite3.Cursor, table: str, name: str, col: str, row: str) -> str | None:
-        """Insert or move a shop/guild keyed by name; return "inserted", "updated" or None."""
+        """Insert or move a shop/guild keyed by name; return "inserted", "updated" or None.
+
+        Every sighting stamps ``learned_at`` so the location survives a sync
+        taken before it and expires at the next move time (AUD-057).
+        """
         singular = table[:-1]
+        seen_at = utc_now_text()
         cur.execute(f"SELECT `Column`, Row FROM {table} WHERE Name=?", (name,))
         row0 = cur.fetchone()
         if row0 is None:
-            cur.execute(f"INSERT INTO {table} (Name, `Column`, Row) VALUES (?, ?, ?)", (name, col, row))
+            cur.execute(
+                f"INSERT INTO {table} (Name, `Column`, Row, learned_at) VALUES (?, ?, ?, ?)",
+                (name, col, row, seen_at),
+            )
             logging.debug(f"Inserted {singular}: {name} @ {col} & {row}")
             return "inserted"
         existing_col, existing_row = row0
+        cur.execute(
+            f"UPDATE {table} SET `Column`=?, Row=?, learned_at=? WHERE Name=?",
+            (col, row, seen_at, name),
+        )
         if (existing_col, existing_row) != (col, row):
-            cur.execute(f"UPDATE {table} SET `Column`=?, Row=? WHERE Name=?", (col, row, name))
             logging.debug(f"Updated {singular} coords: {name} -> {col} & {row}")
             return "updated"
         return None
@@ -7918,7 +8089,8 @@ class RBCCommunityMap(QMainWindow):
             # Crowdsourced non-mover buildings are independent of the locations
             # cooldown, so always pull them; then refresh the map in one pass.
             self.fetch_and_merge_community_buildings(timeout=5)
-            self.refresh_map_data_from_db()
+            self._reload_owed_map()  # stays owed (and is retried) unless current
+            self.expire_moved_locations_now()  # re-arm for the new move time
             return True
 
         except requests.exceptions.RequestException as e:
@@ -7938,11 +8110,29 @@ class RBCCommunityMap(QMainWindow):
         try:
             with sqlite3.connect(DB_PATH) as conn:
                 cursor = conn.cursor()
+                # Take the write lock before reading in-game sightings, so a
+                # discovery saved by the UI thread can't land between that read
+                # and the reset below and be lost (AUD-057).
+                cursor.execute("BEGIN IMMEDIATE")
 
                 scrape_timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
                 guilds_next = data.get("guilds_next_update")
                 shops_next = data.get("shops_next_update")
                 server_last_updated = data.get("last_updated")
+
+                # Locations learned in game after this snapshot was scraped are
+                # newer than it; re-apply them after the reset below (AUD-057).
+                learned_after_snapshot = {}
+                if server_last_updated:
+                    cutoff = str(server_last_updated)[:19]
+                    # Both clocks record whole seconds. Prefer a local sighting
+                    # on a tie so a later observation in that second survives.
+                    for table in MOVER_TABLES:
+                        learned_after_snapshot[table] = cursor.execute(
+                            f"SELECT Name, `Column`, Row, learned_at FROM {table} "
+                            "WHERE learned_at >= ? AND `Column` <> 'NA' AND Row <> 'NA'",
+                            (cutoff,),
+                        ).fetchall()
 
                 # Clear old locations except Peacekeepers
                 cursor.execute("""
@@ -7978,6 +8168,22 @@ class RBCCommunityMap(QMainWindow):
                         VALUES (?, ?, ?, ?, ?)""",
                                    (name, col, row, shops_next, scrape_timestamp)
                                    )
+
+                for table, rows in learned_after_snapshot.items():
+                    next_time = guilds_next if table == "guilds" else shops_next
+                    for name, col, row, learned_at in rows:
+                        cursor.execute(
+                            f"UPDATE {table} SET `Column` = ?, Row = ?, learned_at = ? WHERE Name = ?",
+                            (col, row, learned_at, name),
+                        )
+                        if cursor.rowcount == 0:
+                            cursor.execute(
+                                f"INSERT INTO {table} (Name, `Column`, Row, next_update, last_scraped, learned_at) "
+                                "VALUES (?, ?, ?, ?, ?, ?)",
+                                (name, col, row, next_time, scrape_timestamp, learned_at),
+                            )
+                    if rows:
+                        logging.info("Kept %d %s location(s) learned after the snapshot", len(rows), table)
 
                 # All building locations, including curated POIs, are
                 # server-owned in 0.14.0. Reconcile the complete snapshot.
@@ -8039,7 +8245,20 @@ class RBCCommunityMap(QMainWindow):
                         (server_last_updated,),
                     )
 
+                # The in-memory map is behind the database from the moment this
+                # commits until a reload succeeds. Mark the reload owed before
+                # committing (this runs on a worker at startup), so a guild save
+                # at any point after the commit reloads first; a failed commit
+                # only costs one extra reload. Bump the generation on both sides
+                # of the commit so a reload that overlapped it, and may have read
+                # the old rows, can't settle the debt (AUD-057).
+                with MAP_DATA_LOCK:
+                    self._move_expiry_refresh_owed = True
+                    self._map_data_generation = getattr(self, "_map_data_generation", 0) + 1
                 conn.commit()
+                with MAP_DATA_LOCK:
+                    self._map_data_generation += 1
+                    self._move_expiry_refresh_owed = True
                 logging.info(f"Database updated with {len(data.get('guilds', {}))} guilds and {len(data.get('shops', {}))} shops.")
 
         except Exception as e:
@@ -8101,13 +8320,16 @@ class RBCCommunityMap(QMainWindow):
             logging.info("Merged %d crowdsourced building(s) from community data", inserted)
         return inserted
 
-    def refresh_map_data_from_db(self) -> None:
+    def refresh_map_data_from_db(self) -> bool:
         """Reload building/coordinate mappings from the DB and redraw the map.
 
         Run on the UI thread after an update writes new rows (locations and/or
         community buildings). Reuses :func:`load_data` in map-only mode so an
         in-session refresh does not read credentials or disturb the active
         character or destination.
+
+        Returns False if the database could not be read, in which case the
+        in-memory map still holds its previous data.
         """
         try:
             (
@@ -8130,12 +8352,13 @@ class RBCCommunityMap(QMainWindow):
             self.apply_minimap_colors_from_css(textures=False)
         except sqlite3.Error as e:
             logging.warning(f"Could not reload map data from DB: {e}")
-            return
+            return False
         try:
             if self.character_x is not None and self.character_y is not None:
                 self.update_minimap()
         except Exception as e:
             logging.debug(f"Minimap redraw after refresh skipped: {e}")
+        return True
 
     def get_locations_last_updated(self) -> str | None:
         """Return the server ``last_updated`` value stored at our last write.
@@ -10671,6 +10894,34 @@ class PowersDialog(QDialog):
         guild = self.set_destination_button.property("guild")
         col = self.set_destination_button.property("Column")
         row = self.set_destination_button.property("Row")
+
+        # A guild can move (or its location expire) while this window is open.
+        # Use the map's current location; missions never move.
+        if guild and not str(guild).startswith("Peacekeepers Mission"):
+            # Apply any move whose time has passed (the timer may not have fired
+            # yet, e.g. right after resume) and any owed map reload, so an
+            # expired square is never saved.
+            self.parent.expire_moved_locations_now()
+            if getattr(self.parent, "_move_expiry_refresh_owed", False):
+                    QMessageBox.warning(
+                        self,
+                        "Location Refresh Pending",
+                        "Guild locations could not be refreshed. Try again shortly.",
+                    )
+                    return
+            current = self.parent.guilds_coordinates.get(guild)
+            if current is None:
+                QMessageBox.warning(
+                    self,
+                    "Location Unknown",
+                    f"{guild} has moved and its new location isn't known yet. "
+                    "Try Update Data or check the guild list later.",
+                )
+                return
+            if tuple(current) != (col, row):
+                self._configure_destination_button(guild, *current)
+                col = self.set_destination_button.property("Column")
+                row = self.set_destination_button.property("Row")
 
         if not self.set_destination_button.isEnabled() or not guild or not self.parent.selected_character:
             QMessageBox.warning(
