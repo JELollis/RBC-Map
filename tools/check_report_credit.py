@@ -383,6 +383,19 @@ def check_reopened_dialog_shows_pending_choice() -> None:
     assert seen == {"name": "Main B", "on": True}, seen
     _send_all(ns)
 
+    # CodeRabbit on #69: after an opt-out and a failed opt-in, the dialog
+    # shows credit off, so pressing Save can't quietly turn it back on.
+    window._start_report_credit_save(False, "Main B")
+    window._start_report_credit_save(True, "Main C")
+    good_sqlite = ns["sqlite3"]
+    ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
+                                    Error=sqlite3.Error)
+    _send_all(ns)
+    ns["sqlite3"] = good_sqlite
+    assert window.report_credit_choice[0] is True and window._credit_opt_out_held
+    window.open_report_credit_dialog()
+    assert seen["on"] is False, seen
+
 
 def check_dialog_save_does_not_block_ui() -> None:
     """Devin: Save must not freeze the map while a report is mid-send."""

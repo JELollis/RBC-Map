@@ -8898,6 +8898,8 @@ class RBCCommunityMap(QMainWindow):
             saved_enabled, saved_name = self._credit_pending_choice
         else:
             saved_enabled, saved_name = self.report_credit_choice
+        if self._credit_opt_out_held:
+            saved_enabled = False  # an opt-out that hasn't been reversed by a saved opt-in
         enabled_box.setChecked(bool(saved_enabled))
         layout.addWidget(enabled_box)
 
