@@ -3560,7 +3560,7 @@ class RBCCommunityMap(QMainWindow):
 
     # (saved, wanted_enabled), emitted by the credit-save thread (see
     # _start_report_credit_save) and handled on the Qt thread.
-    report_credit_saved = Signal(bool, bool)
+    report_credit_saved = Signal(bool, bool, int)  # saved, wanted on, save number
 
     def __init__(self, splash=None):
         super().__init__()
@@ -3622,6 +3622,9 @@ class RBCCommunityMap(QMainWindow):
         # Guards the save sequence together with the opt-out marker, so an
         # older save can't remove a marker a newer opt-out just wrote.
         self._credit_marker_lock = threading.Lock()
+        # True from an opt-out Save until a later opt-in is saved: live reports
+        # stay uncredited even if that opt-out's own save was skipped or failed.
+        self._credit_opt_out_held = False
         self._reporting_pref_was_unset = False
 
         # -----------------------
@@ -7060,7 +7063,8 @@ class RBCCommunityMap(QMainWindow):
                 # While a credit save is pending (the user may just have
                 # opted out), reports go uncredited until it finishes.
                 settled = self._credit_save_seq == self._credit_applied_seq
-                credit = name if enabled and settled and (enabled, name) == built_choice else ""
+                held_off = self._credit_opt_out_held
+                credit = name if enabled and settled and not held_off and (enabled, name) == built_choice else ""
                 body = payload
                 if credit:
                     body = {"reports": [{**r, "credit": credit} for r in payload["reports"]]}
@@ -8852,13 +8856,16 @@ class RBCCommunityMap(QMainWindow):
         except sqlite3.Error as e:
             logging.error(f"Failed to save report credit: {e}")
             if not enabled:
+                self._credit_opt_out_held = True
                 self._set_report_credit_choice(False, self.report_credit_choice[1])
                 self._write_report_credit_off_marker()
             return False
         self._set_report_credit_choice(enabled, name)
         with self._credit_marker_lock:
             # A newer Save may have recorded an opt-out meanwhile; only the
-            # latest save may clear the marker.
+            # latest save may clear the marker or the held opt-out.
+            if seq is None or seq == self._credit_save_seq:
+                self._credit_opt_out_held = False
             if marker and (seq is None or seq == self._credit_save_seq):
                 try:
                     os.remove(marker)
@@ -8964,6 +8971,7 @@ class RBCCommunityMap(QMainWindow):
             self._credit_save_seq += 1  # from here, reports go uncredited until it applies
             seq = self._credit_save_seq
             if not (enabled and clean_name):
+                self._credit_opt_out_held = True
                 self._write_report_credit_off_marker()
         if not getattr(self, "_credit_save_connected", False):
             self.report_credit_saved.connect(
@@ -8977,16 +8985,18 @@ class RBCCommunityMap(QMainWindow):
                     return  # a later Save replaced this one
                 saved = self._save_report_credit_locked(enabled, name, seq)
                 self._credit_applied_seq = seq
-            self.report_credit_saved.emit(saved, bool(enabled))
+            self.report_credit_saved.emit(saved, bool(enabled), seq)
 
         self._credit_save_thread = threading.Thread(target=_run, name="report-credit-save", daemon=False)
         self._credit_save_thread.start()
 
-    def _on_report_credit_saved(self, saved: bool, wanted_enabled: bool) -> None:
+    def _on_report_credit_saved(self, saved: bool, wanted_enabled: bool, seq: int = 0) -> None:
         """Qt thread: tell the user when a credit choice couldn't be saved."""
-        if saved:
-            return
-        if wanted_enabled:
+        if saved or (seq and seq != self._credit_save_seq):
+            return  # saved, or a later Save replaced this one
+        if wanted_enabled and self._credit_opt_out_held:
+            message = "Could not save the credit setting, so credit stays off."
+        elif wanted_enabled:
             message = "Could not save the credit setting, so it was not changed."
         else:
             message = (

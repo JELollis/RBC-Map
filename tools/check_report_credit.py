@@ -82,7 +82,7 @@ def _db() -> sqlite3.Connection:
 
 def _window(namespace: dict, conn: sqlite3.Connection):
     attrs = {name: namespace[name] for name in METHODS}
-    attrs["report_credit_saved"] = Signal(bool, bool)
+    attrs["report_credit_saved"] = Signal(bool, bool, int)
     window = type("Window", (QDialog,), attrs)()
     window.location_reporting_enabled = True
     window.client_id = "client"
@@ -93,6 +93,7 @@ def _window(namespace: dict, conn: sqlite3.Connection):
     window._credit_save_seq = 0
     window._credit_applied_seq = 0
     window._credit_marker_lock = threading.Lock()
+    window._credit_opt_out_held = False
     window._credit_pending_choice = (False, "")
     window.report_credit_choice = window._load_report_credit()
     return window
@@ -315,6 +316,32 @@ def check_saves_apply_in_order_and_opt_out_is_durable() -> None:
         assert window._load_report_credit()[0] is False
         _send_all(ns)
         assert window.report_credit_choice == (False, "Main Vamp") and not marker.exists()
+
+        # CodeRabbit on #69: opt out, then an opt-in whose save fails; the
+        # skipped opt-out must still keep live reports uncredited.
+        window.save_report_credit(True, "Main A")
+        window._start_report_credit_save(False, "Main A")
+        window._start_report_credit_save(True, "Main B")
+        ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
+                                        Error=sqlite3.Error)
+        _send_all(ns)
+        ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+        report = [{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}]
+        window._flush_reports(report)
+        _send_all(ns)
+        assert "credit" not in ns["posts"][-1]["reports"][0], "the opt-out holds for live reports"
+        assert marker.exists() and window._load_report_credit()[0] is False
+        warn = ns["QMessageBox"].warning
+        warn.reset_mock()
+        window._on_report_credit_saved(False, True, window._credit_save_seq)
+        assert "stays off" in warn.call_args[0][2]
+        warn.reset_mock()
+        window._on_report_credit_saved(False, False, window._credit_save_seq - 1)
+        warn.assert_not_called()  # a superseded failure says nothing
+        assert window.save_report_credit(True, "Main B")  # a saved opt-in lifts it
+        window._flush_reports(report)
+        _send_all(ns)
+        assert ns["posts"][-1]["reports"][0]["credit"] == "Main B"
 
         # Devin on #69: no credit while a save is pending, and a reopened
         # dialog shows the pending choice, not the old one.
