@@ -3558,6 +3558,10 @@ class RBCCommunityMap(QMainWindow):
     Main application class for the RBC Community Map.
     """
 
+    # (saved, wanted_enabled), emitted by the credit-save thread (see
+    # _start_report_credit_save) and handled on the Qt thread.
+    report_credit_saved = Signal(bool, bool, int)  # saved, wanted on, save number
+
     def __init__(self, splash=None):
         super().__init__()
 
@@ -3609,6 +3613,19 @@ class RBCCommunityMap(QMainWindow):
         # a credit save while it replaces the choice: once a save returns, no
         # later POST carries the old choice (CWE-367).
         self._report_send_lock = threading.Lock()
+        # Serializes credit saves, which run off the Qt thread.
+        self._credit_save_lock = threading.Lock()
+        self._credit_save_thread = None
+        self._credit_save_seq = 0  # last credit save the user asked for
+        self._credit_applied_seq = 0  # last credit save that finished
+        self._credit_saved_seq = 0  # last credit save that reached the database
+        self._credit_pending_choice = (False, "")  # what that last Save asked for
+        # Guards the save sequence together with the opt-out marker, so an
+        # older save can't remove a marker a newer opt-out just wrote.
+        self._credit_marker_lock = threading.Lock()
+        # True from an opt-out Save until a later opt-in is saved: live reports
+        # stay uncredited even if that opt-out's own save was skipped or failed.
+        self._credit_opt_out_held = False
         self._reporting_pref_was_unset = False
 
         # -----------------------
@@ -7044,7 +7061,11 @@ class RBCCommunityMap(QMainWindow):
                 if not self.location_reporting_enabled:
                     return
                 enabled, name = self.report_credit_choice
-                credit = name if enabled and (enabled, name) == built_choice else ""
+                # While a credit save is pending (the user may just have
+                # opted out), reports go uncredited until it finishes.
+                settled = self._credit_save_seq == self._credit_applied_seq
+                held_off = self._credit_opt_out_held
+                credit = name if enabled and settled and not held_off and (enabled, name) == built_choice else ""
                 body = payload
                 if credit:
                     body = {"reports": [{**r, "credit": credit} for r in payload["reports"]]}
@@ -8786,6 +8807,19 @@ class RBCCommunityMap(QMainWindow):
             return None
         return os.path.join(os.path.dirname(str(DB_PATH)), "report_credit_off")
 
+    def _write_report_credit_off_marker(self) -> bool:
+        """Record a credit opt-out outside the database; return True on success."""
+        marker = self._report_credit_off_marker()
+        try:
+            if not marker:
+                raise OSError("no data folder")
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write("Credit My Reports was turned off.\n")
+        except OSError as e:
+            logging.error(f"Failed to record the credit opt-out: {e}")
+            return False
+        return True
+
     def _set_report_credit_choice(self, enabled: bool, name: str) -> None:
         # Waits (at most REPORT_TIMEOUT) for a report already being sent, so
         # when this returns no later request uses the old choice.
@@ -8803,6 +8837,10 @@ class RBCCommunityMap(QMainWindow):
         file beside the database, which keeps credit off at startup until a
         later save succeeds. A failed opt-in or rename changes nothing.
         """
+        with self._credit_save_lock:
+            return self._save_report_credit_locked(enabled, name)
+
+    def _save_report_credit_locked(self, enabled: bool, name: str, seq: int | None = None) -> bool:
         name = clean_report_credit(name)
         enabled = bool(enabled and name)
         marker = self._report_credit_off_marker()
@@ -8819,23 +8857,23 @@ class RBCCommunityMap(QMainWindow):
         except sqlite3.Error as e:
             logging.error(f"Failed to save report credit: {e}")
             if not enabled:
+                self._credit_opt_out_held = True
                 self._set_report_credit_choice(False, self.report_credit_choice[1])
-                try:
-                    if not marker:
-                        raise OSError("no data folder")
-                    with open(marker, "w", encoding="utf-8") as f:
-                        f.write("Credit My Reports was turned off.\n")
-                except OSError as marker_error:
-                    logging.error(f"Failed to record the credit opt-out: {marker_error}")
+                self._write_report_credit_off_marker()
             return False
         self._set_report_credit_choice(enabled, name)
-        if marker:
-            try:
-                os.remove(marker)
-            except FileNotFoundError:
-                pass
-            except OSError as e:
-                logging.warning(f"Could not remove the credit opt-out marker: {e}")
+        with self._credit_marker_lock:
+            # A newer Save may have recorded an opt-out meanwhile; only the
+            # latest save may clear the marker or the held opt-out.
+            if seq is None or seq == self._credit_save_seq:
+                self._credit_opt_out_held = False
+            if marker and (seq is None or seq == self._credit_save_seq):
+                try:
+                    os.remove(marker)
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    logging.warning(f"Could not remove the credit opt-out marker: {e}")
         # The name stays out of the log: users attach logs to public issues.
         logging.info("Report credit %s", "on" if enabled else "off")
         return True
@@ -8856,7 +8894,13 @@ class RBCCommunityMap(QMainWindow):
         layout.addWidget(explanation)
 
         enabled_box = QCheckBox("Credit the locations I share to this character:")
-        saved_enabled, saved_name = self.report_credit_choice
+        # A Save still waiting to apply is what the user last chose.
+        if self._credit_save_seq != self._credit_applied_seq:
+            saved_enabled, saved_name = self._credit_pending_choice
+        else:
+            saved_enabled, saved_name = self.report_credit_choice
+            if self._credit_opt_out_held:
+                saved_enabled = False  # an opt-out no saved opt-in has reversed
         enabled_box.setChecked(bool(saved_enabled))
         layout.addWidget(enabled_box)
 
@@ -8908,16 +8952,77 @@ class RBCCommunityMap(QMainWindow):
 
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        if not self.save_report_credit(enabled_box.isChecked(), name_box.currentText()):
-            if enabled_box.isChecked():
-                message = "Could not save the credit setting, so it was not changed."
-            else:
-                message = (
-                    "Credit is off now, but the setting couldn't be saved to the "
-                    "database. It stays off after a restart unless that couldn't be "
-                    "recorded either; check Settings → Credit My Reports after restarting."
+        self._start_report_credit_save(enabled_box.isChecked(), name_box.currentText())
+
+    def _start_report_credit_save(self, enabled: bool, name: str) -> None:
+        """Save the credit choice on a worker thread.
+
+        The save waits for any report already being sent (see
+        :meth:`_set_report_credit_choice`), which can take as long as that
+        request, so it must not run on the Qt thread. The result comes back
+        through :attr:`report_credit_saved`.
+
+        Saves apply in the order the user made them: each gets a sequence
+        number here, and a worker whose save was superseded skips it. An
+        opt-out is recorded in the marker file before the worker starts, so
+        it survives the app closing (or being killed) mid-save; the worker
+        thread is also non-daemon, so a normal exit waits for it.
+        """
+        clean_name = clean_report_credit(name)
+        self._credit_pending_choice = (bool(enabled and clean_name), clean_name)
+        with self._credit_marker_lock:
+            self._credit_save_seq += 1  # from here, reports go uncredited until it applies
+            seq = self._credit_save_seq
+            if not (enabled and clean_name):
+                self._credit_opt_out_held = True
+                self._write_report_credit_off_marker()
+        if not getattr(self, "_credit_save_connected", False):
+            self.report_credit_saved.connect(
+                self._on_report_credit_saved, Qt.ConnectionType.QueuedConnection
+            )
+            self._credit_save_connected = True
+
+        def _run() -> None:
+            with self._credit_save_lock:
+                if seq != self._credit_save_seq:
+                    # A later Save replaced this one. An opt-out is still
+                    # written unless a later save already reached the database,
+                    # so it holds even if that later save fails.
+                    if not (enabled and clean_name) and self._credit_saved_seq < seq:
+                        self._save_report_credit_locked(False, name, seq)
+                    return
+                saved = self._save_report_credit_locked(enabled, name, seq)
+                self._credit_applied_seq = seq
+                if saved:
+                    self._credit_saved_seq = seq
+            self.report_credit_saved.emit(saved, bool(enabled), seq)
+
+        self._credit_save_thread = threading.Thread(target=_run, name="report-credit-save", daemon=False)
+        self._credit_save_thread.start()
+
+    def _on_report_credit_saved(self, saved: bool, wanted_enabled: bool, seq: int = 0) -> None:
+        """Qt thread: tell the user when a credit choice couldn't be saved."""
+        if saved or (seq and seq != self._credit_save_seq):
+            return  # saved, or a later Save replaced this one
+        if wanted_enabled and self._credit_opt_out_held:
+            marker = self._report_credit_off_marker()
+            message = "Could not save the credit setting, so credit stays off."
+            if not (marker and os.path.exists(marker)):
+                # The earlier opt-out never reached the database or the marker.
+                message += (
+                    " Turning credit off couldn't be recorded either, so it may "
+                    "turn back on after a restart; check Settings → Credit My "
+                    "Reports after restarting."
                 )
-            QMessageBox.warning(self, "Credit My Reports", message)
+        elif wanted_enabled:
+            message = "Could not save the credit setting, so it was not changed."
+        else:
+            message = (
+                "Credit is off now, but the setting couldn't be saved to the "
+                "database. It stays off after a restart unless that couldn't be "
+                "recorded either; check Settings → Credit My Reports after restarting."
+            )
+        QMessageBox.warning(self, "Credit My Reports", message)
 
     def _get_or_create_client_id(self) -> str:
         """Return this install's anonymous reporting id, creating one if needed.

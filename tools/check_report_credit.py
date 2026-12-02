@@ -12,12 +12,14 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import Qt, Signal  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QPushButton,
     QVBoxLayout,
@@ -33,7 +35,9 @@ MODULE_CONSTANTS = {
     "REPORT_CREDIT_MAX_LEN", "REPORT_CREDIT_EXPLANATION", "REPORTING_CONSENT_TEXT",
     "REPORT_LOCATION_URL", "REPORT_TIMEOUT",
 }
-METHODS = ("_load_report_credit", "save_report_credit", "_report_credit_off_marker", "_set_report_credit_choice", "open_report_credit_dialog", "_flush_reports")
+METHODS = ("_load_report_credit", "save_report_credit", "_save_report_credit_locked", "_report_credit_off_marker",
+           "_write_report_credit_off_marker",
+           "_set_report_credit_choice", "_start_report_credit_save", "_on_report_credit_saved", "open_report_credit_dialog", "_flush_reports")
 
 
 def _namespace(conn: sqlite3.Connection, dialog_cls=QDialog) -> dict:
@@ -61,7 +65,7 @@ def _namespace(conn: sqlite3.Connection, dialog_cls=QDialog) -> dict:
             RequestException=Exception,
         ),
         "threading": SimpleNamespace(Thread=_thread, Lock=threading.Lock),
-        "QDialog": dialog_cls, "QVBoxLayout": QVBoxLayout, "QHBoxLayout": QHBoxLayout,
+        "Qt": Qt, "QDialog": dialog_cls, "QVBoxLayout": QVBoxLayout, "QHBoxLayout": QHBoxLayout,
         "QLabel": QLabel, "QCheckBox": QCheckBox, "QComboBox": QComboBox,
         "QPushButton": QPushButton, "QMessageBox": Mock(),
         "posts": posts, "queued": queued,
@@ -77,12 +81,21 @@ def _db() -> sqlite3.Connection:
 
 
 def _window(namespace: dict, conn: sqlite3.Connection):
-    window = type("Window", (QDialog,), {name: namespace[name] for name in METHODS})()
+    attrs = {name: namespace[name] for name in METHODS}
+    attrs["report_credit_saved"] = Signal(bool, bool, int)
+    window = type("Window", (QDialog,), attrs)()
     window.location_reporting_enabled = True
     window.client_id = "client"
     window.characters = [{"name": "Thrall One"}, {"name": "Main Vamp"}, {"name": "Thrall One"}]
     window.selected_character = {"name": "Thrall One"}
     window._report_send_lock = threading.Lock()
+    window._credit_save_lock = threading.Lock()
+    window._credit_save_seq = 0
+    window._credit_applied_seq = 0
+    window._credit_saved_seq = 0
+    window._credit_marker_lock = threading.Lock()
+    window._credit_opt_out_held = False
+    window._credit_pending_choice = (False, "")
     window.report_credit_choice = window._load_report_credit()
     return window
 
@@ -263,6 +276,203 @@ def check_failed_opt_out_still_stops_credit() -> None:
         assert not marker.exists() and window._load_report_credit() == (True, "Main Vamp")
 
 
+def check_saves_apply_in_order_and_opt_out_is_durable() -> None:
+    """Codex on #69: overlapping saves keep the user's order, and an opt-out
+    is on disk before its worker runs, so closing the app can't lose it."""
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        conn = _db()
+        ns = _namespace(conn)
+        ns["DB_PATH"] = Path(tmp) / "rbc_map_data.db"
+        window = _window(ns, conn)
+        marker = Path(tmp) / "report_credit_off"
+
+        window._start_report_credit_save(True, "Main Vamp")   # earlier: opt in
+        window._start_report_credit_save(False, "Main Vamp")  # later: opt out
+        assert marker.exists(), "the opt-out is recorded before any worker runs"
+        later, earlier = ns["queued"].pop(), ns["queued"].pop()
+        later()
+        assert window.report_credit_choice == (False, "Main Vamp") and not marker.exists()
+        earlier()  # the superseded opt-in arrives last and must be skipped
+        assert window.report_credit_choice == (False, "Main Vamp")
+        assert _settings(conn)["report_credit_enabled"] in (0, "0")
+
+        # Codex on #69: an older save already past its sequence check must not
+        # clear the marker a newer opt-out wrote.
+        window._start_report_credit_save(True, "Main Vamp")
+        older = ns["queued"].pop()
+        real_set = window._set_report_credit_choice
+
+        def opt_out_meanwhile(enabled, name):
+            real_set(enabled, name)
+            if not ns["queued"]:
+                window._start_report_credit_save(False, "Main Vamp")
+
+        window._set_report_credit_choice = opt_out_meanwhile
+        older()
+        window._set_report_credit_choice = real_set
+        assert marker.exists(), "the newer opt-out's marker survives the older save"
+        assert window._load_report_credit()[0] is False
+        _send_all(ns)
+        assert window.report_credit_choice == (False, "Main Vamp") and not marker.exists()
+
+        # CodeRabbit on #69: opt out, then an opt-in whose save fails; the
+        # skipped opt-out must still keep live reports uncredited.
+        window.save_report_credit(True, "Main A")
+        window._start_report_credit_save(False, "Main A")
+        window._start_report_credit_save(True, "Main B")
+        ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
+                                        Error=sqlite3.Error)
+        _send_all(ns)
+        ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+        report = [{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}]
+        window._flush_reports(report)
+        _send_all(ns)
+        assert "credit" not in ns["posts"][-1]["reports"][0], "the opt-out holds for live reports"
+        assert marker.exists() and window._load_report_credit()[0] is False
+        warn = ns["QMessageBox"].warning
+        warn.reset_mock()
+        window._on_report_credit_saved(False, True, window._credit_save_seq)
+        assert "stays off" in warn.call_args[0][2] and "restart" not in warn.call_args[0][2]
+        marker.unlink()  # CodeRabbit: the opt-out was never recorded anywhere
+        warn.reset_mock()
+        window._on_report_credit_saved(False, True, window._credit_save_seq)
+        assert "after a restart" in warn.call_args[0][2]
+        window._write_report_credit_off_marker()
+        warn.reset_mock()
+        window._on_report_credit_saved(False, False, window._credit_save_seq - 1)
+        warn.assert_not_called()  # a superseded failure says nothing
+        assert window.save_report_credit(True, "Main B")  # a saved opt-in lifts it
+        window._flush_reports(report)
+        _send_all(ns)
+        assert ns["posts"][-1]["reports"][0]["credit"] == "Main B"
+
+        # CodeRabbit on #69: a superseded opt-out still reaches the database,
+        # so a later failed opt-in can't leave the old opt-in saved.
+        window.save_report_credit(True, "Main A")
+        window._start_report_credit_save(False, "Main A")
+        window._start_report_credit_save(True, "Main B")
+        marker.unlink()  # as if the opt-out marker couldn't be written
+        ns["queued"].pop(0)()  # the superseded opt-out
+        assert _settings(conn)["report_credit_enabled"] in (0, "0")
+        ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
+                                        Error=sqlite3.Error)
+        ns["queued"].pop(0)()  # the opt-in fails
+        ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+        if marker.exists():
+            marker.unlink()
+        assert window._load_report_credit()[0] is False, "off at restart from the database alone"
+        assert window.save_report_credit(True, "Main A")
+
+        # Codex on #69: same, but the failing opt-in runs first.
+        window._start_report_credit_save(False, "Main A")
+        window._start_report_credit_save(True, "Main B")
+        marker.unlink()
+        older, newer = ns["queued"].pop(0), ns["queued"].pop(0)
+        ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
+                                        Error=sqlite3.Error)
+        newer()
+        ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+        older()
+        if marker.exists():
+            marker.unlink()
+        assert window._load_report_credit()[0] is False, "the opt-out still reaches the database"
+        assert window.save_report_credit(True, "Main A")
+
+        # Devin on #69: no credit while a save is pending, and a reopened
+        # dialog shows the pending choice, not the old one.
+        window.save_report_credit(True, "Main A")
+        window._start_report_credit_save(True, "Main B")
+        report = [{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}]
+        window._flush_reports(report)
+        ns["queued"].pop()()  # the report sends before the save applies
+        assert "credit" not in ns["posts"][-1]["reports"][0], "no credit while a save is pending"
+        assert window._credit_pending_choice == (True, "Main B")
+        ns["queued"].pop()()  # the rename applies
+        window._flush_reports(report)
+        _send_all(ns)
+        assert ns["posts"][-1]["reports"][0]["credit"] == "Main B"
+
+        # Closed mid-save: the worker never runs, but the opt-out holds at restart.
+        window.save_report_credit(True, "Main Vamp")
+        window._start_report_credit_save(False, "Main Vamp")
+        ns["queued"].clear()
+        assert window._load_report_credit() == (False, "Main Vamp")
+
+
+def check_reopened_dialog_shows_pending_choice() -> None:
+    """Devin on #69: reopening during a pending rename starts from the new name."""
+    conn = _db()
+    seen = {}
+
+    class Peek(QDialog):
+        def exec(self):
+            seen["name"] = self.findChild(QComboBox).currentText()
+            seen["on"] = self.findChild(QCheckBox).isChecked()
+            return QDialog.DialogCode.Rejected
+
+    ns = _namespace(conn, Peek)
+    window = _window(ns, conn)
+    window.save_report_credit(True, "Main A")
+    window._start_report_credit_save(True, "Main B")  # still pending
+    window.open_report_credit_dialog()
+    assert seen == {"name": "Main B", "on": True}, seen
+    _send_all(ns)
+
+    # CodeRabbit on #69: after an opt-out and a failed opt-in, the dialog
+    # shows credit off, so pressing Save can't quietly turn it back on.
+    window._start_report_credit_save(False, "Main B")
+    window._start_report_credit_save(True, "Main C")
+    good_sqlite = ns["sqlite3"]
+    ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
+                                    Error=sqlite3.Error)
+    _send_all(ns)
+    ns["sqlite3"] = good_sqlite
+    assert window._credit_opt_out_held
+    window.open_report_credit_dialog()
+    assert seen["on"] is False, seen
+
+    # Devin on #69: a pending opt-in after a held opt-out shows as on.
+    window._start_report_credit_save(True, "Main C")
+    window.open_report_credit_dialog()
+    assert seen == {"name": "Main C", "on": True}, seen
+    _send_all(ns)
+
+
+def check_dialog_save_does_not_block_ui() -> None:
+    """Devin: Save must not freeze the map while a report is mid-send."""
+    conn = _db()
+
+    class TurnOff(QDialog):
+        def exec(self):
+            self.findChild(QCheckBox).setChecked(False)
+            return QDialog.DialogCode.Accepted
+
+    ns = _namespace(conn, TurnOff)
+    ns["threading"] = threading  # real threads for this check
+    window = _window(ns, conn)
+    window.save_report_credit(True, "Main Vamp")
+    started, release = threading.Event(), threading.Event()
+
+    def slow_post(url, json, timeout):
+        started.set()
+        assert release.wait(5), "test timed out"
+        return SimpleNamespace(status_code=200)
+
+    ns["requests"].post = slow_post
+    window._flush_reports([{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}])
+    assert started.wait(5)
+    began = time.monotonic()
+    window.open_report_credit_dialog()  # Save while the report is in flight
+    assert time.monotonic() - began < 0.5, "Save returned to the event loop at once"
+    assert window._credit_save_thread.is_alive(), "the save waits off the Qt thread"
+    release.set()
+    window._credit_save_thread.join(5)
+    assert window.report_credit_choice == (False, "Main Vamp")
+
+
 def check_dialog() -> None:
     seen = {}
 
@@ -285,6 +495,10 @@ def check_dialog() -> None:
     ns = _namespace(conn, ScriptedDialog)
     window = _window(ns, conn)
     window.open_report_credit_dialog()
+    assert window.report_credit_choice == (False, ""), "the save runs off the Qt thread"
+    _send_all(ns)  # the queued credit-save thread
+    QApplication.processEvents()
+    ns["QMessageBox"].warning.assert_not_called()
     assert seen["items"] == ["Thrall One", "Main Vamp"], seen
     assert seen["initial"] == "Thrall One", "defaults to the active character"
     assert seen["name_enabled_when_off"] is False
@@ -311,6 +525,9 @@ def main() -> None:
     check_settings_read_at_send_time()
     check_save_waits_for_send_in_flight()
     check_failed_opt_out_still_stops_credit()
+    check_saves_apply_in_order_and_opt_out_is_durable()
+    check_reopened_dialog_shows_pending_choice()
+    check_dialog_save_does_not_block_ui()
     check_dialog()
     del app
     print("Report credit checks passed.")
