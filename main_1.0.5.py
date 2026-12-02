@@ -9009,6 +9009,26 @@ class RBCCommunityMap(QMainWindow):
             # memory (neither the database nor the marker took it) is retried.
             return
         self._start_report_credit_save(*wanted)
+        if not wanted[0] and not (marker and os.path.exists(marker)):
+            # The marker couldn't be written. Sharing is about to be saved as
+            # on, so store the opt-out now too: a crash before the worker's
+            # save must not restart with sharing on and the old credit on.
+            self._save_credit_off_now()
+
+    def _save_credit_off_now(self) -> None:
+        """Store only report_credit_enabled = 0; the worker saves the rest."""
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                conn.execute(
+                    """
+                    INSERT INTO settings (setting_name, setting_value)
+                    VALUES ('report_credit_enabled', 0)
+                    ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
+                    """
+                )
+                conn.commit()
+        except sqlite3.Error as e:
+            logging.error(f"Failed to save the credit opt-out: {e}")
 
     def _start_report_credit_save(self, enabled: bool, name: str) -> None:
         """Save the credit choice on a worker thread.

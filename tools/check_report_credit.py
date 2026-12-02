@@ -38,7 +38,7 @@ MODULE_CONSTANTS = {
 METHODS = ("_load_report_credit", "save_report_credit", "_save_report_credit_locked", "_finish_report_credit_save", "_report_credit_off_marker",
            "_write_report_credit_off_marker",
            "_set_report_credit_choice", "_start_report_credit_save", "_on_report_credit_saved", "_shown_report_credit", "_ask_reporting_consent",
-           "_apply_consent_credit", "_flush_reports")
+           "_apply_consent_credit", "_save_credit_off_now", "_flush_reports")
 
 
 def _namespace(conn: sqlite3.Connection, dialog_cls=QDialog) -> dict:
@@ -633,6 +633,28 @@ def check_consent_baseline_is_what_was_shown() -> None:
     assert _settings(conn)["report_credit_enabled"] in (0, "0")
 
 
+def check_consent_opt_out_saved_before_sharing() -> None:
+    """CodeRabbit on #71: with no marker on disk, an opt-out chosen in the
+    consent dialog reaches the database before sharing is turned on, even if
+    the worker's save never runs (the app is killed first)."""
+    conn = _db()
+
+    class UncheckCredit(QDialog):
+        def exec(self):
+            self.findChild(QCheckBox).setChecked(False)
+            return QDialog.DialogCode.Accepted
+
+    ns = _namespace(conn, UncheckCredit)
+    window = _window(ns, conn)
+    window.save_report_credit(True, "Main A")
+    window._write_report_credit_off_marker = lambda: False  # marker can't be written
+    _opt_in(window)
+    assert ns["queued"], "the full save still runs on the worker"
+    stored = _settings(conn)
+    assert stored["report_credit_enabled"] in (0, "0"), "opt-out stored before the worker runs"
+    assert stored["report_credit"] == "Main A", "the name is kept for next time"
+
+
 def check_dialog() -> None:
     seen = {}
 
@@ -708,6 +730,7 @@ def main() -> None:
     check_worker_exception_settles_save()
     check_dialog()
     check_consent_baseline_is_what_was_shown()
+    check_consent_opt_out_saved_before_sharing()
     check_consent_dialog_fits_short_screen()
     del app
     print("Report credit checks passed.")
