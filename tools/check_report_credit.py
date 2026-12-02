@@ -473,6 +473,48 @@ def check_dialog_save_does_not_block_ui() -> None:
     assert window.report_credit_choice == (False, "Main Vamp")
 
 
+def check_worker_exception_settles_save() -> None:
+    """AUD-073: an unexpected error in the save worker still settles the save,
+    warns the user and keeps the name out of the log, so later saves work."""
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    real_save = window._save_report_credit_locked
+
+    def boom(*_args, **_kwargs):
+        raise TypeError("Main Vamp")  # the message must not reach the log
+
+    window._save_report_credit_locked = boom
+    window._start_report_credit_save(True, "Main Vamp")
+    records = []
+    handler = logging.Handler()
+    handler.emit = records.append
+    logging.getLogger().addHandler(handler)
+    try:
+        _send_all(ns)
+    finally:
+        logging.getLogger().removeHandler(handler)
+    assert window._credit_applied_seq == window._credit_save_seq, "the failed save is settled"
+    assert window.report_credit_choice == (False, "")
+    assert records and all("Main Vamp" not in r.getMessage() for r in records), "name kept out of the log"
+    QApplication.processEvents()
+    ns["QMessageBox"].warning.assert_called_once()
+
+    # A superseded opt-out whose write raises is logged, not fatal.
+    window._start_report_credit_save(False, "Main Vamp")
+    window._start_report_credit_save(True, "Main Vamp")
+    window._save_report_credit_locked = real_save
+    superseded = ns["queued"].pop(0)
+    window._save_report_credit_locked = boom
+    superseded()
+    window._save_report_credit_locked = real_save
+    _send_all(ns)
+    assert window.report_credit_choice == (True, "Main Vamp"), "the next save credits again"
+    window._flush_reports([{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}])
+    _send_all(ns)
+    assert ns["posts"][-1]["reports"][0].get("credit") == "Main Vamp", ns["posts"][-1]
+
+
 def check_dialog() -> None:
     seen = {}
 
@@ -528,6 +570,7 @@ def main() -> None:
     check_saves_apply_in_order_and_opt_out_is_durable()
     check_reopened_dialog_shows_pending_choice()
     check_dialog_save_does_not_block_ui()
+    check_worker_exception_settles_save()
     check_dialog()
     del app
     print("Report credit checks passed.")

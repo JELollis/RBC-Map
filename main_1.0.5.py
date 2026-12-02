@@ -8989,9 +8989,20 @@ class RBCCommunityMap(QMainWindow):
                     # written unless a later save already reached the database,
                     # so it holds even if that later save fails.
                     if not (enabled and clean_name) and self._credit_saved_seq < seq:
-                        self._save_report_credit_locked(False, name, seq)
+                        try:
+                            self._save_report_credit_locked(False, name, seq)
+                        except Exception as e:  # the marker written above still holds
+                            logging.error("Report credit save failed: %s", type(e).__name__)
                     return
-                saved = self._save_report_credit_locked(enabled, name, seq)
+                try:
+                    saved = self._save_report_credit_locked(enabled, name, seq)
+                except Exception as e:
+                    # Anything besides a database error (handled inside) must
+                    # still settle this save and warn the user; otherwise
+                    # reports stay uncredited for the session (AUD-073). Only
+                    # the type is logged so the credited name stays out.
+                    logging.error("Report credit save failed: %s", type(e).__name__)
+                    saved = False
                 self._credit_applied_seq = seq
                 if saved:
                     self._credit_saved_seq = seq
