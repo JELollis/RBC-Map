@@ -1211,3 +1211,11 @@ were never released separately; their changes ship here as 1.0.5.
 - Location dropdowns sort alphabetically ignoring case, so lowercase names
   and newly learned locations appear in order. Street dropdowns keep their
   order: ABC streets as they appear on the map, numbered streets by number.
+- New opt-in reporter credit under Settings → "Credit My Reports…". When it
+  is on, the locations you share are credited to the character you choose:
+  one of your saved characters or a typed name, so a thrall that sits in a
+  bar collecting tips can credit your main. The name is sent as the report's
+  credit, which the update bot already stores and publishes with the
+  location. Credit is off by default and is sent only while Contribute
+  Discovered Locations is on. The sharing terms now say a character name is
+  included only with this option on.

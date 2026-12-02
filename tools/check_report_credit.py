@@ -1,0 +1,195 @@
+"""Regression checks for the opt-in reporter credit (Settings -> Credit My Reports).
+
+Reports carry a ``credit`` name only while the user opted in, the name is the
+one they chose (a saved character or a typed main), and it stays within the
+API's 64-character field limit.
+"""
+
+from __future__ import annotations
+
+import ast
+import logging
+import os
+import sqlite3
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication, QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QPushButton,
+    QVBoxLayout,
+)
+
+from entry_point import main_path  # noqa: E402
+
+
+MAIN = main_path()
+TREE = ast.parse(MAIN.read_text(encoding="utf-8"))
+MODULE_NAMES = {"clean_report_credit"}
+MODULE_CONSTANTS = {
+    "REPORT_CREDIT_MAX_LEN", "REPORT_CREDIT_EXPLANATION", "REPORTING_CONSENT_TEXT",
+    "REPORT_LOCATION_URL", "REPORT_TIMEOUT",
+}
+METHODS = ("_load_report_credit", "save_report_credit", "open_report_credit_dialog", "_flush_reports")
+
+
+def _namespace(conn: sqlite3.Connection, dialog_cls=QDialog) -> dict:
+    nodes = [n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name in MODULE_NAMES]
+    nodes += [
+        n for n in TREE.body
+        if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) and n.targets[0].id in MODULE_CONSTANTS
+    ]
+    assert len(nodes) == len(MODULE_NAMES) + len(MODULE_CONSTANTS), "report credit helpers missing"
+    cls = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == "RBCCommunityMap")
+    methods = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in METHODS]
+    assert len(methods) == len(METHODS), f"missing methods: {set(METHODS) - {m.name for m in methods}}"
+    posts = []
+
+    def _thread(target, **_kwargs):
+        return SimpleNamespace(start=target)
+
+    namespace = {
+        "logging": logging, "datetime": datetime, "timezone": timezone, "DB_PATH": None,
+        "VERSION_NUMBER": "test",
+        "sqlite3": SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error),
+        "requests": SimpleNamespace(
+            post=lambda url, json, timeout: posts.append(json) or SimpleNamespace(status_code=200),
+            RequestException=Exception,
+        ),
+        "threading": SimpleNamespace(Thread=_thread),
+        "QDialog": dialog_cls, "QVBoxLayout": QVBoxLayout, "QHBoxLayout": QHBoxLayout,
+        "QLabel": QLabel, "QCheckBox": QCheckBox, "QComboBox": QComboBox,
+        "QPushButton": QPushButton, "QMessageBox": Mock(),
+        "posts": posts,
+    }
+    exec(compile(ast.Module(body=nodes + methods, type_ignores=[]), str(MAIN), "exec"), namespace)
+    return namespace
+
+
+def _db() -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE settings (setting_name TEXT PRIMARY KEY, setting_value TEXT)")
+    return conn
+
+
+def _window(namespace: dict, conn: sqlite3.Connection):
+    window = type("Window", (QDialog,), {name: namespace[name] for name in METHODS})()
+    window.location_reporting_enabled = True
+    window.client_id = "client"
+    window.characters = [{"name": "Thrall One"}, {"name": "Main Vamp"}, {"name": "Thrall One"}]
+    window.selected_character = {"name": "Thrall One"}
+    window.report_credit_enabled, window.report_credit = window._load_report_credit()
+    return window
+
+
+def _settings(conn: sqlite3.Connection) -> dict:
+    return dict(conn.execute("SELECT setting_name, setting_value FROM settings").fetchall())
+
+
+def check_defaults_and_cleaning() -> None:
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    assert (window.report_credit_enabled, window.report_credit) == (False, ""), "credit must start off"
+
+    # A stored name alone is not an opt-in.
+    conn.execute("INSERT INTO settings VALUES ('report_credit', 'Main Vamp')")
+    assert window._load_report_credit() == (False, "Main Vamp")
+
+    clean = ns["clean_report_credit"]
+    assert clean("  Main   Vamp \n") == "Main Vamp"
+    assert clean(None) == "" and clean(5) == ""
+    assert len(clean("x" * 200)) == ns["REPORT_CREDIT_MAX_LEN"] == 64
+
+    consent = ns["REPORTING_CONSENT_TEXT"]
+    assert "Credit My Reports" in consent and "never includes your character" not in consent
+    assert "published" in ns["REPORT_CREDIT_EXPLANATION"]
+
+
+def check_payload_carries_credit_only_when_opted_in() -> None:
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    report = [{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}]
+
+    window._flush_reports(report)
+    assert "credit" not in ns["posts"][-1]["reports"][0], "no credit before opting in"
+
+    assert window.save_report_credit(True, "  Main  Vamp ")
+    assert _settings(conn) == {"report_credit_enabled": "1", "report_credit": "Main Vamp"}
+    window._flush_reports(report)
+    assert ns["posts"][-1]["reports"][0]["credit"] == "Main Vamp"
+
+    # Turning it off keeps the name for next time but stops sending it.
+    assert window.save_report_credit(False, "Main Vamp")
+    assert _settings(conn) == {"report_credit_enabled": "0", "report_credit": "Main Vamp"}
+    window._flush_reports(report)
+    assert "credit" not in ns["posts"][-1]["reports"][0]
+    assert window._load_report_credit() == (False, "Main Vamp")
+
+    # Opting in without a name is not an opt-in.
+    assert window.save_report_credit(True, "   ")
+    assert window.report_credit_enabled is False
+
+    # Reporting off still sends nothing at all.
+    window.save_report_credit(True, "Main Vamp")
+    window.location_reporting_enabled = False
+    count = len(ns["posts"])
+    window._flush_reports(report)
+    assert len(ns["posts"]) == count
+
+
+def check_dialog() -> None:
+    seen = {}
+
+    class ScriptedDialog(QDialog):
+        def exec(self):
+            combo = self.findChild(QComboBox)
+            box = self.findChild(QCheckBox)
+            save = next(b for b in self.findChildren(QPushButton) if b.text() == "Save")
+            seen["items"] = [combo.itemText(i) for i in range(combo.count())]
+            seen["initial"] = combo.currentText()
+            seen["name_enabled_when_off"] = combo.isEnabled()
+            box.setChecked(True)
+            combo.setCurrentText("")
+            seen["save_enabled_without_name"] = save.isEnabled()
+            combo.setCurrentText("Main Vamp")
+            seen["save_enabled_with_name"] = save.isEnabled()
+            return QDialog.DialogCode.Accepted
+
+    conn = _db()
+    ns = _namespace(conn, ScriptedDialog)
+    window = _window(ns, conn)
+    window.open_report_credit_dialog()
+    assert seen["items"] == ["Thrall One", "Main Vamp"], seen
+    assert seen["initial"] == "Thrall One", "defaults to the active character"
+    assert seen["name_enabled_when_off"] is False
+    assert seen["save_enabled_without_name"] is False
+    assert seen["save_enabled_with_name"] is True
+    assert (window.report_credit_enabled, window.report_credit) == (True, "Main Vamp")
+    assert _settings(conn)["report_credit"] == "Main Vamp"
+
+    class CancelledDialog(QDialog):
+        def exec(self):
+            self.findChild(QCheckBox).setChecked(False)
+            return QDialog.DialogCode.Rejected
+
+    ns = _namespace(conn, CancelledDialog)
+    window = _window(ns, conn)
+    window.open_report_credit_dialog()
+    assert (window.report_credit_enabled, window.report_credit) == (True, "Main Vamp"), "cancel changes nothing"
+
+
+def main() -> None:
+    app = QApplication.instance() or QApplication([])
+    check_defaults_and_cleaning()
+    check_payload_carries_credit_only_when_opted_in()
+    check_dialog()
+    del app
+    print("Report credit checks passed.")
+
+
+if __name__ == "__main__":
+    main()

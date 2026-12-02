@@ -528,8 +528,9 @@ REPORTING_CONSENT_TEXT = (
     "current between reveal cycles.\n\n"
     "Each report contains only the building's kind, name, and streets, the "
     "time it was seen (UTC), an anonymous ID for this installation, and the "
-    "app version. It never "
-    "includes your character, coins, or login details.\n\n"
+    "app version. It never includes your coins or login details, and it "
+    "includes a character name only if you turn on Settings → “Credit My "
+    "Reports”.\n\n"
     "Because a building is reported where you find it, including a guild you "
     "are standing on, a report can show roughly where your character was at "
     "that time.\n\n"
@@ -537,9 +538,32 @@ REPORTING_CONSENT_TEXT = (
     "Settings → “Contribute Discovered Locations”."
 )
 
+# Optional reporter credit (opt-in, Settings → “Credit My Reports”). The
+# chosen name is sent as each report's ``credit`` and published with the
+# location. The API drops a credit longer than its 64-character field limit
+# (MAX_FIELD_LEN in the bot's wsgi_handler.py), so the dialog caps it there.
+REPORT_CREDIT_MAX_LEN = 64
+
+REPORT_CREDIT_EXPLANATION = (
+    "When this is on, every location you share is credited to the character "
+    "name below. Pick any character, for example your main when a thrall "
+    "collects tips in a bar, or type a name.\n\n"
+    "The name is published with each location in the shared map data, so "
+    "anyone can see that this character reported it, and "
+    "roughly where and when. Credits are sent only while Contribute "
+    "Discovered Locations is on."
+)
+
 # Timeout (seconds) for the report POST. Kept short so a slow/down endpoint
 # never delays page processing.
 REPORT_TIMEOUT = 5
+
+
+def clean_report_credit(value: object) -> str:
+    """Return a credit name trimmed, single-spaced and within the API limit."""
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.split())[:REPORT_CREDIT_MAX_LEN]
 
 # -----------------------
 # Minimap colors from the in-game CSS
@@ -3578,7 +3602,8 @@ class RBCCommunityMap(QMainWindow):
         # Crowdsourced reporting prefs (populated by _init_reporting_prefs()).
         self.location_reporting_enabled = True
         self.client_id = None
-        self.report_credit = "Anonymous"
+        self.report_credit_enabled = False
+        self.report_credit = ""
         self._reporting_pref_was_unset = False
 
         # -----------------------
@@ -3727,7 +3752,7 @@ class RBCCommunityMap(QMainWindow):
         """
         self.load_location_reporting_setting()
         self.client_id = self._get_or_create_client_id()
-        self.report_credit = self._load_report_credit()
+        self.report_credit_enabled, self.report_credit = self._load_report_credit()
 
     @splash_message(lambda self: self.splash, "Building interface")
     def _init_ui_components(self) -> None:
@@ -5120,6 +5145,10 @@ class RBCCommunityMap(QMainWindow):
         self.reporting_action.setChecked(bool(self.location_reporting_enabled))
         self.reporting_action.toggled.connect(self.on_reporting_action_toggled)
         settings_menu.addAction(self.reporting_action)
+
+        report_credit_action = PySide6.QtGui.QAction('Credit My Reports…', self)
+        report_credit_action.triggered.connect(self.open_report_credit_dialog)
+        settings_menu.addAction(report_credit_action)
 
         zoom_in_action = PySide6.QtGui.QAction('Zoom In', self)
         zoom_in_action.triggered.connect(self.zoom_in_browser)
@@ -6975,11 +7004,13 @@ class RBCCommunityMap(QMainWindow):
         raised) - the location will simply be re-sent the next time it is seen.
 
         Only building kind/name/coordinates and an anonymous ``client_id`` are
-        sent - never character, position, or coins.
+        sent - never position or coins. A character name goes out as
+        ``credit`` only while the user has opted in to reporter credit.
         """
         if not reports or not self.location_reporting_enabled:
             return
 
+        credit = self.report_credit if self.report_credit_enabled else ""
         observed_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         payload = {
             "reports": [
@@ -6991,6 +7022,7 @@ class RBCCommunityMap(QMainWindow):
                     "observed_at": observed_at,
                     "client_id": self.client_id,
                     "app_version": VERSION_NUMBER,
+                    **({"credit": credit} if credit else {}),
                 }
                 for r in reports
             ]
@@ -8659,18 +8691,119 @@ class RBCCommunityMap(QMainWindow):
             self.reporting_action.setChecked(enabled)
             self.reporting_action.blockSignals(False)
 
-    def _load_report_credit(self) -> str:
-        """Read the contribution credit name; default 'Anonymous' when unset."""
+    def _load_report_credit(self) -> tuple[bool, str]:
+        """Read the reporter-credit opt-in and name; off with no name when unset.
+
+        Credit is on only when the user turned it on and a name is stored.
+        """
         try:
             with sqlite3.connect(DB_PATH) as conn:
-                row = conn.cursor().execute(
-                    "SELECT setting_value FROM settings WHERE setting_name = 'report_credit'"
-                ).fetchone()
-            if row and row[0] and str(row[0]).strip():
-                return str(row[0]).strip()
+                stored = dict(conn.cursor().execute(
+                    "SELECT setting_name, setting_value FROM settings WHERE setting_name IN "
+                    "('report_credit_enabled', 'report_credit')"
+                ).fetchall())
+            name = clean_report_credit(stored.get("report_credit"))
+            enabled = str(stored.get("report_credit_enabled") or "0").strip() == "1"
+            return bool(enabled and name), name
         except sqlite3.Error as e:
-            logging.warning(f"Could not read report credit; using Anonymous: {e}")
-        return "Anonymous"
+            logging.warning(f"Could not read report credit; reports stay uncredited: {e}")
+        return False, ""
+
+    def save_report_credit(self, enabled: bool, name: str) -> bool:
+        """Persist the reporter-credit choice; return True when it was saved.
+
+        Turning credit on needs a name. The name is kept when credit is turned
+        off, so turning it back on offers the same character again.
+        """
+        name = clean_report_credit(name)
+        enabled = bool(enabled and name)
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                upsert = """
+                    INSERT INTO settings (setting_name, setting_value)
+                    VALUES (?, ?)
+                    ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
+                """
+                conn.execute(upsert, ("report_credit_enabled", 1 if enabled else 0))
+                conn.execute(upsert, ("report_credit", name))
+                conn.commit()
+        except sqlite3.Error as e:
+            logging.error(f"Failed to save report credit: {e}")
+            return False
+        self.report_credit_enabled = enabled
+        self.report_credit = name
+        logging.info("Report credit %s", f"set to {name!r}" if enabled else "off")
+        return True
+
+    def open_report_credit_dialog(self) -> None:
+        """Settings → Credit My Reports: opt in and choose the credited character.
+
+        The name box lists the saved characters and also accepts a typed name,
+        so a thrall's reports can credit a main that is not saved in the app.
+        """
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Credit My Reports")
+        dialog.setMinimumWidth(440)
+        layout = QVBoxLayout(dialog)
+
+        explanation = QLabel(REPORT_CREDIT_EXPLANATION)
+        explanation.setWordWrap(True)
+        layout.addWidget(explanation)
+
+        enabled_box = QCheckBox("Credit the locations I share to this character:")
+        enabled_box.setChecked(bool(self.report_credit_enabled))
+        layout.addWidget(enabled_box)
+
+        name_box = QComboBox()
+        name_box.setEditable(True)
+        name_box.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        name_box.lineEdit().setMaxLength(REPORT_CREDIT_MAX_LEN)
+        name_box.lineEdit().setPlaceholderText("Character name")
+        names = []
+        for character in getattr(self, "characters", None) or []:
+            name = clean_report_credit(character.get("name"))
+            if name and name not in names:
+                names.append(name)
+        name_box.addItems(names)
+        current = self.report_credit or (
+            clean_report_credit((getattr(self, "selected_character", None) or {}).get("name"))
+        )
+        name_box.setCurrentText(current or (names[0] if names else ""))
+        layout.addWidget(name_box)
+
+        if not self.location_reporting_enabled:
+            off_note = QLabel(
+                "Contribute Discovered Locations is off, so nothing is sent "
+                "until you turn it on."
+            )
+            off_note.setWordWrap(True)
+            layout.addWidget(off_note)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        save_button = QPushButton("Save")
+        cancel_button = QPushButton("Cancel")
+        buttons.addWidget(save_button)
+        buttons.addWidget(cancel_button)
+        layout.addLayout(buttons)
+
+        def update_state() -> None:
+            name_box.setEnabled(enabled_box.isChecked())
+            save_button.setEnabled(
+                not enabled_box.isChecked() or bool(clean_report_credit(name_box.currentText()))
+            )
+
+        enabled_box.toggled.connect(update_state)
+        name_box.editTextChanged.connect(update_state)
+        save_button.clicked.connect(dialog.accept)
+        cancel_button.clicked.connect(dialog.reject)
+        save_button.setDefault(True)
+        update_state()
+
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        if not self.save_report_credit(enabled_box.isChecked(), name_box.currentText()):
+            QMessageBox.warning(self, "Credit My Reports", "Could not save the credit setting.")
 
     def _get_or_create_client_id(self) -> str:
         """Return this install's anonymous reporting id, creating one if needed.
