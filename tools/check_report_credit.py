@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import logging
 import os
+import pathlib
 import sqlite3
 import threading
 import time
@@ -690,6 +691,79 @@ def check_old_save_cannot_undo_opt_out() -> None:
     assert window.report_credit_choice[0] is False
 
 
+def check_opt_out_without_storage_keeps_sharing_off() -> None:
+    """CodeRabbit on #71: sharing does not start when the credit opt-out could
+    be stored neither in the marker file nor in the database, or a restart
+    would share again with the credit the user just unchecked."""
+    import tempfile
+
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    assert window.save_report_credit(True, "Main A")
+    good = ns["sqlite3"]
+    ns["sqlite3"] = SimpleNamespace(
+        connect=Mock(side_effect=sqlite3.Error("database is locked")), Error=sqlite3.Error)
+
+    # DB_PATH is None, so the marker cannot be written either.
+    assert window._apply_consent_credit(False, "Main A") is False
+    assert _settings(conn)["report_credit_enabled"] == "1", "nothing durable was written"
+
+    # A writable marker makes the same opt-out durable without the row.
+    with tempfile.TemporaryDirectory() as tmp:
+        ns["DB_PATH"] = pathlib.Path(tmp) / "rbc_map_data.db"
+        assert window._apply_consent_credit(False, "Main A") is True
+        assert (pathlib.Path(tmp) / "report_credit_off").exists()
+        assert window._apply_consent_credit(True, "Main A") is True
+
+    ns["sqlite3"] = good
+    _send_all(ns)
+
+
+def check_db_lock_serializes_overlapping_writes() -> None:
+    """CodeRabbit on #71 nitpick: the settings lock, not only the sequence
+    guard, keeps a save and the fallback opt-out from interleaving."""
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    assert window.save_report_credit(True, "Main A")
+    seq = window._credit_save_seq   # still current, so the guard will not skip
+
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_connect(path):
+        entered.set()
+        assert release.wait(5), "test timed out"
+        return conn
+
+    ns["sqlite3"] = SimpleNamespace(connect=slow_connect, Error=sqlite3.Error)
+    order: list[str] = []
+
+    def older() -> None:
+        window._save_report_credit_locked(True, "Main B", seq)
+        order.append("older")
+
+    saver = threading.Thread(target=older)
+    saver.start()
+    assert entered.wait(5), "the save never reached its write"
+
+    def fallback() -> None:
+        window._save_credit_off_now()
+        order.append("opt-out")
+
+    writer = threading.Thread(target=fallback)
+    writer.start()
+    writer.join(0.2)
+    assert writer.is_alive(), "the opt-out must wait for the write in progress"
+    assert order == [], order
+
+    release.set()
+    saver.join(5)
+    writer.join(5)
+    assert order == ["older", "opt-out"], order
+    assert _settings(conn)["report_credit_enabled"] in (0, "0"), "the opt-out is the last word"
+
+
 def check_dialog() -> None:
     seen = {}
 
@@ -767,6 +841,8 @@ def main() -> None:
     check_consent_baseline_is_what_was_shown()
     check_consent_opt_out_saved_before_sharing()
     check_old_save_cannot_undo_opt_out()
+    check_opt_out_without_storage_keeps_sharing_off()
+    check_db_lock_serializes_overlapping_writes()
     check_consent_dialog_fits_short_screen()
     del app
     print("Report credit checks passed.")

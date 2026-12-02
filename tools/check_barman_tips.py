@@ -478,7 +478,7 @@ def check_reporting_consent() -> None:
         old = stored(1)  # opted in under the earlier terms
         old._ask_reporting_consent = Mock(return_value=(agree, True, "Main Vamp"))
         order = []
-        old._apply_consent_credit = Mock(side_effect=lambda *a: order.append("credit"))
+        old._apply_consent_credit = Mock(side_effect=lambda *a: (order.append("credit"), True)[1])
         real_toggle = old.toggle_location_reporting
         old.toggle_location_reporting = lambda on: (order.append("reporting"), real_toggle(on))
         old.reporting_action = Mock()
@@ -496,6 +496,32 @@ def check_reporting_consent() -> None:
         restarted.load_location_reporting_setting()
         assert restarted.location_reporting_enabled is agree, "the answer persists"
         assert restarted._reporting_pref_was_unset is False, "no prompt again after either answer"
+
+    # CodeRabbit on #71: an opt-out that could be stored nowhere keeps sharing
+    # off, from both the startup prompt and the Settings toggle.
+    ns["QMessageBox"] = Mock()
+    gated = stored(1)  # opted in under the earlier terms, so the prompt asks again
+    gated._ask_reporting_consent = Mock(return_value=(True, False, "Main Vamp"))
+    gated._apply_consent_credit = Mock(return_value=False)
+    seen = []
+    real_toggle = gated.toggle_location_reporting
+    gated.toggle_location_reporting = lambda on: (seen.append(on), real_toggle(on))[1]
+    gated.reporting_action = Mock()
+    gated.prompt_first_run_reporting_choice()
+    assert seen == [False], "no sharing when the credit opt-out is not durable"
+    gated.reporting_action.setChecked.assert_called_once_with(False)
+    ns["QMessageBox"].warning.assert_called_once()
+
+    ns["QMessageBox"] = Mock()
+    settings_gated = _window(ns)
+    settings_gated._ask_reporting_consent = Mock(return_value=(True, False, "Main Vamp"))
+    settings_gated._apply_consent_credit = Mock(return_value=False)
+    settings_gated.toggle_location_reporting = Mock()
+    settings_gated.reporting_action = Mock()
+    settings_gated.on_reporting_action_toggled(True)
+    settings_gated.toggle_location_reporting.assert_not_called()
+    settings_gated.reporting_action.setChecked.assert_called_once_with(False)
+    ns["QMessageBox"].warning.assert_called_once()
 
     # Agreeing records the terms version with the opt-in.
     conn.execute("DELETE FROM settings")
@@ -515,7 +541,7 @@ def check_reporting_consent() -> None:
     for agreed in (True, False):
         window._ask_reporting_consent = Mock(return_value=(agreed, False, "Main Vamp"))
         order = []
-        window._apply_consent_credit = Mock(side_effect=lambda *a: order.append("credit"))
+        window._apply_consent_credit = Mock(side_effect=lambda *a: (order.append("credit"), True)[1])
         window.toggle_location_reporting = Mock(side_effect=lambda *a: order.append("reporting"))
         window.reporting_action = Mock()
         window.on_reporting_action_toggled(True)

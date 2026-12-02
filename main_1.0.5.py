@@ -8678,7 +8678,19 @@ class RBCCommunityMap(QMainWindow):
             # Credit first: a pending credit save keeps reports uncredited, so
             # a dropped name is never sent while reporting turns on (the save
             # warning below can run the event loop).
-            self._apply_consent_credit(credit_enabled, credit_name)
+            if not self._apply_consent_credit(credit_enabled, credit_name):
+                # The credit opt-out could not be stored anywhere, so sharing
+                # stays off instead of turning on with the old credit.
+                self.reporting_action.blockSignals(True)
+                self.reporting_action.setChecked(False)
+                self.reporting_action.blockSignals(False)
+                QMessageBox.warning(
+                    self, "Contribute Discovered Locations",
+                    "Location sharing was not turned on because the credit "
+                    "setting could not be saved. Nothing was shared; please "
+                    "try again.",
+                )
+                return
             self.toggle_location_reporting(True)
             return
         self.toggle_location_reporting(False)
@@ -8766,9 +8778,15 @@ class RBCCommunityMap(QMainWindow):
         enabled, credit_enabled, credit_name = self._ask_reporting_consent(
             "Contribute Discovered Locations?", heading, "Yes", "No", agree_is_default=True,
         )
-        if enabled:
-            # Credit first, as in on_reporting_action_toggled.
-            self._apply_consent_credit(credit_enabled, credit_name)
+        if enabled and not self._apply_consent_credit(credit_enabled, credit_name):
+            # Same rule as the Settings toggle: sharing does not start when
+            # the credit opt-out could not be stored anywhere.
+            enabled = False
+            QMessageBox.warning(
+                self, "Contribute Discovered Locations",
+                "Location sharing was not turned on because the credit setting "
+                "could not be saved. Nothing was shared; please try again.",
+            )
         self.toggle_location_reporting(enabled)
         self._reporting_pref_was_unset = False
         # Sync the menu check without re-triggering the persist handler.
@@ -9006,8 +9024,14 @@ class RBCCommunityMap(QMainWindow):
         agreed = dialog.exec() == QDialog.DialogCode.Accepted
         return agreed, enabled_box.isChecked(), name_box.currentText()
 
-    def _apply_consent_credit(self, enabled: bool, name: str) -> None:
-        """Save the credit choice from the opt-in dialog if it changed."""
+    def _apply_consent_credit(self, enabled: bool, name: str) -> bool:
+        """Save the credit choice from the opt-in dialog; True when sharing may start.
+
+        False only when the user unchecked credit and the opt-out could be
+        stored neither in the marker file nor in the database: turning sharing
+        on then would credit reports with the old name after a restart
+        (CodeRabbit on #71).
+        """
         clean_name = clean_report_credit(name)
         wanted = (bool(enabled and clean_name), clean_name)
         shown = getattr(self, "_consent_dialog_credit", None) or self._shown_report_credit()
@@ -9022,20 +9046,25 @@ class RBCCommunityMap(QMainWindow):
             and not (marker and os.path.exists(marker))
         )
         if (unchanged or both_off) and not retry_unsaved_opt_out:
-            return
+            return True
         self._start_report_credit_save(*wanted)
         if not wanted[0] and not (marker and os.path.exists(marker)):
             # The marker couldn't be written. Sharing is about to be saved as
             # on, so store the opt-out now too: a crash before the worker's
             # save must not restart with sharing on and the old credit on.
             try:
-                self._save_credit_off_now()
+                stored = self._save_credit_off_now()
             except Exception as e:
-                # Sharing must still turn on as agreed; the worker's save and
-                # the held opt-out keep credit off meanwhile.
                 logging.error("Credit opt-out save failed: %s", type(e).__name__)
+                stored = False
+            if not stored:
+                # The opt-out exists nowhere durable. The caller keeps sharing
+                # off rather than start it with the credit the user just
+                # unchecked, which a restart would apply again.
+                return False
+        return True
 
-    def _save_credit_off_now(self) -> None:
+    def _save_credit_off_now(self) -> bool:
         """Store only report_credit_enabled = 0; the worker saves the rest.
 
         Takes the short settings-write lock, not the credit-save lock: a save
@@ -9045,7 +9074,9 @@ class RBCCommunityMap(QMainWindow):
         the app is killed before the newer worker runs (CodeRabbit on #71).
         Holding it never waits for a report being sent. This path only runs
         when the opt-out marker could not be written, so the database row is
-        the only durable record of the opt-out.
+        the only durable record of the opt-out. Returns True when the row is
+        on disk, so the caller can keep sharing off rather than start it with
+        an opt-out that exists nowhere.
         """
         with self._credit_db_lock:
             try:
@@ -9060,6 +9091,8 @@ class RBCCommunityMap(QMainWindow):
                     conn.commit()
             except sqlite3.Error as e:
                 logging.error(f"Failed to save the credit opt-out: {e}")
+                return False
+        return True
 
     def _start_report_credit_save(self, enabled: bool, name: str) -> None:
         """Save the credit choice on a worker thread.
