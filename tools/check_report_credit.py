@@ -36,6 +36,7 @@ MODULE_CONSTANTS = {
     "REPORT_LOCATION_URL", "REPORT_TIMEOUT",
 }
 METHODS = ("_load_report_credit", "save_report_credit", "_save_report_credit_locked", "_report_credit_off_marker",
+           "_write_report_credit_off_marker",
            "_set_report_credit_choice", "_start_report_credit_save", "_on_report_credit_saved", "open_report_credit_dialog", "_flush_reports")
 
 
@@ -89,6 +90,7 @@ def _window(namespace: dict, conn: sqlite3.Connection):
     window.selected_character = {"name": "Thrall One"}
     window._report_send_lock = threading.Lock()
     window._credit_save_lock = threading.Lock()
+    window._credit_save_seq = 0
     window.report_credit_choice = window._load_report_credit()
     return window
 
@@ -269,6 +271,36 @@ def check_failed_opt_out_still_stops_credit() -> None:
         assert not marker.exists() and window._load_report_credit() == (True, "Main Vamp")
 
 
+def check_saves_apply_in_order_and_opt_out_is_durable() -> None:
+    """Codex on #69: overlapping saves keep the user's order, and an opt-out
+    is on disk before its worker runs, so closing the app can't lose it."""
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        conn = _db()
+        ns = _namespace(conn)
+        ns["DB_PATH"] = Path(tmp) / "rbc_map_data.db"
+        window = _window(ns, conn)
+        marker = Path(tmp) / "report_credit_off"
+
+        window._start_report_credit_save(True, "Main Vamp")   # earlier: opt in
+        window._start_report_credit_save(False, "Main Vamp")  # later: opt out
+        assert marker.exists(), "the opt-out is recorded before any worker runs"
+        later, earlier = ns["queued"].pop(), ns["queued"].pop()
+        later()
+        assert window.report_credit_choice == (False, "Main Vamp") and not marker.exists()
+        earlier()  # the superseded opt-in arrives last and must be skipped
+        assert window.report_credit_choice == (False, "Main Vamp")
+        assert _settings(conn)["report_credit_enabled"] in (0, "0")
+
+        # Closed mid-save: the worker never runs, but the opt-out holds at restart.
+        window.save_report_credit(True, "Main Vamp")
+        window._start_report_credit_save(False, "Main Vamp")
+        ns["queued"].clear()
+        assert window._load_report_credit() == (False, "Main Vamp")
+
+
 def check_dialog_save_does_not_block_ui() -> None:
     """Devin: Save must not freeze the map while a report is mid-send."""
     conn = _db()
@@ -353,6 +385,7 @@ def main() -> None:
     check_settings_read_at_send_time()
     check_save_waits_for_send_in_flight()
     check_failed_opt_out_still_stops_credit()
+    check_saves_apply_in_order_and_opt_out_is_durable()
     check_dialog_save_does_not_block_ui()
     check_dialog()
     del app

@@ -3616,6 +3616,7 @@ class RBCCommunityMap(QMainWindow):
         # Serializes credit saves, which run off the Qt thread.
         self._credit_save_lock = threading.Lock()
         self._credit_save_thread = None
+        self._credit_save_seq = 0  # last credit save the user asked for
         self._reporting_pref_was_unset = False
 
         # -----------------------
@@ -8793,6 +8794,19 @@ class RBCCommunityMap(QMainWindow):
             return None
         return os.path.join(os.path.dirname(str(DB_PATH)), "report_credit_off")
 
+    def _write_report_credit_off_marker(self) -> bool:
+        """Record a credit opt-out outside the database; return True on success."""
+        marker = self._report_credit_off_marker()
+        try:
+            if not marker:
+                raise OSError("no data folder")
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write("Credit My Reports was turned off.\n")
+        except OSError as e:
+            logging.error(f"Failed to record the credit opt-out: {e}")
+            return False
+        return True
+
     def _set_report_credit_choice(self, enabled: bool, name: str) -> None:
         # Waits (at most REPORT_TIMEOUT) for a report already being sent, so
         # when this returns no later request uses the old choice.
@@ -8831,13 +8845,7 @@ class RBCCommunityMap(QMainWindow):
             logging.error(f"Failed to save report credit: {e}")
             if not enabled:
                 self._set_report_credit_choice(False, self.report_credit_choice[1])
-                try:
-                    if not marker:
-                        raise OSError("no data folder")
-                    with open(marker, "w", encoding="utf-8") as f:
-                        f.write("Credit My Reports was turned off.\n")
-                except OSError as marker_error:
-                    logging.error(f"Failed to record the credit opt-out: {marker_error}")
+                self._write_report_credit_off_marker()
             return False
         self._set_report_credit_choice(enabled, name)
         if marker:
@@ -8928,7 +8936,17 @@ class RBCCommunityMap(QMainWindow):
         :meth:`_set_report_credit_choice`), which can take as long as that
         request, so it must not run on the Qt thread. The result comes back
         through :attr:`report_credit_saved`.
+
+        Saves apply in the order the user made them: each gets a sequence
+        number here, and a worker whose save was superseded skips it. An
+        opt-out is recorded in the marker file before the worker starts, so
+        it survives the app closing (or being killed) mid-save; the worker
+        thread is also non-daemon, so a normal exit waits for it.
         """
+        self._credit_save_seq += 1
+        seq = self._credit_save_seq
+        if not (enabled and clean_report_credit(name)):
+            self._write_report_credit_off_marker()
         if not getattr(self, "_credit_save_connected", False):
             self.report_credit_saved.connect(
                 self._on_report_credit_saved, Qt.ConnectionType.QueuedConnection
@@ -8936,10 +8954,13 @@ class RBCCommunityMap(QMainWindow):
             self._credit_save_connected = True
 
         def _run() -> None:
-            saved = self.save_report_credit(enabled, name)
+            with self._credit_save_lock:
+                if seq != self._credit_save_seq:
+                    return  # a later Save replaced this one
+                saved = self._save_report_credit_locked(enabled, name)
             self.report_credit_saved.emit(saved, bool(enabled))
 
-        self._credit_save_thread = threading.Thread(target=_run, name="report-credit-save", daemon=True)
+        self._credit_save_thread = threading.Thread(target=_run, name="report-credit-save", daemon=False)
         self._credit_save_thread.start()
 
     def _on_report_credit_saved(self, saved: bool, wanted_enabled: bool) -> None:
