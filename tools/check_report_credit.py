@@ -11,6 +11,7 @@ import ast
 import logging
 import os
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -59,7 +60,7 @@ def _namespace(conn: sqlite3.Connection, dialog_cls=QDialog) -> dict:
             post=lambda url, json, timeout: posts.append(json) or SimpleNamespace(status_code=200),
             RequestException=Exception,
         ),
-        "threading": SimpleNamespace(Thread=_thread),
+        "threading": SimpleNamespace(Thread=_thread, Lock=threading.Lock),
         "QDialog": dialog_cls, "QVBoxLayout": QVBoxLayout, "QHBoxLayout": QHBoxLayout,
         "QLabel": QLabel, "QCheckBox": QCheckBox, "QComboBox": QComboBox,
         "QPushButton": QPushButton, "QMessageBox": Mock(),
@@ -70,7 +71,7 @@ def _namespace(conn: sqlite3.Connection, dialog_cls=QDialog) -> dict:
 
 
 def _db() -> sqlite3.Connection:
-    conn = sqlite3.connect(":memory:")
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.execute("CREATE TABLE settings (setting_name TEXT PRIMARY KEY, setting_value TEXT)")
     return conn
 
@@ -81,6 +82,7 @@ def _window(namespace: dict, conn: sqlite3.Connection):
     window.client_id = "client"
     window.characters = [{"name": "Thrall One"}, {"name": "Main Vamp"}, {"name": "Thrall One"}]
     window.selected_character = {"name": "Thrall One"}
+    window._report_send_lock = threading.Lock()
     window.report_credit_choice = window._load_report_credit()
     return window
 
@@ -189,34 +191,44 @@ def check_settings_read_at_send_time() -> None:
     assert len(ns["posts"]) == count, "nothing is sent once reporting is off"
 
 
-def check_send_reads_one_snapshot() -> None:
-    """CWE-362: a save that lands while the send thread is reading the choice
-    can't pair the old "on" with the new name."""
+def check_save_waits_for_send_in_flight() -> None:
+    """CWE-367/362: a credit save waits for a request already being sent, and
+    once it returns no later request carries the old choice."""
     conn = _db()
     ns = _namespace(conn)
     window = _window(ns, conn)
-    window.location_reporting_enabled = True
     report = [{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}]
     window.save_report_credit(True, "Main Vamp")
+
+    started, release = threading.Event(), threading.Event()
+    sent = []
+
+    def slow_post(url, json, timeout):
+        sent.append(json)
+        started.set()
+        assert release.wait(5), "test timed out"
+        return SimpleNamespace(status_code=200)
+
+    ns["requests"].post = slow_post
     window._flush_reports(report)
+    sender = threading.Thread(target=lambda: _send_all(ns))
+    sender.start()
+    assert started.wait(5), "the send never started"
 
-    reads = []
+    saver = threading.Thread(target=lambda: window.save_report_credit(False, "Other Main"))
+    saver.start()
+    saver.join(0.3)
+    assert saver.is_alive(), "the save must wait for the request in flight"
+    release.set()
+    sender.join(5)
+    saver.join(5)
+    assert not saver.is_alive() and window.report_credit_choice == (False, "Other Main")
+    assert sent[0]["reports"][0]["credit"] == "Main Vamp", "the request in flight began before the save"
 
-    class SaveDuringRead(type(window)):
-        def __getattribute__(self, attr):
-            value = object.__getattribute__(self, attr)
-            if attr == "report_credit_choice" and not reads:
-                reads.append(value)
-                # The user turns credit off and renames while the send runs.
-                object.__getattribute__(self, "save_report_credit")(False, "Other Main")
-            return value
-
-    window.__class__ = SaveDuringRead
+    window._flush_reports(report)          # after the save returned
     _send_all(ns)
-    window.__class__ = SaveDuringRead.__mro__[1]
-    sent = ns["posts"][-1]["reports"][0]
-    assert sent.get("credit") in (None, "Main Vamp"), sent
-    assert "Other Main" not in str(ns["posts"]), "a disabled name must never be sent"
+    assert "credit" not in sent[-1]["reports"][0], "no request after the save carries a name"
+    assert "Other Main" not in str(sent), "a disabled name is never sent"
 
 
 def check_dialog() -> None:
@@ -265,7 +277,7 @@ def main() -> None:
     check_defaults_and_cleaning()
     check_payload_carries_credit_only_when_opted_in()
     check_settings_read_at_send_time()
-    check_send_reads_one_snapshot()
+    check_save_waits_for_send_in_flight()
     check_dialog()
     del app
     print("Report credit checks passed.")

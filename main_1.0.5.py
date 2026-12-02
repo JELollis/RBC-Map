@@ -3605,6 +3605,10 @@ class RBCCommunityMap(QMainWindow):
         # (enabled, name), always replaced as one tuple so the report thread
         # never sees the flag from one save and the name from another.
         self.report_credit_choice: tuple[bool, str] = (False, "")
+        # Held by a report send from its credit check through its POST, and by
+        # a credit save while it replaces the choice: once a save returns, no
+        # later POST carries the old choice (CWE-367).
+        self._report_send_lock = threading.Lock()
         self._reporting_pref_was_unset = False
 
         # -----------------------
@@ -7032,22 +7036,26 @@ class RBCCommunityMap(QMainWindow):
             # Check the opt-ins again at send time, so turning reporting or
             # credit off also covers a batch still queued. Credit goes out only
             # if it was on, for the same name, both when the sightings were
-            # batched and now (one snapshot of the tuple, CWE-362/367).
-            if not self.location_reporting_enabled:
-                return
-            enabled, name = self.report_credit_choice
-            credit = name if enabled and (enabled, name) == built_choice else ""
-            body = payload
-            if credit:
-                body = {"reports": [{**r, "credit": credit} for r in payload["reports"]]}
-            try:
-                resp = requests.post(REPORT_LOCATION_URL, json=body, timeout=REPORT_TIMEOUT)
-                logging.debug(
-                    "Reported %d location(s); server responded %s",
-                    len(payload["reports"]), resp.status_code,
-                )
-            except requests.RequestException as e:
-                logging.info("Location report skipped (will retry on next sighting): %s", e)
+            # batched and now (one snapshot of the tuple, CWE-362). The lock
+            # covers the check and the POST, so a credit save waits for a
+            # request in flight and no request starts with a replaced choice
+            # (CWE-367).
+            with self._report_send_lock:
+                if not self.location_reporting_enabled:
+                    return
+                enabled, name = self.report_credit_choice
+                credit = name if enabled and (enabled, name) == built_choice else ""
+                body = payload
+                if credit:
+                    body = {"reports": [{**r, "credit": credit} for r in payload["reports"]]}
+                try:
+                    resp = requests.post(REPORT_LOCATION_URL, json=body, timeout=REPORT_TIMEOUT)
+                    logging.debug(
+                        "Reported %d location(s); server responded %s",
+                        len(payload["reports"]), resp.status_code,
+                    )
+                except requests.RequestException as e:
+                    logging.info("Location report skipped (will retry on next sighting): %s", e)
 
         threading.Thread(target=_send, name="location-report", daemon=True).start()
 
@@ -8691,7 +8699,13 @@ class RBCCommunityMap(QMainWindow):
         except sqlite3.Error as e:
             logging.error(f"Failed to save reporting preference: {e}")
             if enabled:
-                return  # the marker, if any, stays: reporting resumes off after a restart
+                # Any opt-out marker stays, so reporting is off again after a restart.
+                QMessageBox.warning(
+                    self, "Contribute Discovered Locations",
+                    "Location sharing is on for now, but the setting couldn't be saved, "
+                    "so it will be off again the next time the app starts.",
+                )
+                return
             try:
                 if not marker:
                     raise OSError("no data folder")
@@ -8784,7 +8798,10 @@ class RBCCommunityMap(QMainWindow):
         except sqlite3.Error as e:
             logging.error(f"Failed to save report credit: {e}")
             return False
-        self.report_credit_choice = (enabled, name)  # one atomic replacement
+        # Waits (at most REPORT_TIMEOUT) for a report already being sent, so
+        # when this returns no later request uses the old choice.
+        with self._report_send_lock:
+            self.report_credit_choice = (enabled, name)  # one atomic replacement
         # The name stays out of the log: users attach logs to public issues.
         logging.info("Report credit %s", "on" if enabled else "off")
         return True

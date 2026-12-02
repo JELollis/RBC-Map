@@ -422,6 +422,12 @@ def check_failed_opt_out_survives_restart() -> None:
         assert restarted.location_reporting_enabled is False, "the opt-out holds after a restart"
         assert restarted._reporting_pref_was_unset is False, "and the user is not prompted again"
 
+        locked["QMessageBox"] = Mock()
+        window.toggle_location_reporting(True)  # opting in can't be saved either
+        assert marker.exists(), "the opt-out marker stays until an opt-in is saved"
+        locked["QMessageBox"].warning.assert_called_once()
+        assert "off again" in locked["QMessageBox"].warning.call_args.args[2]
+
         restarted.toggle_location_reporting(True)  # opting in again (saved) clears the marker
         assert not marker.exists()
         again = _window(ns)
