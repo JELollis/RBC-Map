@@ -412,6 +412,7 @@ def merge_location_name_variants(conn: "sqlite3.Connection") -> int:
     """
     cur = conn.cursor()
     changed = 0
+    shop_names: dict[str, str] = {}  # spelling key -> the shop row's final name
     for table, kind in (("shops", "shop"), ("guilds", "guild")):
         groups: dict[str, list[tuple]] = {}
         for row in cur.execute(f"SELECT ID, Name, `Column`, Row, learned_at, last_scraped FROM {table}"):
@@ -431,6 +432,8 @@ def merge_location_name_variants(conn: "sqlite3.Connection") -> int:
             if keeper[1] != name:
                 cur.execute(f"UPDATE {table} SET Name = ? WHERE ID = ?", (name, keeper[0]))
                 changed += 1
+            if table == "shops":
+                shop_names[location_name_key(name)] = name
     for table, kind in (("taverns", "pub"), ("userbuildings", "lair"), ("banks", "bank"),
                         ("transits", "transit"), ("placesofinterest", "placeofinterest")):
         groups = {}
@@ -449,8 +452,11 @@ def merge_location_name_variants(conn: "sqlite3.Connection") -> int:
             if keeper[1] != name:
                 cur.execute(f"UPDATE {table} SET Name = ? WHERE ID = ?", (name, keeper[0]))
                 changed += 1
+    # The catalog follows the shop rows, so the Damage Calculator's exact-name
+    # lookup still finds the inventory of a merged unlisted spelling.
     for (shop_name,) in cur.execute("SELECT DISTINCT shop_name FROM shop_items WHERE shop_name IS NOT NULL").fetchall():
         real = real_location_name("shop", shop_name)
+        real = shop_names.get(location_name_key(real), real)
         if real != shop_name:
             cur.execute("UPDATE shop_items SET shop_name = ? WHERE shop_name = ?", (real, shop_name))
             changed += 1
@@ -8294,11 +8300,23 @@ class RBCCommunityMap(QMainWindow):
                                (shops_next, scrape_timestamp)
                                )
 
+                # Two feed spellings of one place resolve to the same real name
+                # (AUD-059); a later one without a location must not overwrite
+                # one with a location from the same snapshot.
+                located_in_feed: set[tuple[str, str]] = set()
+
+                def _feed_has_location(col, row) -> bool:
+                    return str(col or "NA").upper() != "NA" and str(row or "NA").upper() != "NA"
+
                 # Insert guilds
                 for key, entry in data.get("guilds", {}).items():
                     name = real_location_name("guild", entry.get("display", key))
                     col = entry.get("column", "NA")
                     row = entry.get("row", "NA")
+                    if not _feed_has_location(col, row) and ("guilds", name) in located_in_feed:
+                        continue
+                    if _feed_has_location(col, row):
+                        located_in_feed.add(("guilds", name))
                     cursor.execute("""
                         INSERT OR REPLACE INTO guilds (Name, `Column`, `Row`, `next_update`, `last_scraped`)
                         VALUES (?, ?, ?, ?, ?)""",
@@ -8310,6 +8328,10 @@ class RBCCommunityMap(QMainWindow):
                     name = real_location_name("shop", entry.get("display", key))
                     col = entry.get("column", "NA")
                     row = entry.get("row", "NA")
+                    if not _feed_has_location(col, row) and ("shops", name) in located_in_feed:
+                        continue
+                    if _feed_has_location(col, row):
+                        located_in_feed.add(("shops", name))
                     cursor.execute("""
                         INSERT OR REPLACE INTO shops (Name, `Column`, `Row`, `next_update`, `last_scraped`)
                         VALUES (?, ?, ?, ?, ?)""",

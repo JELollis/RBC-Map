@@ -86,6 +86,7 @@ def _cleanup_db() -> sqlite3.Connection:
         CREATE TABLE transits (ID INTEGER PRIMARY KEY, `Column` TEXT, Row TEXT, Name TEXT);
         CREATE TABLE placesofinterest (ID INTEGER PRIMARY KEY, `Column` TEXT, Row TEXT, Name TEXT);
         CREATE TABLE shop_items (id INTEGER PRIMARY KEY, shop_name TEXT, item_name TEXT);
+        CREATE TABLE settings (setting_name TEXT PRIMARY KEY, setting_value TEXT);
         -- The owner's database on 2026-12-01 (AUD-059), plus a pawn shop from AVITD.
         INSERT INTO shops (ID, Name, `Column`, Row, last_scraped, learned_at) VALUES
             (15, 'Hermans Scrolls', 'NA', 'NA', NULL, NULL),
@@ -94,7 +95,9 @@ def _cleanup_db() -> sqlite3.Connection:
             (63, 'Scrolls ‘n’ Stuff', 'Steel', '2nd', '2026-12-01 00:00:00', NULL),
             (70, 'Ace Porn', 'NA', 'NA', NULL, NULL),
             (71, 'Ace Pawn', 'Eagle', '8th', '2026-12-01 00:00:00', NULL),
-            (72, 'Potable Potions', 'Mongoose', '24th', NULL, NULL);
+            (72, 'Potable Potions', 'Mongoose', '24th', NULL, NULL),
+            (73, 'Odd''s Emporium', 'NA', 'NA', NULL, NULL),
+            (74, 'Odds Emporium', 'Larch', '3rd', '2026-12-01 00:00:00', NULL);
         INSERT INTO guilds (Name, `Column`, Row) VALUES ('Thieves Guild 1', 'NA', 'NA');
         INSERT INTO taverns (Name, `Column`, Row) VALUES
             ('Bakers Tavern', 'Torment', '16th'), ('Baker''s Tavern', 'Torment', '16th'),
@@ -107,7 +110,7 @@ def _cleanup_db() -> sqlite3.Connection:
         INSERT INTO banks (Name, `Column`, Row) VALUES ('OmniBank', 'Cedar', '1st'), ('OmniBank', 'Ivy', '79th');
         INSERT INTO shop_items (shop_name, item_name) VALUES
             ('Hermans Scrolls', 'Scroll of Turning'), ('Scrolls n Stuff', 'Scroll of Turning'),
-            ('Discount Magic', 'Garlic Spray');
+            ('Discount Magic', 'Garlic Spray'), ('Odd''s Emporium', 'Holy Water');
     """)
     return conn
 
@@ -122,6 +125,7 @@ def check_cleanup(ns: dict) -> None:
         "Scrolls 'n' Stuff": "Steel & 2nd",
         "Ace Pawn": "Eagle & 8th",
         "Potable Potions": "Mongoose & 24th",
+        "Odds Emporium": "Larch & 3rd",          # an unlisted name keeps the located row's spelling
     }, shops
     taverns = sorted(conn.execute("SELECT Name, `Column` FROM taverns"))
     assert taverns == [
@@ -132,7 +136,8 @@ def check_cleanup(ns: dict) -> None:
     assert lairs == ["D'dary Manor", "deaths embrace's Shadow Keep"], lairs
     assert conn.execute("SELECT COUNT(*) FROM banks").fetchone()[0] == 2, "banks on different squares stay"
     items = sorted(r[0] for r in conn.execute("SELECT DISTINCT shop_name FROM shop_items"))
-    assert items == ["Discount Magic", "Herman's Scrolls", "Scrolls 'n' Stuff"], items
+    assert items == ["Discount Magic", "Herman's Scrolls", "Odds Emporium", "Scrolls 'n' Stuff"], (
+        "the catalog follows the merged shop rows", items)
     assert merge(conn) == 0, "the cleanup is idempotent"
 
     init = ast.unparse(next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "initialize_database"))
@@ -185,6 +190,34 @@ def check_learning(ns: dict) -> None:
     assert read('<span class="pub">Baker<b>\'s</b> Tavern</span>') == "Baker's Tavern"
     assert read('<span class="lair">deaths embrace\'s<br/>Shadow Keep</span>') == "deaths embrace's Shadow Keep"
     assert read('<span class="bank">$ BANK $</span>') == "OmniBank"
+
+    sync_ns = load_location_name_helpers({"logging": logging, "datetime": __import__("datetime").datetime,
+                                          "timezone": __import__("datetime").timezone,
+                                          "MOVER_TABLES": ("shops", "guilds"),
+                                          "MAP_DATA_LOCK": __import__("threading").Lock(), "DB_PATH": None,
+                                          "BUILDING_CLASS_MAP": ns["BUILDING_CLASS_MAP"]})
+    exec(compile(ast.Module(body=[_class_method("RBCCommunityMap", "update_database_with_json")],
+                            type_ignores=[]), str(MAIN), "exec"), sync_ns)
+    feed_db = _cleanup_db()
+    ns["merge_location_name_variants"](feed_db)  # as at startup, which commits
+    feed_db.commit()
+    sync_ns["sqlite3"] = SimpleNamespace(connect=lambda _p: feed_db, Error=sqlite3.Error)
+    window = SimpleNamespace(_move_expiry_refresh_owed=False, _map_data_generation=0)
+    sync_ns["update_database_with_json"](window, {
+        "shops": {
+            "ace pawn": {"display": "Ace Pawn", "column": "Eagle", "row": "8th"},
+            "ace porn": {"display": "Ace Porn", "column": "NA", "row": "NA"},       # older bot, AVITD spelling
+            "reversi porn": {"display": "Reversi Porn", "column": "NA", "row": "NA"},
+            "reversi pawn": {"display": "Reversi Pawn", "column": "Haddock", "row": "53rd"},
+        },
+        "guilds": {"thieves guild 1": {"display": "thieves guild 1", "column": "NA", "row": "NA"}},
+        "last_updated": "2026-12-02 12:00:00 UTC",
+    })
+    fed = dict(feed_db.execute("SELECT Name, `Column` || ' & ' || Row FROM shops WHERE Name IN "
+                               "('Ace Pawn', 'Reversi Pawn', 'Ace Porn', 'Reversi Porn')"))
+    assert fed == {"Ace Pawn": "Eagle & 8th", "Reversi Pawn": "Haddock & 53rd"}, (
+        "a feed spelling without a location never erases one with a location", fed)
+    assert feed_db.execute("SELECT COUNT(*) FROM guilds WHERE Name = 'Thieves Guild 1'").fetchone()[0] == 1
 
     sync = ast.unparse(_class_method("RBCCommunityMap", "update_database_with_json"))
     assert "real_location_name('guild'" in sync and "real_location_name('shop'" in sync, (
