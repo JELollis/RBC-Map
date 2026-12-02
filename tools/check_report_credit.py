@@ -92,6 +92,7 @@ def _window(namespace: dict, conn: sqlite3.Connection):
     window._credit_save_lock = threading.Lock()
     window._credit_save_seq = 0
     window._credit_applied_seq = 0
+    window._credit_marker_lock = threading.Lock()
     window._credit_pending_choice = (False, "")
     window.report_credit_choice = window._load_report_credit()
     return window
@@ -295,6 +296,25 @@ def check_saves_apply_in_order_and_opt_out_is_durable() -> None:
         earlier()  # the superseded opt-in arrives last and must be skipped
         assert window.report_credit_choice == (False, "Main Vamp")
         assert _settings(conn)["report_credit_enabled"] in (0, "0")
+
+        # Codex on #69: an older save already past its sequence check must not
+        # clear the marker a newer opt-out wrote.
+        window._start_report_credit_save(True, "Main Vamp")
+        older = ns["queued"].pop()
+        real_set = window._set_report_credit_choice
+
+        def opt_out_meanwhile(enabled, name):
+            real_set(enabled, name)
+            if not ns["queued"]:
+                window._start_report_credit_save(False, "Main Vamp")
+
+        window._set_report_credit_choice = opt_out_meanwhile
+        older()
+        window._set_report_credit_choice = real_set
+        assert marker.exists(), "the newer opt-out's marker survives the older save"
+        assert window._load_report_credit()[0] is False
+        _send_all(ns)
+        assert window.report_credit_choice == (False, "Main Vamp") and not marker.exists()
 
         # Devin on #69: no credit while a save is pending, and a reopened
         # dialog shows the pending choice, not the old one.

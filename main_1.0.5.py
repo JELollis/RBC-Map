@@ -3619,6 +3619,9 @@ class RBCCommunityMap(QMainWindow):
         self._credit_save_seq = 0  # last credit save the user asked for
         self._credit_applied_seq = 0  # last credit save that finished
         self._credit_pending_choice = (False, "")  # what that last Save asked for
+        # Guards the save sequence together with the opt-out marker, so an
+        # older save can't remove a marker a newer opt-out just wrote.
+        self._credit_marker_lock = threading.Lock()
         self._reporting_pref_was_unset = False
 
         # -----------------------
@@ -8832,7 +8835,7 @@ class RBCCommunityMap(QMainWindow):
         with self._credit_save_lock:
             return self._save_report_credit_locked(enabled, name)
 
-    def _save_report_credit_locked(self, enabled: bool, name: str) -> bool:
+    def _save_report_credit_locked(self, enabled: bool, name: str, seq: int | None = None) -> bool:
         name = clean_report_credit(name)
         enabled = bool(enabled and name)
         marker = self._report_credit_off_marker()
@@ -8853,13 +8856,16 @@ class RBCCommunityMap(QMainWindow):
                 self._write_report_credit_off_marker()
             return False
         self._set_report_credit_choice(enabled, name)
-        if marker:
-            try:
-                os.remove(marker)
-            except FileNotFoundError:
-                pass
-            except OSError as e:
-                logging.warning(f"Could not remove the credit opt-out marker: {e}")
+        with self._credit_marker_lock:
+            # A newer Save may have recorded an opt-out meanwhile; only the
+            # latest save may clear the marker.
+            if marker and (seq is None or seq == self._credit_save_seq):
+                try:
+                    os.remove(marker)
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    logging.warning(f"Could not remove the credit opt-out marker: {e}")
         # The name stays out of the log: users attach logs to public issues.
         logging.info("Report credit %s", "on" if enabled else "off")
         return True
@@ -8954,10 +8960,11 @@ class RBCCommunityMap(QMainWindow):
         """
         clean_name = clean_report_credit(name)
         self._credit_pending_choice = (bool(enabled and clean_name), clean_name)
-        self._credit_save_seq += 1  # from here, reports go uncredited until it applies
-        seq = self._credit_save_seq
-        if not (enabled and clean_report_credit(name)):
-            self._write_report_credit_off_marker()
+        with self._credit_marker_lock:
+            self._credit_save_seq += 1  # from here, reports go uncredited until it applies
+            seq = self._credit_save_seq
+            if not (enabled and clean_name):
+                self._write_report_credit_off_marker()
         if not getattr(self, "_credit_save_connected", False):
             self.report_credit_saved.connect(
                 self._on_report_credit_saved, Qt.ConnectionType.QueuedConnection
@@ -8968,7 +8975,7 @@ class RBCCommunityMap(QMainWindow):
             with self._credit_save_lock:
                 if seq != self._credit_save_seq:
                     return  # a later Save replaced this one
-                saved = self._save_report_credit_locked(enabled, name)
+                saved = self._save_report_credit_locked(enabled, name, seq)
                 self._credit_applied_seq = seq
             self.report_credit_saved.emit(saved, bool(enabled))
 
