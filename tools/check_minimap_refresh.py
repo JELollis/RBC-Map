@@ -250,6 +250,7 @@ def minimap_textures_reused_until_theme_changes() -> None:
     namespace = _load_methods({"_update_minimap_texture", "_download_minimap_texture"})
     fetches = []
     bodies = {}
+    redirects = set()
 
     class FakeRequestException(Exception):
         pass
@@ -257,6 +258,7 @@ def minimap_textures_reused_until_theme_changes() -> None:
     class FakeResponse:
         def __init__(self, url):
             self.ok = True
+            self.is_redirect = url in redirects
             body, content_type = bodies.get(url, ([b"png"], "image/png"))
             self._body = body
             self.headers = {"Content-Type": content_type}
@@ -275,8 +277,9 @@ def minimap_textures_reused_until_theme_changes() -> None:
         def loadFromData(self, _data):
             return True
 
-    def fake_get(url, timeout, stream):
+    def fake_get(url, timeout, stream, allow_redirects):
         assert stream is True
+        assert allow_redirects is False, "a redirect could drop to http"
         fetches.append((url, timeout))
         return FakeResponse(url)
 
@@ -329,6 +332,11 @@ def minimap_textures_reused_until_theme_changes() -> None:
     update_texture(app, "transit", "https://example.test/page.png", True)
     assert "tavern" not in app.minimap_texture_pixmaps
     assert "transit" not in app.minimap_texture_pixmaps
+
+    # A redirect is not followed and gives no texture.
+    redirects.add("https://example.test/moved.png")
+    update_texture(app, "guild", "https://example.test/moved.png", True)
+    assert "guild" not in app.minimap_texture_pixmaps
 
 
 def failed_redraw_releases_update_guard() -> None:

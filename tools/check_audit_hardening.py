@@ -142,9 +142,8 @@ def community_merge_skips_only_bad_entry() -> None:
 
         app = SimpleNamespace(_upsert_building=upsert)
         inserted = namespace["fetch_and_merge_community_buildings"](app)
-        assert inserted == 2, (inserted, upserts)
-        assert ("bank", "Bank of Here", "12", "1st") in upserts
-        assert ("pub", "Good Tavern", "A", "2nd") in upserts
+        assert inserted == 1, (inserted, upserts)
+        assert upserts == [("pub", "Good Tavern", "A", "2nd")], "non-string fields skip only their entry"
 
 
 def main() -> None:

@@ -4300,8 +4300,10 @@ class RBCCommunityMap(QMainWindow):
             logging.debug("Minimap texture skipped (not https): %s", image_url)
             return None
         try:
-            with requests.get(image_url, timeout=5, stream=True) as response:
-                if not response.ok:
+            # No redirects: a redirect could drop to http, or send a large
+            # body that requests reads before the cap applies.
+            with requests.get(image_url, timeout=5, stream=True, allow_redirects=False) as response:
+                if not response.ok or response.is_redirect:
                     return None
                 content_type = response.headers.get("Content-Type", "")
                 if content_type and not content_type.lower().startswith("image/"):
@@ -8518,11 +8520,12 @@ class RBCCommunityMap(QMainWindow):
                     if not isinstance(entry, dict):
                         continue
                     kind = entry.get("kind")
-                    # Coerce like update_database: one non-string field must
-                    # skip only this entry, not abort the whole merge (CWE-20).
-                    name = str(entry.get("name") or "").strip()
-                    col = str(entry.get("column") or "").strip()
-                    row = str(entry.get("row") or "").strip()
+                    # A non-string field (e.g. a numeric column) is not a street
+                    # label: skip only this entry, not the whole merge (CWE-20).
+                    fields = [entry.get(key) for key in ("name", "column", "row")]
+                    if not all(isinstance(value, str) for value in fields):
+                        continue
+                    name, col, row = (value.strip() for value in fields)
                     if kind not in BUILDING_CLASS_MAP or not name or not col or not row:
                         continue
                     # Movers come via locations.json; skip if any slip in here.
