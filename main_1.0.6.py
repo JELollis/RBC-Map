@@ -4323,7 +4323,7 @@ class RBCCommunityMap(QMainWindow):
                     return None
                 content_type = response.headers.get("Content-Type", "")
                 if content_type and not content_type.lower().startswith("image/"):
-                    logging.debug("Minimap texture skipped: content type %s", content_type[:64])
+                    logging.debug("Minimap texture skipped: not an image")
                     return None
                 declared = response.headers.get("Content-Length", "")
                 # A digit string can still fail int() (e.g. too many digits);
