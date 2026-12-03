@@ -155,11 +155,11 @@ pre {
 </section>
 <section id="CSS_Customization">
 <h2>CSS Customization Dialog</h2>
-<p>The CSS Customization Dialog (Settings → CSS Customization) restyles the game page shown in the embedded browser using Cascading Style Sheets (CSS). Styles are kept in named profiles, and nothing is saved until you click <strong>Apply</strong>.</p>
+<p>The CSS Customization Dialog (Settings → CSS Customization) restyles the game page shown in the embedded browser using Cascading Style Sheets (CSS). Styles are kept in named profiles. Edits to a profile's CSS are saved only when you click <strong>Apply</strong>; creating or deleting a profile takes effect immediately.</p>
 <img alt="CSS Profile List" src="images/CSS Customization 1.png" width="450"/>
 <h3>Profiles</h3>
 <ul>
-<li>Choose a profile from the <strong>Profile</strong> list, or click <strong>New</strong> to create one and <strong>Delete</strong> to remove one. The Default profile cannot be deleted.</li>
+<li>Choose a profile from the <strong>Profile</strong> list, or click <strong>New</strong> to create one and <strong>Delete</strong> to remove one. Both are saved at once, and <strong>Cancel</strong> does not undo them: a deleted profile and its CSS are gone, and deleting the profile in use switches the app back to Default. The Default profile cannot be deleted. Use <strong>Save .css</strong> first if you may want a profile back.</li>
 <li>The app ships a ready-made <strong>Fern</strong> profile alongside Default.</li>
 </ul>
 <h3>Simple Mode</h3>
@@ -178,7 +178,7 @@ pre {
 </ul>
 <h3>Applying</h3>
 <ul>
-<li><strong>Apply</strong> saves the profile and applies it to the game page; <strong>Cancel</strong> closes the dialog without saving.</li>
+<li><strong>Apply</strong> saves your CSS edits and applies the profile to the game page; <strong>Cancel</strong> closes the dialog and discards unapplied CSS edits (profiles already created or deleted stay that way).</li>
 </ul>
 <p>This dialog is intended for players comfortable with web styling, or who want a personalized look for the game page.</p>
 </section>
