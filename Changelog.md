@@ -1228,4 +1228,9 @@ were never released separately; their changes ship here as 1.0.5.
   when the setting can't be saved to the database (for example while it is
   locked): the opt-out is kept in a small file beside the database, and if
   that fails too, the app says the setting may turn back on at restart.
+- Discovered-location reports are now retried instead of being lost for the
+  rest of the session: a sighting only counts as sent after the server
+  accepts it (HTTP errors and connection failures release it for the next
+  sighting), and sightings queued while reporting is off stay reportable
+  once it is turned on.
 - Bumped the version to 1.0.6; the entry point is now `main_1.0.6.py`.

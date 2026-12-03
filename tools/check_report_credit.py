@@ -39,7 +39,7 @@ MODULE_CONSTANTS = {
 METHODS = ("_load_report_credit", "save_report_credit", "_save_report_credit_locked", "_finish_report_credit_save", "_report_credit_off_marker",
            "_write_report_credit_off_marker",
            "_set_report_credit_choice", "_start_report_credit_save", "_on_report_credit_saved", "_shown_report_credit", "_ask_reporting_consent",
-           "_apply_consent_credit", "_save_credit_off_now", "_flush_reports")
+           "_apply_consent_credit", "_save_credit_off_now", "_flush_reports", "_release_reports")
 
 
 def _namespace(conn: sqlite3.Connection, dialog_cls=QDialog) -> dict:
@@ -63,7 +63,8 @@ def _namespace(conn: sqlite3.Connection, dialog_cls=QDialog) -> dict:
         "VERSION_NUMBER": "test",
         "sqlite3": SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error),
         "requests": SimpleNamespace(
-            post=lambda url, json, timeout: posts.append(json) or SimpleNamespace(status_code=200),
+            post=lambda url, json, timeout: posts.append(json) or SimpleNamespace(
+                status_code=200, raise_for_status=lambda: None),
             RequestException=Exception,
         ),
         "threading": SimpleNamespace(Thread=_thread, Lock=threading.Lock),
@@ -102,6 +103,7 @@ def _window(namespace: dict, conn: sqlite3.Connection):
     window._credit_opt_out_held = False
     window._credit_pending_choice = (False, "")
     window.report_credit_choice = window._load_report_credit()
+    window._seen_buildings = set()
     return window
 
 
@@ -234,7 +236,7 @@ def check_save_waits_for_send_in_flight() -> None:
         sent.append(json)
         started.set()
         assert release.wait(5), "test timed out"
-        return SimpleNamespace(status_code=200)
+        return SimpleNamespace(status_code=200, raise_for_status=lambda: None)
 
     ns["requests"].post = slow_post
     window._flush_reports(report)
@@ -473,7 +475,7 @@ def check_dialog_save_does_not_block_ui() -> None:
     def slow_post(url, json, timeout):
         started.set()
         assert release.wait(5), "test timed out"
-        return SimpleNamespace(status_code=200)
+        return SimpleNamespace(status_code=200, raise_for_status=lambda: None)
 
     ns["requests"].post = slow_post
     window._flush_reports([{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}])
@@ -916,6 +918,62 @@ def check_dialog() -> None:
     assert not ns["queued"], "credit left off stays off without a save"
 
 
+def check_failed_sends_are_retried() -> None:
+    """A sighting counts as sent only after a 2xx; failed and gated-off sends
+    release it so the next eligible sighting retries (audit A1 / finding 3)."""
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    report = [{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}]
+    sig = ("shop", "Interesting Times", "Buzzard|76th")
+
+    # Delivered: the signature stays seen, so it is not sent twice.
+    window._seen_buildings.add(sig)
+    window._flush_reports(report)
+    _send_all(ns)
+    assert sig in window._seen_buildings, "an acknowledged sighting stays suppressed"
+    assert len(ns["posts"]) == 1
+
+    # HTTP error status: raise_for_status must turn it into a failed send.
+    def error_post(url, json, timeout):
+        ns["posts"].append(json)
+        return SimpleNamespace(status_code=500, raise_for_status=Mock(side_effect=Exception("HTTP 500")))
+
+    ns["requests"].post = error_post
+    window._seen_buildings.add(sig)
+    window._flush_reports(report)
+    _send_all(ns)
+    assert sig not in window._seen_buildings, "a failed send releases the sighting for retry"
+    assert len(ns["posts"]) == 2
+
+    # Transport failure: same release.
+    def down_post(url, json, timeout):
+        raise Exception("connection refused")
+
+    ns["requests"].post = down_post
+    window._seen_buildings.add(sig)
+    window._flush_reports(report)
+    _send_all(ns)
+    assert sig not in window._seen_buildings, "a transport failure releases the sighting"
+
+    # Reporting gated off: nothing is sent and the sighting stays reportable.
+    ns["requests"].post = lambda url, json, timeout: ns["posts"].append(json) or SimpleNamespace(
+        status_code=200, raise_for_status=lambda: None)
+    window.location_reporting_enabled = False
+    window._seen_buildings.add(sig)
+    window._flush_reports(report)
+    assert sig not in window._seen_buildings, "a gated-off send releases the sighting"
+    assert len(ns["posts"]) == 2, "still nothing posted while reporting is off"
+
+    # Once eligible again, a fresh sighting of it reports normally.
+    window.location_reporting_enabled = True
+    window._seen_buildings.add(sig)
+    window._flush_reports(report)
+    _send_all(ns)
+    assert len(ns["posts"]) == 3
+    assert sig in window._seen_buildings
+
+
 def main() -> None:
     app = QApplication.instance() or QApplication([])
     check_defaults_and_cleaning()
@@ -937,6 +995,7 @@ def main() -> None:
     check_opt_out_without_storage_keeps_sharing_off()
     check_db_lock_serializes_overlapping_writes()
     check_consent_dialog_fits_short_screen()
+    check_failed_sends_are_retried()
     del app
     print("Report credit checks passed.")
 

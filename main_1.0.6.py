@@ -6857,6 +6857,17 @@ class RBCCommunityMap(QMainWindow):
         for r in reports:
             self._seen_buildings.add((r["cls"], r["name"], f"{r['col']}|{r['row']}"))
 
+    def _release_reports(self, reports: list[dict]) -> None:
+        """Let failed or gated-off sends be retried on the next sighting.
+
+        ``_seen_buildings`` doubles as the in-flight set: a signature stays
+        while its POST is on the wire and after a successful send, but is
+        dropped when nothing was delivered so a later sighting reports it
+        again instead of being suppressed for the rest of the session.
+        """
+        for r in reports:
+            self._seen_buildings.discard((r["cls"], r["name"], f"{r['col']}|{r['row']}"))
+
     def learn_guild_from_arrival(self, html: str) -> None:
         """Learn a guild's location when standing on it (AUD-072).
 
@@ -6983,7 +6994,13 @@ class RBCCommunityMap(QMainWindow):
         sent - never position or coins. A character name goes out as
         ``credit`` only while the user has opted in to reporter credit.
         """
-        if not reports or not self.location_reporting_enabled:
+        if not reports:
+            return
+        if not self.location_reporting_enabled:
+            # Nothing was sent, so these sightings stay reportable: a later
+            # eligible sighting (for example after reporting is turned on)
+            # must not find them suppressed for the rest of the session.
+            self._release_reports(reports)
             return
 
         built_choice = self.report_credit_choice
@@ -7013,6 +7030,7 @@ class RBCCommunityMap(QMainWindow):
             # (CWE-367).
             with self._report_send_lock:
                 if not self.location_reporting_enabled:
+                    self._release_reports(reports)
                     return
                 enabled, name = self.report_credit_choice
                 # While a credit save is pending (the user may just have
@@ -7025,11 +7043,13 @@ class RBCCommunityMap(QMainWindow):
                                     for r in payload["reports"]]}
                 try:
                     resp = requests.post(REPORT_LOCATION_URL, json=body, timeout=REPORT_TIMEOUT)
+                    resp.raise_for_status()
                     logging.debug(
                         "Reported %d location(s); server responded %s",
                         len(payload["reports"]), resp.status_code,
                     )
                 except requests.RequestException as e:
+                    self._release_reports(reports)
                     logging.info("Location report skipped (will retry on next sighting): %s", e)
 
         threading.Thread(target=_send, name="location-report", daemon=True).start()
