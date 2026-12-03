@@ -4310,7 +4310,13 @@ class RBCCommunityMap(QMainWindow):
                     logging.debug("Minimap texture skipped (%s): %s", content_type, image_url)
                     return None
                 declared = response.headers.get("Content-Length", "")
-                if declared.isdigit() and int(declared) > MINIMAP_TEXTURE_MAX_BYTES:
+                # A digit string can still fail int() (e.g. too many digits);
+                # then fall back to the streamed-byte cap below.
+                try:
+                    declared_bytes = int(declared) if declared.isascii() and declared.isdigit() else None
+                except ValueError:
+                    declared_bytes = None
+                if declared_bytes is not None and declared_bytes > MINIMAP_TEXTURE_MAX_BYTES:
                     logging.debug("Minimap texture too large: %s", image_url)
                     return None
                 chunks, total = [], 0

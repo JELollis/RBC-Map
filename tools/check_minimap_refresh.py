@@ -251,6 +251,7 @@ def minimap_textures_reused_until_theme_changes() -> None:
     fetches = []
     bodies = {}
     redirects = set()
+    lengths = {}
 
     class FakeRequestException(Exception):
         pass
@@ -262,6 +263,8 @@ def minimap_textures_reused_until_theme_changes() -> None:
             body, content_type = bodies.get(url, ([b"png"], "image/png"))
             self._body = body
             self.headers = {"Content-Type": content_type}
+            if url in lengths:
+                self.headers["Content-Length"] = lengths[url]
 
         def __enter__(self):
             return self
@@ -332,6 +335,14 @@ def minimap_textures_reused_until_theme_changes() -> None:
     update_texture(app, "transit", "https://example.test/page.png", True)
     assert "tavern" not in app.minimap_texture_pixmaps
     assert "transit" not in app.minimap_texture_pixmaps
+
+    # An absurd Content-Length can't raise; the streamed cap still applies.
+    lengths["https://example.test/huge-header.png"] = "9" * 5000
+    lengths["https://example.test/declared-big.png"] = "999"
+    update_texture(app, "alley", "https://example.test/huge-header.png", True)
+    update_texture(app, "lair", "https://example.test/declared-big.png", True)
+    assert isinstance(app.minimap_texture_pixmaps["alley"], FakePixmap)
+    assert "lair" not in app.minimap_texture_pixmaps
 
     # A redirect is not followed and gives no texture.
     redirects.add("https://example.test/moved.png")
