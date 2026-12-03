@@ -459,7 +459,8 @@ def malformed_payload_is_reported(root: Path) -> None:
     make_database(db)
     try:
         FakeMap(db).update({"guilds": []})
-    except AttributeError:
+    except ValueError as exc:
+        assert "guilds" in str(exc)
         return
     raise AssertionError("malformed guild payload was swallowed")
 
@@ -518,6 +519,9 @@ def startup_worker_reports_database_failure(root: Path) -> None:
     worker.finished = Signal()
     worker.app = FailingApp()
     worker.REQUEST_TIMEOUT = 10
+    namespace["QThread"] = SimpleNamespace(
+        currentThread=lambda: SimpleNamespace(isInterruptionRequested=lambda: False),
+    )
     namespace["fetch_location_update"] = lambda **kwargs: {"guilds": {}, "shops": {}}
     method(worker)
     assert events[-1][0] is False
@@ -600,6 +604,101 @@ def valid_buildings_replace_snapshot(root: Path) -> None:
         conn.close()
 
 
+def partial_mover_snapshot_preserves_missing_data(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    old_timestamp = "2026-01-01 00:00:00 UTC"
+    new_timestamp = "2026-01-02 00:00:00 UTC"
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO settings VALUES ('locations_last_updated', ?)", (old_timestamp,))
+        conn.execute("INSERT INTO shops (Name, `Column`, Row) VALUES ('Known Shop', 'A', '1st')")
+        conn.execute("INSERT INTO guilds (Name, `Column`, Row, next_update) VALUES ('Known Guild', 'B', '2nd', '2026-01-03')")
+
+    def assert_saved_state(shop_location, guild_location, timestamp):
+        conn = sqlite3.connect(db)
+        try:
+            assert conn.execute("SELECT `Column`, Row FROM shops").fetchone() == shop_location
+            assert conn.execute("SELECT `Column`, Row, next_update FROM guilds").fetchone() == guild_location
+            assert conn.execute("SELECT setting_value FROM settings").fetchone() == (timestamp,)
+        finally:
+            conn.close()
+
+    FakeMap(db).update({"buildings": {}, "last_updated": new_timestamp})
+    assert_saved_state(("A", "1st"), ("B", "2nd", "2026-01-03"), old_timestamp)
+
+    FakeMap(db).update({"shops": {}, "last_updated": new_timestamp})
+    assert_saved_state(("NA", "NA"), ("B", "2nd", "2026-01-03"), old_timestamp)
+
+    try:
+        FakeMap(db).update({"guilds": {}, "shops": {"Bad entry": []}, "last_updated": new_timestamp})
+    except ValueError as exc:
+        assert "shops" in str(exc)
+    else:
+        raise AssertionError("malformed mover entry was accepted")
+    assert_saved_state(("NA", "NA"), ("B", "2nd", "2026-01-03"), old_timestamp)
+
+    FakeMap(db).update({"shops": {}, "guilds": {}, "last_updated": new_timestamp})
+    assert_saved_state(("NA", "NA"), ("NA", "NA", None), new_timestamp)
+
+
+def startup_close_waits_for_worker(_root: Path) -> None:
+    if not _qt_widgets():
+        raise AssertionError("Qt is required for the startup shutdown check")
+    # Qt can abort the process if a live child QThread is destroyed.
+    probe = """
+import runpy
+import sys
+from threading import Event
+from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
+from PySide6.QtWidgets import QApplication, QMainWindow
+
+app_class = runpy.run_path(sys.argv[1])["RBCCommunityMap"]
+entered = Event()
+release = Event()
+interrupted = []
+
+class SlowWorker(QObject):
+    finished = Signal(bool, str)
+
+    def __init__(self, app):
+        super().__init__()
+
+    @Slot()
+    def run(self):
+        entered.set()
+        assert release.wait(5), "test never released the worker"
+        interrupted.append(QThread.currentThread().isInterruptionRequested())
+        self.finished.emit(False, "Canceled")
+
+class Window(app_class):
+    def __init__(self):
+        QMainWindow.__init__(self)
+
+    def _set_status(self, message):
+        pass
+
+app_class._start_startup_update.__globals__["StartupUpdateWorker"] = SlowWorker
+app = QApplication([])
+window = Window()
+window.show()
+window._start_startup_update()
+assert entered.wait(5), "startup worker did not run"
+assert not window.close(), "closing must wait for the worker"
+assert window.isVisible(), "the last window must keep the event loop alive"
+QTimer.singleShot(0, release.set)
+QTimer.singleShot(6000, app.quit)
+assert app.exec() == 0
+assert interrupted == [True]
+assert window.startup_thread is None and not window.isVisible()
+"""
+    env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
+    result = subprocess.run(
+        [sys.executable, "-c", probe, str(MAIN)],
+        env=env, capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 0, f"shutdown check exited {result.returncode}: {result.stderr}"
+
+
 def run_case(name, case) -> None:
     temp = tempfile.mkdtemp()
     try:
@@ -614,6 +713,8 @@ for case in (
     shops_remain_available_without_coordinates,
     shop_viewer_displays_unknown_coordinates_as_blank,
     malformed_payload_is_reported,
+    partial_mover_snapshot_preserves_missing_data,
+    startup_close_waits_for_worker,
     manual_update_reports_database_failure,
     startup_worker_reports_database_failure,
     missing_buildings_preserves_local_data,

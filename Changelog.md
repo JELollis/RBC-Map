@@ -1117,6 +1117,9 @@ were never released separately; their changes ship here as 1.0.5.
 
 ## Development fixes on `dev`
 
+- Closing the app during its startup data refresh now waits for the worker to stop before exiting.
+- Partial refreshes preserve shop or guild data the server omitted. The shared freshness timestamp advances only when both datasets are present.
+
 - Newly learned shop, guild, and community-building locations refresh the
   in-session minimap without loading saved credentials or requiring a manual
   data update. Discovery refreshes reuse the active theme's cached

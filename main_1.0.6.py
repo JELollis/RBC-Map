@@ -3459,6 +3459,7 @@ class StartupUpdateWorker(QObject):
     def run(self) -> None:
         """Fetch location data and write it to the DB, emitting result signals."""
         self.started.emit()
+        thread = QThread.currentThread()
 
         try:
             data = fetch_location_update(
@@ -3468,6 +3469,9 @@ class StartupUpdateWorker(QObject):
                 known_timestamp=self.app.get_locations_last_updated(),
             )
 
+            if thread.isInterruptionRequested():
+                self.finished.emit(False, "Startup update canceled")
+                return
             if data is None:
                 logging.info("[Startup] Local data already current; no update needed")
                 msg = "Data already up to date"
@@ -3479,10 +3483,11 @@ class StartupUpdateWorker(QObject):
             # Pull crowdsourced non-mover buildings regardless of the locations
             # cooldown (independent data set). Network + DB only here; the UI
             # redraw happens in _on_startup_update_finished on the main thread.
-            try:
-                self.app.fetch_and_merge_community_buildings(timeout=self.REQUEST_TIMEOUT)
-            except Exception as exc:
-                logging.warning("[Startup] Community buildings merge failed: %s", exc)
+            if not thread.isInterruptionRequested():
+                try:
+                    self.app.fetch_and_merge_community_buildings(timeout=self.REQUEST_TIMEOUT)
+                except Exception as exc:
+                    logging.warning("[Startup] Community buildings merge failed: %s", exc)
 
             self.finished.emit(True, msg)
 
@@ -3761,6 +3766,7 @@ class RBCCommunityMap(QMainWindow):
         Start the background startup data update worker.
         """
         try:
+            self._close_after_startup_update = False
             self.startup_worker = StartupUpdateWorker(self)
             self.startup_thread = QThread(self)
 
@@ -3770,6 +3776,7 @@ class RBCCommunityMap(QMainWindow):
 
             self.startup_worker.finished.connect(self.startup_thread.quit)
             self.startup_worker.finished.connect(self.startup_worker.deleteLater)
+            self.startup_thread.finished.connect(self._on_startup_thread_finished)
             self.startup_thread.finished.connect(self.startup_thread.deleteLater)
 
             self.startup_thread.start()
@@ -3777,6 +3784,26 @@ class RBCCommunityMap(QMainWindow):
 
         except Exception as e:
             logging.error(f"Failed to start startup update worker: {e}")
+
+    def closeEvent(self, event) -> None:
+        # The last window must stay open until its worker has finished. Leaving
+        # the Qt event loop sooner can destroy a running child QThread.
+        thread = getattr(self, "startup_thread", None)
+        if thread is not None and thread.isRunning():
+            event.ignore()
+            if not self._close_after_startup_update:
+                self._close_after_startup_update = True
+                thread.requestInterruption()
+                self._set_status("Closing after the startup update stops…")
+            return
+        super().closeEvent(event)
+
+    @pyqtSlot()
+    def _on_startup_thread_finished(self) -> None:
+        self.startup_thread = None
+        self.startup_worker = None
+        if self._close_after_startup_update:
+            self.close()
 
     def resizeEvent(self, event) -> None:
         """Keep the navigation panel usable as the window is resized."""
@@ -3889,6 +3916,8 @@ class RBCCommunityMap(QMainWindow):
         timer.start(max(1000, wait))
 
     def _on_startup_update_finished(self, ok: bool, msg: str):
+        if getattr(self, "_close_after_startup_update", False):
+            return
         # Refresh any UI that depends on DB state (no heavy work here)
         try:
             if hasattr(self, "refresh_all_dropdowns"):
@@ -8267,6 +8296,15 @@ class RBCCommunityMap(QMainWindow):
         while preserving Peacekeeper's Missions.
         """
         try:
+            mover_sections = {}
+            for table in MOVER_TABLES:
+                if table not in data:
+                    continue
+                section = data[table]
+                if not isinstance(section, dict) or any(not isinstance(entry, dict) for entry in section.values()):
+                    raise ValueError(f"Invalid {table} section in locations snapshot")
+                mover_sections[table] = section
+
             with sqlite3.connect(DB_PATH) as conn:
                 cursor = conn.cursor()
                 # Take the write lock before reading in-game sightings, so a
@@ -8286,25 +8324,26 @@ class RBCCommunityMap(QMainWindow):
                     cutoff = str(server_last_updated)[:19]
                     # Both clocks record whole seconds. Prefer a local sighting
                     # on a tie so a later observation in that second survives.
-                    for table in MOVER_TABLES:
+                    for table in mover_sections:
                         learned_after_snapshot[table] = cursor.execute(
                             f"SELECT Name, `Column`, Row, learned_at FROM {table} "
                             "WHERE learned_at >= ? AND `Column` <> 'NA' AND Row <> 'NA'",
                             (cutoff,),
                         ).fetchall()
 
-                # Clear old locations except Peacekeepers
-                cursor.execute("""
-                    UPDATE guilds
-                    SET `Column` = 'NA', `Row` = 'NA', `next_update` = ?, `last_scraped` = ?
-                    WHERE Name NOT LIKE 'Peacekeepers Mission%'""",
-                               (guilds_next, scrape_timestamp)
-                               )
-                cursor.execute("""
-                    UPDATE shops
-                    SET `Column` = 'NA', `Row` = 'NA', `next_update` = ?, `last_scraped` = ?""",
-                               (shops_next, scrape_timestamp)
-                               )
+                # A missing section says nothing about this dataset. An
+                # explicitly empty mapping still clears its old locations.
+                if "guilds" in mover_sections:
+                    cursor.execute("""
+                        UPDATE guilds
+                        SET `Column` = 'NA', `Row` = 'NA', `next_update` = ?, `last_scraped` = ?
+                        WHERE Name NOT LIKE 'Peacekeepers Mission%'""",
+                                   (guilds_next, scrape_timestamp))
+                if "shops" in mover_sections:
+                    cursor.execute("""
+                        UPDATE shops
+                        SET `Column` = 'NA', `Row` = 'NA', `next_update` = ?, `last_scraped` = ?""",
+                                   (shops_next, scrape_timestamp))
 
                 # Two feed spellings of one place resolve to the same real name
                 # (AUD-059); a later one without a location must not overwrite
@@ -8315,7 +8354,7 @@ class RBCCommunityMap(QMainWindow):
                     return str(col or "NA").upper() != "NA" and str(row or "NA").upper() != "NA"
 
                 # Insert guilds
-                for key, entry in data.get("guilds", {}).items():
+                for key, entry in mover_sections.get("guilds", {}).items():
                     name = real_location_name("guild", entry.get("display", key))
                     col = entry.get("column", "NA")
                     row = entry.get("row", "NA")
@@ -8330,7 +8369,7 @@ class RBCCommunityMap(QMainWindow):
                                    )
 
                 # Insert shops
-                for key, entry in data.get("shops", {}).items():
+                for key, entry in mover_sections.get("shops", {}).items():
                     name = real_location_name("shop", entry.get("display", key))
                     col = entry.get("column", "NA")
                     row = entry.get("row", "NA")
@@ -8410,7 +8449,8 @@ class RBCCommunityMap(QMainWindow):
                 # Record the server's own data timestamp so later /refresh
                 # "cooldown" responses can be compared against what we hold
                 # (see get_locations_last_updated / fetch_location_update).
-                if server_last_updated:
+                # Partial snapshots cannot advance the shared mover watermark.
+                if server_last_updated and len(mover_sections) == len(MOVER_TABLES):
                     cursor.execute(
                         """
                         INSERT INTO settings (setting_name, setting_value)
