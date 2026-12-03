@@ -65,6 +65,7 @@ def _namespace(conn: sqlite3.Connection, dialog_cls=QDialog) -> dict:
         "requests": SimpleNamespace(
             post=lambda url, json, timeout: posts.append(json) or SimpleNamespace(
                 status_code=200, raise_for_status=lambda: None),
+            HTTPError=type("HTTPError", (Exception,), {}),
             RequestException=Exception,
         ),
         "threading": SimpleNamespace(Thread=_thread, Lock=threading.Lock),
@@ -935,16 +936,38 @@ def check_failed_sends_are_retried() -> None:
     assert len(ns["posts"]) == 1
 
     # HTTP error status: raise_for_status must turn it into a failed send.
-    def error_post(url, json, timeout):
-        ns["posts"].append(json)
-        return SimpleNamespace(status_code=500, raise_for_status=Mock(side_effect=Exception("HTTP 500")))
+    # A 5xx is transient, so the sighting is released for retry.
+    def http_error_post(status):
+        def post(url, json, timeout):
+            ns["posts"].append(json)
+            err = ns["requests"].HTTPError(f"HTTP {status}")
+            err.response = SimpleNamespace(status_code=status)
+            return SimpleNamespace(status_code=status, raise_for_status=Mock(side_effect=err))
+        return post
 
-    ns["requests"].post = error_post
+    ns["requests"].post = http_error_post(500)
     window._seen_buildings.add(sig)
     window._flush_reports(report)
     _send_all(ns)
-    assert sig not in window._seen_buildings, "a failed send releases the sighting for retry"
+    assert sig not in window._seen_buildings, "a 5xx releases the sighting for retry"
     assert len(ns["posts"]) == 2
+
+    # A permanent 4xx rejection keeps the signature seen: retrying it on
+    # every page would re-POST a report the server can never accept.
+    ns["requests"].post = http_error_post(422)
+    window._seen_buildings.add(sig)
+    window._flush_reports(report)
+    _send_all(ns)
+    assert sig in window._seen_buildings, "a 4xx rejection stays suppressed"
+    assert len(ns["posts"]) == 3
+
+    # 429 is transient like 5xx: released for retry.
+    ns["requests"].post = http_error_post(429)
+    window._seen_buildings.add(sig)
+    window._flush_reports(report)
+    _send_all(ns)
+    assert sig not in window._seen_buildings, "a 429 releases the sighting for retry"
+    assert len(ns["posts"]) == 4
 
     # Transport failure: same release.
     def down_post(url, json, timeout):
@@ -963,14 +986,14 @@ def check_failed_sends_are_retried() -> None:
     window._seen_buildings.add(sig)
     window._flush_reports(report)
     assert sig not in window._seen_buildings, "a gated-off send releases the sighting"
-    assert len(ns["posts"]) == 2, "still nothing posted while reporting is off"
+    assert len(ns["posts"]) == 4, "still nothing posted while reporting is off"
 
     # Once eligible again, a fresh sighting of it reports normally.
     window.location_reporting_enabled = True
     window._seen_buildings.add(sig)
     window._flush_reports(report)
     _send_all(ns)
-    assert len(ns["posts"]) == 3
+    assert len(ns["posts"]) == 5
     assert sig in window._seen_buildings
 
 

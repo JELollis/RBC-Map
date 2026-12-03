@@ -7054,9 +7054,17 @@ class RBCCommunityMap(QMainWindow):
                         "Reported %d location(s); server responded %s",
                         len(payload["reports"]), resp.status_code,
                     )
+                except requests.HTTPError as e:
+                    # A permanent rejection (4xx other than 429) can never
+                    # succeed on retry; keep the signatures seen so the
+                    # building is not re-POSTed on every page this session.
+                    status = e.response.status_code if e.response is not None else None
+                    if status is None or status >= 500 or status == 429:
+                        self._release_reports(reports)
+                    logging.info("Location report rejected (HTTP %s)", status)
                 except requests.RequestException as e:
                     self._release_reports(reports)
-                    logging.info("Location report skipped (will retry on next sighting): %s", e)
+                    logging.info("Location report skipped (will retry on next sighting): %s", type(e).__name__)
 
         threading.Thread(target=_send, name="location-report", daemon=True).start()
 
