@@ -25,7 +25,7 @@ sudo pacman -U rbc-map-&lt;version&gt;-&lt;release&gt;-x86_64.pkg.tar.zst</code>
 <p>Replace the placeholders with the release you downloaded; the Fedora and Arch file names also carry the distribution's own release tag. Unlock the desktop keyring before the first launch, as described under <strong>Keyring setup</strong> below. The source instructions on this page remain the alternative for other distributions and for development.</p>
 
 <h2>Install the system packages</h2>
-<p>Linux Mint 22.x and Ubuntu 24.04 do not provide the required PySide6 + Qt WebEngine modules as native packages. Install the runtime libraries below, then install the pinned Python wheels in a virtual environment:</p>
+<p>Linux Mint 22.x and Ubuntu 24.04 do not provide the required PySide6 + Qt WebEngine modules as native packages. Install the runtime libraries below, then install the Python packages from <code>requirements.txt</code> in a virtual environment:</p>
 <pre><code>sudo apt update
 sudo apt install -y python3 python3-pip python3-venv \
   ca-certificates libsqlite3-0 libssl3t64 libglib2.0-0t64 \
