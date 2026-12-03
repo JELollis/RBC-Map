@@ -114,10 +114,23 @@ def check_log_file_path_contained() -> None:
         (logs / "app.log").write_text("x")
         viewer = SimpleNamespace(log_directory=str(logs))
         path = ns["_log_file_path"](viewer, "app.log")
-        assert path == os.path.realpath(str(logs / "app.log"))
+        assert os.path.normpath(path) == os.path.normpath(str(logs / "app.log"))
         for bad in ("..", ".", "", "nonexistent-dir/../../x"):
             result = ns["_log_file_path"](viewer, bad)
             assert result is None or os.path.commonpath((os.path.realpath(result), os.path.realpath(str(logs)))) == os.path.realpath(str(logs)), bad
+
+        # A listed symlink resolves inside the directory for containment, but
+        # the returned lexical path lets delete_log unlink the link itself.
+        (logs / "real.log").write_text("x")
+        try:
+            os.symlink(str(logs / "real.log"), str(logs / "link.log"))
+        except OSError:
+            return  # symlink creation needs privileges on some platforms
+        link_path = ns["_log_file_path"](viewer, "link.log")
+        assert os.path.normpath(link_path) == os.path.normpath(str(logs / "link.log"))
+        os.remove(link_path)
+        assert not os.path.lexists(str(logs / "link.log")), "the link entry itself is removed"
+        assert (logs / "real.log").exists(), "deleting the link must keep its target"
 
 
 def main() -> None:

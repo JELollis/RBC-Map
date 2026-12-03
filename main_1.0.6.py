@@ -11741,18 +11741,23 @@ class LogViewer(QDialog):
             apply_theme_to_widget(self, self.color_mappings)
 
     def _log_file_path(self, name: str) -> str | None:
-        """Resolve a log-list entry to a file inside the log directory."""
+        """Resolve a log-list entry to a file inside the log directory.
+
+        Containment is checked on the resolved path, but the lexical path is
+        returned so deleting a listed symlink removes the link itself rather
+        than the file it points at.
+        """
         filename = os.path.basename(name or "")
         if not filename or filename in (".", ".."):
             return None
         root = os.path.realpath(self.log_directory)
-        path = os.path.realpath(os.path.join(root, filename))
+        resolved = os.path.realpath(os.path.join(root, filename))
         try:
-            if os.path.commonpath((path, root)) != root:
+            if os.path.commonpath((resolved, root)) != root:
                 return None
         except ValueError:
             return None
-        return path
+        return os.path.join(self.log_directory, filename)
 
     def load_log(self, item: QListWidgetItem):
         file_path = self._log_file_path(item.text())
