@@ -6562,6 +6562,7 @@ class RBCCommunityMap(QMainWindow):
             return
 
         pending_reports = []
+        queued_sigs = set()
         map_data_changed = False
         try:
             # Runs on every page load: close the connection explicitly instead
@@ -6576,9 +6577,13 @@ class RBCCommunityMap(QMainWindow):
                             map_data_changed = True
                         # Report each building once per session so the shared files
                         # gain anything they lack; the server dedups by location.
+                        # Signatures are marked only after the commit below
+                        # succeeds, so a rolled-back write is reported on the
+                        # next sighting instead of being suppressed for the
+                        # rest of the session.
                         sig = (it["cls"], it["name"], f"{it['col']}|{it['row']}")
-                        if sig not in self._seen_buildings:
-                            self._seen_buildings.add(sig)
+                        if sig not in self._seen_buildings and sig not in queued_sigs:
+                            queued_sigs.add(sig)
                             pending_reports.append(it)
             finally:
                 conn.close()
@@ -6589,6 +6594,7 @@ class RBCCommunityMap(QMainWindow):
 
         # Only share once the local write succeeded; batched + off-thread.
         if pending_reports:
+            self._mark_reported(pending_reports)
             self._flush_reports(pending_reports)
 
         # The learner runs after the page parser has already loaded the current
