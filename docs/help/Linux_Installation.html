@@ -17,6 +17,13 @@ a { color:#8ecbff; }
 <h1>Linux installation and troubleshooting</h1>
 <p>RBC Community Map is tested on Linux Mint Cinnamon. The application uses PySide6 and Qt WebEngine for the embedded browser, and uses the desktop Secret Service through <code>keyring</code> for saved passwords and session cookies.</p>
 
+<h2>Packaged release</h2>
+<p>Each release on the <a href="https://github.com/JELollis/RBC-Map/releases">releases page</a> publishes packages for Debian/Ubuntu, Fedora and Arch that bundle Python and the Qt libraries, so no virtual environment is needed. Every download is a <code>.zip</code>; unzip it and install the package inside with your package manager so the remaining system libraries are resolved:</p>
+<pre><code>sudo apt install ./RBC-Map-&lt;version&gt;-amd64.deb
+sudo dnf install ./rbc-map-&lt;version&gt;-&lt;release&gt;.x86_64.rpm
+sudo pacman -U rbc-map-&lt;version&gt;-&lt;release&gt;-x86_64.pkg.tar.zst</code></pre>
+<p>Replace the placeholders with the release you downloaded; the Fedora and Arch file names also carry the distribution's own release tag. Unlock the desktop keyring before the first launch, as described under <strong>Keyring setup</strong> below. The source instructions on this page remain the alternative for other distributions and for development.</p>
+
 <h2>Install the system packages</h2>
 <p>Linux Mint 22.x and Ubuntu 24.04 do not provide the required PySide6 + Qt WebEngine modules as native packages. Install the runtime libraries below, then install the pinned Python wheels in a virtual environment:</p>
 <pre><code>sudo apt update

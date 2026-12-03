@@ -97,7 +97,10 @@ The instructions in this section run the application from the Python source.
 Starting with the 1.0.5 release, each release publishes a packaged build
 with an installer on the [releases](https://github.com/JELollis/RBC-Map/releases)
 page; installers bundle everything the app needs and require no Python setup.
-For macOS, choose the `arm64` DMG for Apple Silicon or the `x86_64` DMG for Intel.
+Each download is a `.zip` holding the platform package and its SHA-256 checksum file.
+For Windows, unzip the download and run the installer inside it.
+For macOS, unzip the `arm64` download for Apple Silicon or the `x86_64` download for
+Intel, then open the `.dmg` inside it.
 On Debian-based Linux, unzip the downloaded package and install the `.deb` inside it
 with `sudo apt install ./RBC-Map-<version>-amd64.deb`, where `<version>` is the release
 you downloaded (for example `1.0.5`), so APT can resolve the system runtime dependencies.
