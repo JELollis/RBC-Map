@@ -4290,7 +4290,13 @@ class RBCCommunityMap(QMainWindow):
         https images are fetched and the body is capped at
         MINIMAP_TEXTURE_MAX_BYTES; the read runs on the UI thread (CWE-400).
         """
-        if urlparse(image_url).scheme.lower() != "https":
+        try:
+            scheme = urlparse(image_url).scheme.lower()
+        except ValueError:
+            # e.g. "https://[bad/x.png"; skip the texture, keep applying the theme.
+            logging.debug("Minimap texture skipped (malformed URL): %s", image_url)
+            return None
+        if scheme != "https":
             logging.debug("Minimap texture skipped (not https): %s", image_url)
             return None
         try:

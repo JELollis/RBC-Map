@@ -317,7 +317,7 @@ def minimap_textures_reused_until_theme_changes() -> None:
 
     # A theme URL that is not https is never fetched (CWE-918).
     fetches.clear()
-    for url in ("http://example.test/c.png", "file:///etc/passwd", "ftp://x/y.png"):
+    for url in ("http://example.test/c.png", "file:///etc/passwd", "ftp://x/y.png", "https://[bad/x.png"):
         update_texture(app, "bank", url, True)
     assert fetches == []
     assert "bank" not in app.minimap_texture_pixmaps
