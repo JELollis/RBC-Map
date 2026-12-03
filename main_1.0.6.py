@@ -1590,6 +1590,30 @@ def setup_logging(
         return False
 
 
+def redact_url_query(text: str) -> str:
+    """Return ``text`` with everything after the first ``?`` replaced."""
+    return text.split("?", 1)[0] + "?[redacted]" if "?" in text else text
+
+
+class UrlQueryRedactingFilter(logging.Filter):
+    """Keep URL query strings out of urllib3's DEBUG request lines.
+
+    urllib3 logs each request's path and query at DEBUG. A theme's texture
+    URL, or the legacy update token URL, can carry a token there, so the
+    query is redacted before the record reaches the log file (CWE-532).
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                redact_url_query(arg) if isinstance(arg, str) else arg
+                for arg in record.args
+            )
+        return True
+
+
+logging.getLogger("urllib3.connectionpool").addFilter(UrlQueryRedactingFilter())
+
 # Initialize logging at startup
 if not setup_logging(log_level=get_logging_level_from_db()):
     print(

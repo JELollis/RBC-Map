@@ -1,6 +1,7 @@
 """Regression checks for the dev audit hardening fixes.
 
 - The Database Viewer never shows stored passwords or cookie values (CWE-200).
+- urllib3's DEBUG request lines never carry a URL query string (CWE-532).
 - One non-string field in community_buildings.json skips that entry only,
   instead of aborting the whole merge (CWE-20).
 """
@@ -146,7 +147,35 @@ def community_merge_skips_only_bad_entry() -> None:
         assert upserts == [("pub", "Good Tavern", "A", "2nd")], "non-string fields skip only their entry"
 
 
+def urllib3_request_lines_drop_query() -> None:
+    wanted = [
+        node for node in TREE.body
+        if (isinstance(node, ast.FunctionDef) and node.name == "redact_url_query")
+        or (isinstance(node, ast.ClassDef) and node.name == "UrlQueryRedactingFilter")
+    ]
+    assert len(wanted) == 2
+    installed = any(
+        isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and ast.unparse(node.value).startswith("logging.getLogger('urllib3.connectionpool').addFilter(UrlQueryRedactingFilter())")
+        for node in TREE.body
+    )
+    assert installed, "the filter must be installed on urllib3's connectionpool logger"
+    namespace = {"logging": logging}
+    exec(compile(ast.Module(body=wanted, type_ignores=[]), str(MAIN), "exec"), namespace)
+    record = logging.LogRecord(
+        "urllib3.connectionpool", logging.DEBUG, __file__, 1,
+        '%s://%s:%s "%s %s %s" %s %s',
+        ("https", "cdn.example", 443, "GET", "/tex.png?sig=SECRET", "HTTP/1.1", 200, None), None,
+    )
+    assert namespace["UrlQueryRedactingFilter"]().filter(record)
+    message = record.getMessage()
+    assert "SECRET" not in message and "/tex.png?[redacted]" in message, message
+    assert namespace["redact_url_query"]("/plain.png") == "/plain.png"
+
+
 def main() -> None:
+    urllib3_request_lines_drop_query()
     database_viewer_hides_secrets()
     community_merge_skips_only_bad_entry()
     print("all audit hardening checks passed")
