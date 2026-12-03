@@ -7,6 +7,7 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MethodType, SimpleNamespace
+from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
 from entry_point import main_path
@@ -246,32 +247,54 @@ def map_refresh_uses_map_only_load() -> None:
 
 
 def minimap_textures_reused_until_theme_changes() -> None:
-    namespace = _load_methods({"_update_minimap_texture"})
+    namespace = _load_methods({"_update_minimap_texture", "_download_minimap_texture"})
     fetches = []
+    bodies = {}
 
     class FakeRequestException(Exception):
         pass
 
     class FakeResponse:
-        ok = True
-        content = b"png"
+        def __init__(self, url):
+            self.ok = True
+            body, content_type = bodies.get(url, ([b"png"], "image/png"))
+            self._body = body
+            self.headers = {"Content-Type": content_type}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def iter_content(self, chunk_size):
+            assert chunk_size > 0
+            yield from self._body
 
     class FakePixmap:
         def loadFromData(self, _data):
             return True
 
-    fake_requests = SimpleNamespace(
-        RequestException=FakeRequestException,
-        get=lambda url, timeout: fetches.append((url, timeout)) or FakeResponse(),
-    )
+    def fake_get(url, timeout, stream):
+        assert stream is True
+        fetches.append((url, timeout))
+        return FakeResponse(url)
+
+    fake_requests = SimpleNamespace(RequestException=FakeRequestException, get=fake_get)
     fake_py_side6 = SimpleNamespace(QtGui=SimpleNamespace(QPixmap=FakePixmap))
-    namespace.update(requests=fake_requests, PySide6=fake_py_side6)
+    namespace.update(
+        requests=fake_requests,
+        PySide6=fake_py_side6,
+        urlparse=urlparse,
+        MINIMAP_TEXTURE_MAX_BYTES=8,
+    )
     update_texture = namespace["_update_minimap_texture"]
 
     cached = object()
     app = SimpleNamespace(
         minimap_texture_pixmaps={"shop": cached},
         minimap_texture_urls={"shop": "https://example.test/a.png"},
+        _download_minimap_texture=namespace["_download_minimap_texture"],
     )
 
     # Map-data refresh with an unchanged theme: reuse, no download.
@@ -291,6 +314,21 @@ def minimap_textures_reused_until_theme_changes() -> None:
     assert fetches == [("https://example.test/b.png", 5)]
     assert isinstance(app.minimap_texture_pixmaps["shop"], FakePixmap)
     assert app.minimap_texture_urls["shop"] == "https://example.test/b.png"
+
+    # A theme URL that is not https is never fetched (CWE-918).
+    fetches.clear()
+    for url in ("http://example.test/c.png", "file:///etc/passwd", "ftp://x/y.png"):
+        update_texture(app, "bank", url, True)
+    assert fetches == []
+    assert "bank" not in app.minimap_texture_pixmaps
+
+    # An oversized or non-image body is dropped, not loaded (CWE-400).
+    bodies["https://example.test/big.png"] = ([b"12345", b"67890"], "image/png")
+    bodies["https://example.test/page.png"] = ([b"<html>"], "text/html")
+    update_texture(app, "tavern", "https://example.test/big.png", True)
+    update_texture(app, "transit", "https://example.test/page.png", True)
+    assert "tavern" not in app.minimap_texture_pixmaps
+    assert "transit" not in app.minimap_texture_pixmaps
 
 
 def failed_redraw_releases_update_guard() -> None:
