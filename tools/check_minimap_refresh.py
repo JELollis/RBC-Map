@@ -280,11 +280,17 @@ def minimap_textures_reused_until_theme_changes() -> None:
         def loadFromData(self, _data):
             return True
 
-    def fake_get(url, timeout, stream, allow_redirects):
+    closed = []
+
+    def fake_get(url, timeout, stream, allow_redirects, hooks):
         assert stream is True
         assert allow_redirects is False, "a redirect could drop to http"
         fetches.append((url, timeout))
-        return FakeResponse(url)
+        response = FakeResponse(url)
+        response.close = lambda: closed.append(url)
+        # Like requests: the response hook runs before redirect handling,
+        # which would otherwise read the whole redirect body.
+        return hooks["response"](response)
 
     fake_requests = SimpleNamespace(RequestException=FakeRequestException, get=fake_get)
     fake_py_side6 = SimpleNamespace(QtGui=SimpleNamespace(QPixmap=FakePixmap))
@@ -344,10 +350,12 @@ def minimap_textures_reused_until_theme_changes() -> None:
     assert isinstance(app.minimap_texture_pixmaps["alley"], FakePixmap)
     assert "lair" not in app.minimap_texture_pixmaps
 
-    # A redirect is not followed and gives no texture.
+    # A redirect is refused in the response hook, before its body is read,
+    # and gives no texture.
     redirects.add("https://example.test/moved.png")
     update_texture(app, "guild", "https://example.test/moved.png", True)
     assert "guild" not in app.minimap_texture_pixmaps
+    assert closed == ["https://example.test/moved.png"]
 
 
 def failed_redraw_releases_update_guard() -> None:

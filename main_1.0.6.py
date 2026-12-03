@@ -4289,25 +4289,41 @@ class RBCCommunityMap(QMainWindow):
         The URL comes from a theme, which may be a loaded .css file, so only
         https images are fetched and the body is capped at
         MINIMAP_TEXTURE_MAX_BYTES; the read runs on the UI thread (CWE-400).
+        Log lines leave the URL out: a theme URL may carry a token.
         """
         try:
             scheme = urlparse(image_url).scheme.lower()
         except ValueError:
             # e.g. "https://[bad/x.png"; skip the texture, keep applying the theme.
-            logging.debug("Minimap texture skipped (malformed URL): %s", image_url)
+            logging.debug("Minimap texture skipped: malformed URL")
             return None
         if scheme != "https":
-            logging.debug("Minimap texture skipped (not https): %s", image_url)
+            logging.debug("Minimap texture skipped: not https")
             return None
+
+        def refuse_redirect(response, *_args, **_kwargs):
+            # Response hooks run before requests handles a redirect, which
+            # would read the whole redirect body, even with allow_redirects
+            # off, before the cap below applies. A redirect could also drop
+            # to http.
+            if response.is_redirect:
+                response.close()
+                raise requests.RequestException("redirect refused")
+            return response
+
         try:
-            # No redirects: a redirect could drop to http, or send a large
-            # body that requests reads before the cap applies.
-            with requests.get(image_url, timeout=5, stream=True, allow_redirects=False) as response:
+            with requests.get(
+                image_url,
+                timeout=5,
+                stream=True,
+                allow_redirects=False,
+                hooks={"response": refuse_redirect},
+            ) as response:
                 if not response.ok or response.is_redirect:
                     return None
                 content_type = response.headers.get("Content-Type", "")
                 if content_type and not content_type.lower().startswith("image/"):
-                    logging.debug("Minimap texture skipped (%s): %s", content_type, image_url)
+                    logging.debug("Minimap texture skipped: content type %s", content_type[:64])
                     return None
                 declared = response.headers.get("Content-Length", "")
                 # A digit string can still fail int() (e.g. too many digits);
@@ -4317,18 +4333,19 @@ class RBCCommunityMap(QMainWindow):
                 except ValueError:
                     declared_bytes = None
                 if declared_bytes is not None and declared_bytes > MINIMAP_TEXTURE_MAX_BYTES:
-                    logging.debug("Minimap texture too large: %s", image_url)
+                    logging.debug("Minimap texture skipped: too large")
                     return None
                 chunks, total = [], 0
                 for chunk in response.iter_content(chunk_size=65536):
                     total += len(chunk)
                     if total > MINIMAP_TEXTURE_MAX_BYTES:
-                        logging.debug("Minimap texture too large: %s", image_url)
+                        logging.debug("Minimap texture skipped: too large")
                         return None
                     chunks.append(chunk)
                 return b"".join(chunks)
         except (requests.RequestException, OSError) as exc:
-            logging.debug("Minimap texture unavailable: %s", exc)
+            # The exception text can include the URL; log only its type.
+            logging.debug("Minimap texture unavailable: %s", type(exc).__name__)
             return None
 
     def _update_minimap_texture(self, key: str, image_url: str | None, textures: bool) -> None:
