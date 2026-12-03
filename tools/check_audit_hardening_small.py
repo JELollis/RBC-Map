@@ -1,0 +1,131 @@
+"""Regression checks for audit-hardening-small fixes: bank-balance fallback in
+extract_coins_from_html, dependent-row cleanup in delete_character, and
+log-viewer path containment in _log_file_path."""
+
+from __future__ import annotations
+
+import ast
+import logging
+import os
+import re
+import sqlite3
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from entry_point import main_path
+
+MAIN = main_path()
+TREE = ast.parse(MAIN.read_text(encoding="utf-8"))
+
+
+def _exec_methods(class_name: str, *names: str, ns: dict) -> dict:
+    cls = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == class_name)
+    found = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in names]
+    assert len(found) == len(names), f"missing methods in {class_name}: {set(names) - {m.name for m in found}}"
+    exec(compile(ast.Module(body=found, type_ignores=[]), str(MAIN), "exec"), ns)
+    return ns
+
+
+def _coins_window(conn: sqlite3.Connection) -> tuple[dict, SimpleNamespace]:
+    ns = {
+        "re": re, "logging": logging, "DB_PATH": None,
+        "sqlite3": SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error),
+    }
+    _exec_methods("RBCCommunityMap", "extract_coins_from_html", ns=ns)
+    return ns, SimpleNamespace(selected_character={"id": 1})
+
+
+def check_accounting_bank_fallback() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE coins (character_id INTEGER, pocket INTEGER, bank INTEGER)")
+    conn.execute("INSERT INTO coins VALUES (1, 50, 0)")
+    ns, window = _coins_window(conn)
+
+    # Alternate "N coins in bank" wording updates the bank balance.
+    ns["extract_coins_from_html"](window, "<p>Your account shows 300 coins in bank.</p>")
+    assert conn.execute("SELECT bank FROM coins").fetchone() == (300,)
+
+    # An explicit Omnibank balance wins over the accounting wording.
+    ns["extract_coins_from_html"](
+        window,
+        "<p>Welcome to Omnibank. Your account has 999 coins in it.</p>"
+        "<p>Also 5 coins in bank elsewhere.</p>",
+    )
+    assert conn.execute("SELECT bank FROM coins").fetchone() == (999,)
+
+
+def check_delete_character_removes_dependents() -> None:
+    # delete_character leaves its sqlite connection open (app convention), so
+    # allow cleanup to fail on Windows where the file stays locked.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        db = Path(tmp) / "rbc.db"
+        conn = sqlite3.connect(db)
+        conn.executescript("""
+            CREATE TABLE characters (id INTEGER PRIMARY KEY);
+            CREATE TABLE coins (character_id INTEGER, pocket INTEGER, bank INTEGER);
+            CREATE TABLE destinations (id INTEGER PRIMARY KEY, character_id INTEGER, col INTEGER, row INTEGER, timestamp TEXT);
+            CREATE TABLE recent_destinations (id INTEGER PRIMARY KEY, character_id INTEGER, col INTEGER, row INTEGER, timestamp TEXT);
+            CREATE TABLE last_active_character (character_id INTEGER);
+            INSERT INTO characters VALUES (1), (2);
+            INSERT INTO coins VALUES (1, 10, 20), (2, 1, 2);
+            INSERT INTO destinations VALUES (1, 1, 1, 1, 't'), (2, 2, 2, 2, 't');
+            INSERT INTO recent_destinations VALUES (1, 1, 1, 1, 't'), (2, 2, 2, 2, 't');
+            INSERT INTO last_active_character VALUES (1), (2);
+        """)
+        conn.close()
+
+        ns = {
+            "os": os, "re": re, "logging": logging, "sqlite3": sqlite3, "DB_PATH": str(db),
+            "QMessageBox": Mock(), "Qt": SimpleNamespace(UserRole=32),
+            "CredentialStoreError": type("CredentialStoreError", (Exception,), {}),
+            "delete_secret": Mock(), "character_secret_id": lambda cid: str(cid),
+            "CHARACTER_SECRET_NAMESPACE": "ns", "SQLITE_CREDENTIAL_STORAGE": True,
+        }
+        _exec_methods("RBCCommunityMap", "delete_character", ns=ns)
+
+        item = Mock()
+        item.data.return_value = 1
+        character_list = Mock()
+        character_list.currentItem.return_value = item
+        character_list.currentRow.return_value = 0
+        window = SimpleNamespace(
+            character_list=character_list, characters=[{"id": 1}, {"id": 2}],
+            save_characters=Mock(),
+        )
+        ns["delete_character"](window)
+
+        conn = sqlite3.connect(db)
+        for table in ("characters", "coins", "destinations", "recent_destinations", "last_active_character"):
+            rows = conn.execute(f"SELECT * FROM {table} WHERE character_id = 1" if table != "characters"
+                                else "SELECT * FROM characters WHERE id = 1").fetchall()
+            assert rows == [], f"{table} still has rows for deleted character"
+        assert conn.execute("SELECT COUNT(*) FROM coins").fetchone() == (1,), "other character's rows must survive"
+        conn.close()
+
+
+def check_log_file_path_contained() -> None:
+    ns = {"os": os}
+    _exec_methods("LogViewer", "_log_file_path", ns=ns)
+    with tempfile.TemporaryDirectory() as tmp:
+        logs = Path(tmp) / "logs"
+        logs.mkdir()
+        (logs / "app.log").write_text("x")
+        viewer = SimpleNamespace(log_directory=str(logs))
+        path = ns["_log_file_path"](viewer, "app.log")
+        assert path == os.path.realpath(str(logs / "app.log"))
+        for bad in ("..", ".", "", "nonexistent-dir/../../x"):
+            result = ns["_log_file_path"](viewer, bad)
+            assert result is None or os.path.commonpath((os.path.realpath(result), os.path.realpath(str(logs)))) == os.path.realpath(str(logs)), bad
+
+
+def main() -> None:
+    check_accounting_bank_fallback()
+    check_delete_character_removes_dependents()
+    check_log_file_path_contained()
+    print("audit-hardening-small checks passed")
+
+
+if __name__ == "__main__":
+    main()

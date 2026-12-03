@@ -1229,3 +1229,11 @@ were never released separately; their changes ship here as 1.0.5.
   locked): the opt-out is kept in a small file beside the database, and if
   that fails too, the app says the setting may turn back on at restart.
 - Bumped the version to 1.0.6; the entry point is now `main_1.0.6.py`.
+- Deleting a character now also removes its coin balance, destinations,
+  recent destinations and last-active record, so no orphaned rows remain in
+  the database.
+- The Log Viewer only opens and deletes files inside the log folder; a crafted
+  list entry can no longer read or delete files elsewhere.
+- Bank balance is now also read from the "N coins in bank" accounting wording
+  when no explicit Omnibank balance is shown (the Omnibank figure still wins
+  when both appear).
