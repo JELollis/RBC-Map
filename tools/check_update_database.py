@@ -641,6 +641,41 @@ def partial_mover_snapshot_preserves_missing_data(root: Path) -> None:
     assert_saved_state(("NA", "NA"), ("NA", "NA", None), new_timestamp)
 
 
+def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    timestamp = "2026-01-02 00:00:00 UTC"
+    buildings = {"bank": {"kind": "bank", "name": "Server Bank", "column": "A", "row": "1st"}}
+    partial = {"shops": {}, "buildings": buildings, "last_updated": timestamp}
+    app.update(partial)
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO banks VALUES ('Local Bank', 'B', '2nd')")
+        conn.execute("INSERT INTO guilds (Name, `Column`, Row) VALUES ('Known Guild', 'B', '2nd')")
+
+    app.update(partial)
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT Name FROM banks ORDER BY Name").fetchall() == [
+            ("Local Bank",), ("Server Bank",),
+        ]
+        assert conn.execute("SELECT * FROM settings").fetchall() == [
+            ("locations_buildings_last_updated", timestamp),
+        ]
+
+    app.update({**partial, "guilds": {"Known Guild": {"column": "C", "row": "3rd"}}})
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT Name FROM banks ORDER BY Name").fetchall() == [
+            ("Local Bank",), ("Server Bank",),
+        ]
+        assert conn.execute("SELECT `Column`, Row FROM guilds WHERE Name = 'Known Guild'").fetchone() == (
+            "C", "3rd",
+        )
+        assert dict(conn.execute("SELECT * FROM settings")) == {
+            "locations_buildings_last_updated": timestamp,
+            "locations_last_updated": timestamp,
+        }
+
+
 def startup_close_waits_for_worker(_root: Path) -> None:
     if not _qt_widgets():
         raise AssertionError("Qt is required for the startup shutdown check")
@@ -714,6 +749,7 @@ for case in (
     shop_viewer_displays_unknown_coordinates_as_blank,
     malformed_payload_is_reported,
     partial_mover_snapshot_preserves_missing_data,
+    repeated_partial_snapshot_preserves_new_buildings,
     startup_close_waits_for_worker,
     manual_update_reports_database_failure,
     startup_worker_reports_database_failure,

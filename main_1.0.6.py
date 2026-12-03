@@ -8437,10 +8437,27 @@ class RBCCommunityMap(QMainWindow):
                 # snapshot if any server-owned entry is malformed, so a mixed
                 # valid/malformed response cannot erase known locations.
                 if valid_buildings and not malformed_buildings:
-                    for table in ("banks", "taverns", "transits", "userbuildings", "placesofinterest"):
-                        cursor.execute(f"DELETE FROM {table}")
-                    for kind, name, col, row in valid_buildings:
-                        self._upsert_building(cursor, kind, name, col, row)
+                    # A partial mover feed may be fetched again at the same
+                    # revision. Replacing buildings twice would erase local
+                    # discoveries learned after the first replacement.
+                    building_revision = str(server_last_updated) if server_last_updated else ""
+                    last_building_revision = cursor.execute(
+                        "SELECT setting_value FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
+                    ).fetchone()
+                    if not building_revision or not last_building_revision or building_revision > last_building_revision[0]:
+                        for table in ("banks", "taverns", "transits", "userbuildings", "placesofinterest"):
+                            cursor.execute(f"DELETE FROM {table}")
+                        for kind, name, col, row in valid_buildings:
+                            self._upsert_building(cursor, kind, name, col, row)
+                        if building_revision:
+                            cursor.execute(
+                                """
+                                INSERT INTO settings (setting_name, setting_value)
+                                VALUES ('locations_buildings_last_updated', ?)
+                                ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
+                                """,
+                                (building_revision,),
+                            )
                 elif server_buildings is not None:
                     logging.warning(
                         "Ignoring incomplete building snapshot; preserving local building data"
