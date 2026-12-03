@@ -94,12 +94,13 @@ python -m pip install -r requirements.txt
 ### Run
 
 The instructions in this section run the application from the Python source.
-Starting with the 1.0.6 release, each release will publish a packaged build
+Starting with the 1.0.5 release, each release publishes a packaged build
 with an installer on the [releases](https://github.com/JELollis/RBC-Map/releases)
 page; installers bundle everything the app needs and require no Python setup.
 For macOS, choose the `arm64` DMG for Apple Silicon or the `x86_64` DMG for Intel.
-On Debian-based Linux, install the downloaded package with
-`sudo apt install ./RBC-Map-1.0.6-amd64.deb` so APT can resolve the system runtime dependencies.
+On Debian-based Linux, unzip the downloaded package and install the `.deb` inside it
+with `sudo apt install ./RBC-Map-<version>-amd64.deb`, where `<version>` is the release
+you downloaded (for example `1.0.5`), so APT can resolve the system runtime dependencies.
 
 ```bash
 python main_1.0.6.py
