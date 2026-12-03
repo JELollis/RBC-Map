@@ -102,7 +102,7 @@ pre {
 </style>
 </head>
 <body>
-<nav><h2>Help Topics</h2><details open><summary>Overview</summary><a href="#Overview">Overview</a><a href="#Version_1_0_6">What’s New in 1.0.6</a><a href="Linux_Installation.html">Linux installation</a></details><details><summary>User Interface</summary><a href="#UI_Overview">UI Overview</a><a href="#Identifying_UI_Parts">Identifying UI Parts</a></details><details><summary>Menu Items</summary><details><summary>File Menu</summary><a href="#FileMenu">FileMenu</a></details><details><summary>Settings Menu</summary><a href="#SettingsMenu">SettingsMenu</a><a href="#Theme_Customization">Theme Customization</a><a href="#CSS_Customization">CSS Customization</a></details><details><summary>Tools Menu</summary><a href="#ToolsMenu">ToolsMenu</a><a href="#DatabaseViewer">DatabaseViewer</a><a href="#PowerReference">PowerReference</a><a href="#ShoppingList">ShoppingList</a><a href="#Damage_Calculator">Damage Calculator</a><a href="#LogViewer">LogViewer</a></details><details><summary>Resources Menu</summary><a href="#ResourcesMenu">ResourcesMenu</a></details><details><summary>Help Menu</summary><a href="#HelpMenu">HelpMenu</a><a href="#Reporting_an_Issue">Reporting an Issue</a></details></details><details><summary>Minimap and Information Bars</summary><a href="#Minimap_and_Information_Bars">Minimap and Information Bars</a><a href="#MinimapControls">MinimapControls</a><a href="#Navigating_the_Minimap">Navigating the Minimap</a><a href="#SetDestination">SetDestination</a><a href="#InfoBars">InfoBars</a></details><details><summary>Character Management</summary><a href="#Character_Management">Character Management</a><a href="#Adding_Modifying_and_Removing_Characters">Adding Modifying and Removing Characters</a></details></nav>
+<nav><h2>Help Topics</h2><details open><summary>Overview</summary><a href="#Overview">Overview</a><a href="#Version_1_0_6">What’s New in 1.0.6</a><a href="Linux_Installation.html">Linux Installation and Troubleshooting</a></details><details><summary>User Interface</summary><a href="#UI_Overview">Main Interface Overview</a><a href="#Identifying_UI_Parts">Identifying UI Parts</a></details><details><summary>Menu Items</summary><a href="#MenuItems">Menu Items Overview</a><details><summary>File Menu</summary><a href="#FileMenu">File Menu</a></details><details><summary>Settings Menu</summary><a href="#SettingsMenu">Settings Menu</a><a href="#Theme_Customization">Theme Customization</a><a href="#CSS_Customization">CSS Customization</a><a href="#Sharing_Locations">Sharing Locations and Reporter Credit</a></details><details><summary>Tools Menu</summary><a href="#ToolsMenu">Tools Menu</a><a href="#DatabaseViewer">Database Viewer</a><a href="#PowerReference">Powers Reference</a><a href="#ShoppingList">Shopping List Generator</a><a href="#Damage_Calculator">Damage Calculator</a><a href="#LogViewer">Log Viewer</a></details><details><summary>Resources Menu</summary><a href="#ResourcesMenu">Resources Menu</a></details><details><summary>Help Menu</summary><a href="#HelpMenu">Help Menu</a><a href="#Reporting_an_Issue">Reporting an Issue</a></details></details><details><summary>Minimap and Information Bars</summary><a href="#Minimap_and_Information_Bars">Minimap and Information Bars</a><a href="#MinimapControls">Minimap Controls</a><a href="#Navigating_the_Minimap">Navigating the Minimap</a><a href="#SetDestination">Set Destination</a><a href="#InfoBars">Information Bars</a><a href="#Compass_Routes">Compass Routes</a></details><details><summary>Character Management</summary><a href="#Character_Management">Character Management</a><a href="#Adding_Modifying_and_Removing_Characters">Adding, Modifying, and Removing Characters</a></details></nav>
 <main>
 <section id="Version_1_0_6">
 <h2>What’s New in 1.0.6</h2>
@@ -118,62 +118,6 @@ pre {
 <li>The app uses the operating system keyring for saved passwords and session cookies by default. On Linux, it requires a working, unlocked credential backend. If you cannot use one, launch with <code>RBC_MAP_CREDENTIAL_STORAGE=sqlite python main_1.0.6.py</code> to use a separate <code>RBC-Map-SQLite</code> profile. Add your characters again in this profile, which stores saved passwords and cookies in plaintext.</li>
 <li>After verifying migrated characters, settings, and sign-in, you can remove legacy session copies and the <code>rbc_map_data.db.pre-migration</code> backup. Keep any copies you still need for rollback. These files can contain plaintext credentials.</li>
 </ul>
-</section>
-<section id="Linux_Installation">
-<h2>Linux installation and troubleshooting</h2>
-<p>RBC Community Map is tested on Linux Mint Cinnamon. Linux Mint 22.x and Ubuntu 24.04 use the PySide6 wheels plus the required XCB, GL/EGL, NSS, ALSA, D-Bus, and font libraries; newer Debian/Ubuntu releases may provide native PySide6 WebEngine packages. Each release also publishes packaged Debian/Ubuntu, Fedora and Arch builds that need no Python setup. See the dedicated <a href="Linux_Installation.html">Linux installation guide</a> for the packaged and source package commands and alternatives.</p>
-<h3>System packages</h3>
-<pre><code>sudo apt update
-sudo apt install -y python3 python3-pip python3-venv \
-  ca-certificates libsqlite3-0 libssl3t64 libglib2.0-0t64 \
-  libdbus-1-3 libfontconfig1 libfreetype6 libpng16-16t64 libexpat1 \
-  libegl1 libgl1 libglx0 libglvnd0 libgbm1 libdrm2 libgl1-mesa-dri \
-  libxkbcommon0 libxkbcommon-x11-0 libxkbfile1 libx11-6 libx11-xcb1 \
-  libxau6 libxdmcp6 libxcb1 libxcb-cursor0 libxcb-icccm4 \
-  libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render0 \
-  libxcb-render-util0 libxcb-shape0 libxcb-shm0 libxcb-sync1 \
-  libxcb-util1 libxcb-xfixes0 libxcb-xkb1 libxcb-dri3-0 libxcb-glx0 \
-  libxcomposite1 libxdamage1 libxext6 libxfixes3 libxrandr2 \
-  libxrender1 libxtst6 libnss3 libnspr4 libasound2t64 \
-  libgssapi-krb5-2 fonts-dejavu-core gnome-keyring dbus-user-session \
-  libsecret-1-0 xdg-utils</code></pre>
-<p>If <code>libasound2</code> is unavailable, use the distribution's <code>libasound2t64</code> replacement. If <code>libxcb-cursor0</code> is unavailable, refresh the normal Ubuntu/Mint repositories; it is required by Qt's xcb platform plugin. Other distributions need their equivalent Qt6 WebEngine, XCB, OpenGL/EGL, NSS, ALSA, D-Bus, GNOME Keyring, and libsecret packages.</p>
-<h3>Native package alternatives</h3>
-<p>Debian 13 and Ubuntu 25.04+ may provide native PySide6 WebEngine modules:</p>
-<pre><code>sudo apt install python3 python3-pyside6.qtcore python3-pyside6.qtgui \
-  python3-pyside6.qtwidgets python3-pyside6.qtnetwork \
-  python3-pyside6.qtwebchannel python3-pyside6.qtwebenginecore \
-  python3-pyside6.qtwebenginewidgets python3-bs4 python3-requests \
-  python3-keyring python3-secretstorage python3-jeepney \
-  gnome-keyring xdg-utils</code></pre>
-<p>Fedora/RHEL 8+ uses <code>dnf</code>; <code>yum</code> is an alias on those systems. RHEL, Rocky, and Alma may need EPEL:</p>
-<pre><code>sudo dnf install python3 python3-pip xcb-util-cursor xcb-util-wm \
-  xcb-util-image xcb-util-keysyms xcb-util-renderutil libxkbcommon-x11 \
-  nss alsa-lib mesa-libEGL mesa-libgbm gnome-keyring libsecret \
-  dbus-daemon xdg-utils</code></pre>
-<p>Arch/Manjaro uses:</p>
-<pre><code>sudo pacman -S --needed python python-pip xcb-util-cursor xcb-util-wm \
-  xcb-util-image xcb-util-keysyms xcb-util-renderutil libxkbcommon-x11 \
-  nss alsa-lib mesa gnome-keyring libsecret xdg-utils</code></pre>
-<h3>Python environment</h3>
-<pre><code>python3 -m venv ~/.venvs/rbc-map
-~/.venvs/rbc-map/bin/python -m pip install --upgrade pip
-~/.venvs/rbc-map/bin/python -m pip install -r requirements.txt
-~/.venvs/rbc-map/bin/python main_1.0.6.py</code></pre>
-<p>Use a virtual environment when the distribution protects system-managed pip. <code>--break-system-packages</code> is for disposable test machines only.</p>
-<h3>Keyring and fallback</h3>
-<p>Log into a desktop D-Bus session and unlock the login keyring before the first run. GNOME Keyring/Secret Service is the normal Mint path; KDE KWallet (5.97+/6) can provide the Secret Service path, and the app respects a KWallet-first chained backend. Seahorse can confirm the store is available. If the keyring is unavailable or unresponsive, restart after unlocking it.</p>
-<p><strong>Warning:</strong> the SQLite fallback stores passwords and session cookies in plaintext:</p>
-<pre><code>source ~/.venvs/rbc-map/bin/activate
-RBC_MAP_CREDENTIAL_STORAGE=sqlite python main_1.0.6.py</code></pre>
-<p>This uses a separate <code>RBC-Map-SQLite</code> data directory. Remove the environment variable to return to the keyring-backed profile.</p>
-<h3>Virtual machines</h3>
-<p>The application configures Chromium and Qt for software rendering when needed. If the window is blank, confirm the Qt/XCB packages are installed and run from a desktop session rather than a bare TTY.</p>
-<h3>Developer verification</h3>
-<pre><code>~/.venvs/rbc-map/bin/python -c "import PySide6, keyring; print(PySide6.__version__); print(keyring.get_keyring())"
-~/.venvs/rbc-map/bin/python -m py_compile main_1.0.6.py
-~/.venvs/rbc-map/bin/python tools/check_credential_store.py</code></pre>
-<p>Run these checks from a source checkout. The checker uses fakes and does not replace a live GUI sign-in test.</p>
 </section>
 <section id="Adding_Modifying_and_Removing_Characters">
 <h2>Adding, Modifying, and Removing Characters</h2>
@@ -211,40 +155,32 @@ RBC_MAP_CREDENTIAL_STORAGE=sqlite python main_1.0.6.py</code></pre>
 </section>
 <section id="CSS_Customization">
 <h2>CSS Customization Dialog</h2>
-<p>The CSS Customization Dialog allows advanced users to visually modify the appearance of the Ravenblack game interface using custom Cascading Style Sheets (CSS). These styles are injected live into the embedded webview and can be toggled per character.</p>
+<p>The CSS Customization Dialog (Settings → CSS Customization) restyles the game page shown in the embedded browser using Cascading Style Sheets (CSS). Styles are kept in named profiles, and nothing is saved until you click <strong>Apply</strong>.</p>
 <img alt="CSS Profile List" src="images/CSS Customization 1.png" width="450"/>
-<h3>CSS Profile Management</h3>
+<h3>Profiles</h3>
 <ul>
-<li>Create, rename, or delete multiple CSS profiles.</li>
-<li>Assign specific profiles to characters.</li>
-<li>Changes are saved in the local database and re-applied automatically.</li>
+<li>Choose a profile from the <strong>Profile</strong> list, or click <strong>New</strong> to create one and <strong>Delete</strong> to remove one. The Default profile cannot be deleted.</li>
+<li>The app ships a ready-made <strong>Fern</strong> profile alongside Default.</li>
 </ul>
-<h3>Upload CSS File</h3>
-<p>You can import a pre-written CSS file using the <strong>Upload</strong> button:</p>
-<ul>
-<li>Click <strong>Upload</strong> to browse for a <code>.css</code> file on your system.</li>
-<li>The contents of the file will be loaded into the current profile.</li>
-<li>This is ideal for importing styles created in a text editor or shared by other users.</li>
-</ul>
+<h3>Simple Mode</h3>
 <img alt="Color Picker" src="images/CSS Customization 2.png" width="450"/>
-<h3>Color Editing</h3>
 <ul>
-<li>Choose text and background colors for key page areas.</li>
-<li>Live preview shows the effect in real time within the game window.</li>
+<li>Buttons to change the page background color, the text color, and the link color, without writing CSS.</li>
 </ul>
-<img alt="Background Image Selection" src="images/CSS Customization 3.png" width="450"/>
-<h3>Background Image &amp; Layout Options</h3>
+<h3>Advanced Mode</h3>
 <ul>
-<li>Set a custom background image from file.</li>
-<li>Choose whether the image tiles or stretches.</li>
+<li>Switch <strong>Mode</strong> to Advanced to edit the profile's raw CSS directly. Changes made in Simple Mode show up here.</li>
 </ul>
-<img alt="Shadow and Advanced Effects" src="images/CSS Customization 4.png" width="450"/>
-<h3>Advanced Styling</h3>
+<h3>Loading and Saving CSS Files</h3>
 <ul>
-<li>Add or remove drop shadows on text and HUD elements.</li>
-<li>Optional manual override for raw CSS injection.</li>
+<li><strong>Load .css</strong> reads a CSS file from your computer into the current profile, for example one shared by another player.</li>
+<li><strong>Save .css</strong> writes the current profile's CSS to a file.</li>
 </ul>
-<p>This dialog is intended for users comfortable with web styling or those who want a highly personalized UI theme.</p>
+<h3>Applying</h3>
+<ul>
+<li><strong>Apply</strong> saves the profile and applies it to the game page; <strong>Cancel</strong> closes the dialog without saving.</li>
+</ul>
+<p>This dialog is intended for players comfortable with web styling, or who want a personalized look for the game page.</p>
 </section>
 <section id="Character_Management">
 <h2>Character Management</h2>
@@ -271,14 +207,14 @@ RBC_MAP_CREDENTIAL_STORAGE=sqlite python main_1.0.6.py</code></pre>
 <p><img alt="Route Label" src="images/Route Label.png"/></p>
 <h3>Green Route – Direct Path</h3>
 <p>The <strong>green line</strong> represents the shortest walking route between your current location and your selected destination.</p>
-<img alt="Minimap showing direct walking route" src="images/Minimap_direct_route.png" width="300"/>
+<img alt="Minimap showing direct walking route" src="images/Minimap_Direct_Route.png" width="300"/>
 <ul>
 <li>This is the route used when no transit stops are required or beneficial.</li>
 <li>Useful for short distances.</li>
 </ul>
 <h3>Purple Route – Transit Path</h3>
 <p>The <strong>purple line</strong> represents the most efficient known route that includes transit options such as rail or bus.</p>
-<img alt="Minimap showing route using transit" src="images/Minimap_Transit_route.png" width="300"/>
+<img alt="Minimap showing route using transit" src="images/Minimap_Transit_Route.png" width="300"/>
 <ul>
 <li>Appears when using transit results in fewer AP spent than walking directly.</li>
 <li>Useful for crossing long distances.</li>
@@ -346,7 +282,7 @@ RBC_MAP_CREDENTIAL_STORAGE=sqlite python main_1.0.6.py</code></pre>
 <li>Quick access for debugging or verifying app state.</li>
 </ul>
 <h3>Note:</h3>
-<p>This dialog is <strong>read-only</strong>. For advanced editing, you can open <code>rbc_map_data.db</code> (located in: <code>RBC-Map/sessions/</code>) using tools like <a href="https://sqlitebrowser.org/" target="_blank">DB Browser for SQLite</a>. Be sure to back up the file before making any external changes.</p>
+<p>This dialog is <strong>read-only</strong>. For advanced editing, you can open <code>rbc_map_data.db</code> (in the <code>sessions</code> folder of your RBC-Map data folder: <code>%LOCALAPPDATA%\RBC-Map\sessions</code> on Windows, or <code>~/.local/share/RBC-Map/sessions</code> on Linux) using tools like <a href="https://sqlitebrowser.org/" target="_blank">DB Browser for SQLite</a>. Be sure to back up the file before making any external changes.</p>
 </section>
 <section id="FileMenu">
 <h2>File Menu</h2>
@@ -371,12 +307,12 @@ RBC_MAP_CREDENTIAL_STORAGE=sqlite python main_1.0.6.py</code></pre>
 <li><strong>About:</strong> Displays the current RBCMap version and licensing information in a dialog window.</li>
 <li><strong>Credits:</strong> Rolls a short in-app credits screen showing developers, contributors, testers, and special thanks.</li>
 <li><strong><a href="#Reporting_an_Issue">Report an Issue</a>:</strong> Opens a link to submit a bug or feature request via GitHub. (See separate help entry for details.)</li>
-<li><strong>Help:</strong> Opens this Help File (CHM) from within the app. You can also press <code>F1</code> at any time to access it.</li>
+<li><strong>View Help:</strong> Opens this help. On Windows it opens the compiled help file (CHM); on macOS and Linux it opens this page in your browser. You can also press <code>F1</code> at any time.</li>
 </ul>
 <h3>Tips:</h3>
 <ul>
 <li>Internet access is required for external pages (FAQ, How to Play, GitHub).</li>
-<li>All items open in your system browser except for "About," "Credits," and "Help," which are handled internally.</li>
+<li>All items open in your system browser except for "About" and "Credits," which open inside the app, and "View Help," which opens this help.</li>
 </ul>
 </section>
 <section id="Identifying_UI_Parts">
@@ -420,7 +356,7 @@ RBC_MAP_CREDENTIAL_STORAGE=sqlite python main_1.0.6.py</code></pre>
 </section>
 <section id="LogViewer">
 <h2>Log Viewer</h2>
-<p>The <strong>Log Viewer</strong> lets you browse saved RBCMap log files from within the app. It is useful for reviewing debug output, verifying behavior, or reporting bugs.</p>
+<p>The <strong>Log Viewer</strong> (Tools → View Logs) lets you browse saved RBCMap log files from within the app. It is useful for reviewing debug output, verifying behavior, or reporting bugs.</p>
 <img alt="Log Viewer Dialog" src="images/Log Viewer.png" width="500"/>
 <h3>Features:</h3>
 <ul>
@@ -435,7 +371,7 @@ RBC_MAP_CREDENTIAL_STORAGE=sqlite python main_1.0.6.py</code></pre>
 <li><code>CRITICAL</code></li>
 </ul>
 </li>
-<li><strong>Delete Button:</strong> Permanently removes the selected log file from disk.</li>
+<li><strong>Delete Log:</strong> Permanently removes the selected log file from disk.</li>
 </ul>
 <h3>Use Cases:</h3>
 <ul>
@@ -446,7 +382,7 @@ RBC_MAP_CREDENTIAL_STORAGE=sqlite python main_1.0.6.py</code></pre>
 </ul>
 <h3>Additional Info:</h3>
 <ul>
-<li>Log files are stored in the <code>RBC-Map/logs/</code> folder under your local app data directory.</li>
+<li>Log files are stored in the <code>logs</code> folder of your RBC-Map data folder: <code>%LOCALAPPDATA%\RBC-Map\logs</code> on Windows, or <code>~/.local/share/RBC-Map/logs</code> on Linux. With the SQLite credential fallback the folder is <code>RBC-Map-SQLite</code> instead.</li>
 <li>Logs are created new every day and will log all messages based on the selected log level in the <a href="#SettingsMenu">Settings Menu</a>.</li>
 </ul>
 <p>This viewer gives you transparent access to behind-the-scenes activity, helping you troubleshoot or track changes across sessions.</p>
@@ -485,14 +421,14 @@ RBC_MAP_CREDENTIAL_STORAGE=sqlite python main_1.0.6.py</code></pre>
 <img alt="Minimap Controls UI" src="images/Minimap Controls.png" width="500"/>
 <h3>Control Buttons:</h3>
 <ul>
-<li><strong>Zoom In / Out:</strong> Adjusts the zoom level of the minimap grid. Zoom out to see more of the grid. Zoom in to see less of the grid. Available views are 3×3, 5×5, 7×7, and 9×9.</li>
-<li><strong>Recenter Minimap to Location:</strong> Select the intersection to center the minimap on with the dropdowns and click "Go" to jump to that location.
-  <li><strong>Refresh:</strong> Safely refreshes the game screen and recenters the minimap on your current locatoin.</li>
+<li><strong>Zoom In / Out:</strong> Adjusts the zoom level of the minimap grid. Zoom out to see more of the grid. Zoom in to see less of the grid. Available views are 3×3, 5×5, and 7×7.</li>
+<li><strong>Recenter Minimap to Location:</strong> Select the intersection to center the minimap on with the dropdowns and click "Go" to jump to that location.</li>
+  <li><strong>Refresh:</strong> Safely refreshes the game screen and recenters the minimap on your current location.</li>
 <li><strong>Set Destination:</strong> Opens the <a href="#SetDestination">Set Destination Dialog</a> to choose a coordinate or location name as your routing target.
 </li></ul>
 <h3>Community Integration:</h3>
 <ul>
-<li><strong>Discord Button:</strong> Opens the in-app Discord Server List window, showing official and community-run RBC servers. Clicking a server opens its invite link in your browser.</li>
+<li><strong>Discord Button:</strong> Opens the in-app Discord server list, showing official and community-run RBC servers. Clicking a server opens its invite link in your browser.</li>
 <li><strong>Website Button:</strong> Opens the RBCMap official webpage or development homepage in your default browser.</li>
 </ul>
 <p>These buttons are always available near the minimap and provide fast access to critical features and external resources without disrupting gameplay.</p>
@@ -500,7 +436,7 @@ RBC_MAP_CREDENTIAL_STORAGE=sqlite python main_1.0.6.py</code></pre>
 <section id="Navigating_the_Minimap">
 <h2>Navigating the Minimap</h2>
 <p>The minimap in RBCMap is interactive and centers your vampire’s movement in real time. It supports simple mouse and menu-based navigation for planning routes and exploring known areas of the grid.</p>
-<img alt="Minimap shown at 3x3 zoom level" src="images/Minimap_Zoom_3.png" width="300"/>
+<img alt="Minimap shown at 3x3 zoom level" src="images/Minimap_zoom_3.png" width="300"/>
 <h3>Interaction Methods:</h3>
 <ul>
 <li><strong>Click a Tile:</strong> Clicking on any visible grid tile will center the minimap on that tile. This is useful for quickly jumping to a known area or location of interest.</li>
@@ -517,8 +453,8 @@ RBC_MAP_CREDENTIAL_STORAGE=sqlite python main_1.0.6.py</code></pre>
 <li>Red: This is the direct route to the nearest Transit.</li>
 <li>Gold: This is the direct route to the nearest Tavern.</li>
 <li>Green and Purple: These show the route selected in the <a href="#Compass_Routes">Compass Routes Dialog</a>.</li>
-</ul>This combination of automatic tracking and quick-jump controls makes it easy to follow your movement, plan routes, and review nearby options without losing your place.
-
+</ul>
+<p>This combination of automatic tracking and quick-jump controls makes it easy to follow your movement, plan routes, and review nearby options without losing your place.</p>
 </section>
 <section id="Overview">
 <h2>Overview</h2>
@@ -535,7 +471,7 @@ RBC_MAP_CREDENTIAL_STORAGE=sqlite python main_1.0.6.py</code></pre>
 </section>
 <section id="PowerReference">
 <h2>Powers Reference</h2>
-<p>The <strong>Powers Reference</strong> dialog provides detailed information on every power available in the game, regardless of whether your vampire currently possesses it. It allows you to review power effects, guild source, coin cost, quest requirements, and—if the guild's location is known—set it as your destination.</p>
+<p>The <strong>Powers Reference</strong> dialog (Tools → Power Reference Tool) provides detailed information on every power available in the game, regardless of whether your vampire currently possesses it. It allows you to review power effects, guild source, coin cost, quest requirements, and—if the guild's location is known—set it as your destination.</p>
 <img alt="Powers Reference Dialog" src="images/Powers Reference.png" width="500"/>
 <h3>Features:</h3>
 <ul>
@@ -549,7 +485,7 @@ RBC_MAP_CREDENTIAL_STORAGE=sqlite python main_1.0.6.py</code></pre>
 <li><strong>Skill Info:</strong> Explains what the power actually does in-game.</li>
 </ul>
 </li>
-<li><strong>Set Destination Button:</strong> If the guild’s location is known in your database, this buttion will be active. Clicking it will instantly set your current destination to that guild’s coordinates.</li>
+<li><strong>Set Destination Button:</strong> If the guild’s location is known in your database, this button will be active. Clicking it will instantly set your current destination to that guild’s coordinates.</li>
 </ul>
 <h3>Notes:</h3>
 <ul>
@@ -566,9 +502,7 @@ RBC_MAP_CREDENTIAL_STORAGE=sqlite python main_1.0.6.py</code></pre>
 <h3>Before You Submit</h3>
 <p>When reporting a problem, please include the following:</p>
 <ul>
-<li><strong>Your log file</strong> – Found at: 
-    <code>logs/</code> in your RBC-Map data folder
-</li>
+<li><strong>Your log file</strong> – Found in the <code>logs</code> folder of your RBC-Map data folder (see <a href="#LogViewer">Log Viewer</a> for the location).</li>
 <li><strong>A screenshot</strong> if the issue is visual or UI-related.</li>
 <li><strong>Steps to reproduce</strong> the issue — this is essential for recreating the problem.</li>
 </ul>
@@ -589,12 +523,11 @@ What did you expect to happen instead?
 (Attach a screenshot if applicable)
 
 **Log File:**
-(Attach the log file from: 
-RBC-Map/logs/ )
+(Attach the log file from the logs folder of your RBC-Map data folder)
 
 **System Info:**
-- OS (Windows 10/11, Linux via Wine, etc.):
-- RBCMap Version (e.g., 0.12.1):
+- OS (Windows 10/11, macOS, or your Linux distribution):
+- RBCMap Version (e.g., 1.0.6, shown under Help → About):
 </pre>
 <p>Thank you for helping make RBCMap better!</p>
 </section>
@@ -656,14 +589,14 @@ RBC-Map/logs/ )
 </section>
 <section id="SettingsMenu">
 <h2>Settings Menu</h2>
-<p>The <strong>Settings</strong> menu lets you customize the appearance and behavior of RBCMap. From themes and custom CSS to movement controls and log filtering, this menu provides the tools to tailor your experience.</p>
+<p>The <strong>Settings</strong> menu lets you customize the appearance and behavior of RBCMap. From themes and custom CSS to location sharing, movement controls, and log filtering, this menu provides the tools to tailor your experience.</p>
 <img alt="Settings menu dropdown" src="images/Settings Menu.png" width="250"/>
 <h3>Menu Options:</h3>
 <ul>
-<li><strong>Change Theme:</strong> Opens the <a href="#Theme_Customization">Theme Customization Dialog</a> to adjust UI colors, minimap grid overlays, and text display styles.</li>
+<li><strong>Change Theme:</strong> Opens the <a href="#Theme_Customization">Theme Customization Dialog</a> to choose the colors of the app window, its buttons and text, and the minimap location types.</li>
 <li><strong>CSS Customization:</strong> Opens the <a href="#CSS_Customization">CSS Customization Dialog</a> where you can create, edit, and apply custom webview CSS profiles.</li>
-<li><strong>Contribute Discovered Locations:</strong> Opt in to share the shop, guild, and building locations you find with the map's update bot, so everyone's map stays current. Nothing is sent until you agree to the terms shown. The same dialog has an optional checkbox to credit the locations you share to a character name: pick one of your saved characters or type a name, for example your main when a thrall collects barman tips. The name is published with each location, so anyone can see that this character reported it, and roughly where and when. To change it, turn this option off and on again.</li>
-<li><strong>Zoom In / Zoom Out:</strong> Adjusts the minimap's visible area, changing between zoom levels (e.g., 3x3, 5x5, 7x7).</li>
+<li><strong>Contribute Discovered Locations:</strong> Opt in to share the shop, guild, and building locations you find with the map's update bot, so everyone's map stays current. Nothing is sent until you agree to the terms shown, and crediting a character name is a separate, optional choice. See <a href="#Sharing_Locations">Sharing Locations and Reporter Credit</a>.</li>
+<li><strong>Zoom In / Zoom Out:</strong> Makes the game page in the embedded browser larger or smaller. To change how much of the city the minimap shows, use the zoom buttons by the minimap (see <a href="#MinimapControls">Minimap Controls</a>).</li>
 <li>
 <strong>Keybindings:</strong> Select how movement keys behave:
     <ul>
@@ -688,6 +621,33 @@ RBC-Map/logs/ )
 </ul>
 <p>These options help personalize your experience, troubleshoot bugs, and fine-tune the app’s interface to your liking.</p>
 </section>
+<section id="Sharing_Locations">
+<h2>Sharing Locations and Reporter Credit</h2>
+<p><strong>Settings → Contribute Discovered Locations</strong> lets you share the shop, guild, and building locations you find with the map's update bot, so everyone's map stays current. Sharing is off until you turn it on.</p>
+<img alt="Contribute Discovered Locations dialog" src="images/Contribute Discovered Locations.png" width="450"/>
+<h3>Agreeing to Share</h3>
+<ul>
+<li>Turning the option on shows the sharing terms. Nothing is sent until you agree to them.</li>
+<li>Each report holds only the building's kind, name, and streets, the time it was seen (UTC), an anonymous ID for this installation, and the app version. It never includes your coins or login details.</li>
+<li>Because a building is reported where you find it, a report can show roughly where your character was at that time.</li>
+<li>Closing the dialog without agreeing counts as not agreeing, and sharing stays off.</li>
+</ul>
+<h3>Reporter Credit (Optional)</h3>
+<ul>
+<li>Below the terms, a separate checkbox credits the locations you share to a character name. Agreeing to share never ticks it for you.</li>
+<li>Pick one of your saved characters or type a name, for example your main when a thrall collects barman tips.</li>
+<li>The name is published with each location, so anyone can see that this character reported it, and roughly where and when.</li>
+<li>To change or remove the name, turn Contribute Discovered Locations off and on again and choose again.</li>
+</ul>
+<h3>After Updating to 1.0.6</h3>
+<ul>
+<li>If you already shared, sharing pauses once after the update and the dialog is shown again with the credit option. It resumes only if you agree.</li>
+</ul>
+<h3>Stopping</h3>
+<ul>
+<li>Turn off Contribute Discovered Locations at any time. The opt-out holds after a restart, even when the setting cannot be saved to the database; if it cannot be stored at all, the app warns that the setting may turn back on at restart.</li>
+</ul>
+</section>
 <section id="ShoppingList">
 <h2>Shopping List Generator</h2>
 <p>The <strong>Shopping List Generator</strong> helps you calculate and plan coin expenditures before you visit a shop. It allows you to preview shop inventories, adjust for your Charisma level, and total the cost of your purchases. It’s especially helpful before withdrawing coins from the bank.</p>
@@ -700,41 +660,39 @@ RBC-Map/logs/ )
 <p>Select your vampire’s current <em>Charisma</em> level. Item prices will update to reflect any discounts.</p>
 <p><strong>Step 3: Add Items</strong></p>
 <img alt="Enter Quantity" src="images/Add Quantity.png" width="400"/>
-<p>Select an item from the shop list and click <strong>Add Item</strong>. You will be prompted to enter a quantity.</p>
+<p>Select an item from the Available Items list and click <strong>Add →</strong>. You will be prompted to enter a quantity.</p>
 <p><strong>Step 4: View and Update the List</strong></p>
 <img alt="Shopping List View" src="images/Confirmed Items.png" width="400"/>
 <p>Items will appear in your list with the selected quantity and price per item. The total coin cost will update automatically.</p>
 <p><strong>Step 5: Track Funds</strong></p>
-<p>The status bar at the bottom shows:</p>
+<p>The line at the bottom shows:</p>
 <ul>
 <li><strong>List Total:</strong> Combined cost of all selected items</li>
 <li><strong>Coins in Pocket:</strong> On-hand cash</li>
 <li><strong>Bank:</strong> Stored coins in the bank</li>
 </ul>
+<p>Below it, a countdown shows when the shops next move.</p>
 <p><strong>Step 6: Remove Items</strong></p>
 <img alt="Remove Item Prompt" src="images/Remove Item.png" width="400"/>
-<p>Select an item and click <strong>Remove Item</strong>. You'll be prompted to enter how many units to remove from the list.</p>
+<p>Select an item in your Shopping List and click <strong>← Remove</strong>. You'll be prompted to enter how many units to remove from the list.</p>
 <h3>Purpose:</h3>
 <p>This tool is ideal for planning purchases before heading to the shop. It ensures you withdraw the right amount of coins and don’t overspend. A new list will be generated each time the tool is opened.</p>
 </section>
 <section id="Theme_Customization">
 <h2>Theme Customization Dialog</h2>
-<p>The Theme Customization Dialog lets you personalize the appearance of the RBCMap user interface and minimap elements. Changes are applied in real time and saved automatically.</p>
+<p>The Theme Customization Dialog (Settings → Change Theme) sets the colors of the RBCMap window and of the location types on the minimap. Click <strong>Change Color</strong> next to an item, pick a color, and click <strong>Save</strong> to keep your changes or <strong>Cancel</strong> to discard them.</p>
 <img alt="UI Theme Customization" src="images/UI Theme Customization.png" width="450"/>
-<h3>Interface Color Settings</h3>
+<h3>UI, Buttons, and Text</h3>
 <ul>
-<li><strong>Infobar Colors:</strong> Customize tile highlights for Banks, Taverns, Transit Points, Destinations, and more.</li>
-<li><strong>Route Colors:</strong> Adjust the line color and width for direct and transit-based movement routes.</li>
-<li><strong>Minimap Tint Preview:</strong> Applies your color choices live to preview contrast and readability.</li>
+<li><strong>Background</strong> and <strong>Text color</strong> of the app window.</li>
+<li><strong>Button color</strong>, plus the colors a button shows when hovered and pressed, and its border color.</li>
 </ul>
 <img alt="Minimap Theme Customization" src="images/Minimap Theme Customization.png" width="450"/>
-<h3>Minimap Display Options</h3>
+<h3>Minimap Content</h3>
 <ul>
-<li><strong>Zoom Label Scaling:</strong> Toggle automatic text resizing at different zoom levels.</li>
-<li><strong>Transit Display:</strong> Enable or disable transit icons and secondary highlights.</li>
-<li><strong>Border/Cell Grid Lines:</strong> Customize edge colors and grid visibility.</li>
+<li>The color of each location type on the minimap: banks, taverns, transits, user buildings, shops, guilds, and places of interest.</li>
 </ul>
-<p>This dialog is ideal for improving visibility or matching your visual preferences. Colors are saved per installation.</p>
+<p>Colors are saved for this installation. To restyle the game page itself, use the <a href="#CSS_Customization">CSS Customization Dialog</a>.</p>
 </section>
 <section id="ToolsMenu">
 <h2>Tools Menu</h2>
@@ -743,10 +701,10 @@ RBC-Map/logs/ )
 <h3>Included Tools:</h3>
 <ul>
 <li><a href="#DatabaseViewer">Database Viewer</a> – View and inspect the app's live SQLite database.</li>
-<li><a href="#PowerReference">Powers Reference</a> – See what character powers are available and what destinations they affect.</li>
-<li><a href="#ShoppingList">Shopping List Generator</a> – Track what items your vampire needs based on usage.</li>
+<li><a href="#PowerReference">Power Reference Tool</a> – Look up every power, the guild that teaches it, its cost and any quest, and route to that guild.</li>
+<li><a href="#ShoppingList">Shopping List Generator</a> – Plan a shop visit and total its cost against the coins you carry and have banked.</li>
 <li><a href="#Damage_Calculator">Damage Calculator</a> – Estimate coin cost to drain blood from another vampire.</li>
-<li><a href="#LogViewer">Log Viewer</a> – Browse detailed logs of application activity and debug info.</li>
+<li><a href="#LogViewer">View Logs</a> – Browse detailed logs of application activity and debug info.</li>
 </ul>
 <p>Each tool opens in its own dialog and can be accessed at any time during use.</p>
 </section>
