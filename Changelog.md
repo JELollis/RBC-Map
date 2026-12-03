@@ -1117,9 +1117,6 @@ were never released separately; their changes ship here as 1.0.5.
 
 ## Development fixes on `dev`
 
-- Closing the app during its startup data refresh now waits for the worker to stop before exiting.
-- Partial refreshes preserve shop or guild data the server omitted. The shared freshness timestamp advances only when both datasets are present.
-
 - Newly learned shop, guild, and community-building locations refresh the
   in-session minimap without loading saved credentials or requiring a manual
   data update. Discovery refreshes reuse the active theme's cached
@@ -1232,3 +1229,5 @@ were never released separately; their changes ship here as 1.0.5.
   locked): the opt-out is kept in a small file beside the database, and if
   that fails too, the app says the setting may turn back on at restart.
 - Bumped the version to 1.0.6; the entry point is now `main_1.0.6.py`.
+- Closing the app during its startup data refresh now waits for the worker to stop before exiting.
+- Partial refreshes preserve shop or guild data the server omitted. The shared freshness timestamp advances only when both datasets are present.
