@@ -15,6 +15,7 @@ click.  This check keeps those failures in CI:
 
 from __future__ import annotations
 
+import posixpath
 import re
 import sys
 import zipfile
@@ -37,6 +38,12 @@ HHC = "RBC Community Map Help.hhc"
 IMAGE_SRC = re.compile(r'<img\b[^>]*\bsrc="([^"]+)"', re.IGNORECASE)
 ANCHOR_HREF = re.compile(r'<a\b[^>]*\bhref="(#[^"]*)"', re.IGNORECASE)
 IDENTIFIER = re.compile(r'\b(?:id|name)="([^"]+)"')
+
+
+def epub_entry(page: str, target: str) -> str:
+    """The EPUB entry a relative link points at, resolved from the linking page."""
+
+    return posixpath.normpath(posixpath.join(posixpath.dirname(page), target))
 
 
 def exact_exists(path: Path) -> bool:
@@ -162,16 +169,27 @@ def check_exports(errors: list[str], version: str | None) -> None:
                 elif archive.getinfo("mimetype").compress_type != zipfile.ZIP_STORED:
                     errors.append(f"{EXPORTS[3]}: mimetype is compressed")
                 pages = [n for n in names if n.endswith((".html", ".xhtml"))]
-                text = ""
-                for page in pages:
-                    body = archive.read(page).decode("utf-8", "replace")
-                    text += body
+                bodies = {page: archive.read(page).decode("utf-8", "replace") for page in pages}
+                anchors = {
+                    page: set(re.findall(r'\bid="([^"]+)"', body))
+                    | set(re.findall(r'<a\b[^>]*\bname="([^"]+)"', body, re.IGNORECASE))
+                    for page, body in bodies.items()
+                }
+                text = "".join(bodies.values())
+                for page, body in bodies.items():
                     for target in re.findall(r'(?:href|src)="([^"]+)"', body):
-                        if re.match(r"[a-z]+:", target) or target.startswith("#"):
+                        if re.match(r"[a-z]+:", target):
                             continue
-                        wanted = unquote(target.split("#", 1)[0])
-                        if not any(entry.endswith(wanted) for entry in names):
+                        # Resolve from the linking page's directory and compare the
+                        # whole entry: endswith() would accept "map.xhtml" whenever
+                        # "community-map.xhtml" exists, and skip fragments entirely.
+                        wanted, _, fragment = target.partition("#")
+                        entry = page if not wanted else epub_entry(page, unquote(wanted))
+                        if entry not in names:
                             errors.append(f"{EXPORTS[3]}: link to missing entry: {target}")
+                            continue
+                        if fragment and entry in anchors and unquote(fragment) not in anchors[entry]:
+                            errors.append(f"{EXPORTS[3]}: link to missing anchor: {target}")
                 if version and version not in text:
                     errors.append(f"{EXPORTS[3]}: does not carry version {version}")
         except zipfile.BadZipFile:
