@@ -2,7 +2,7 @@
 
 Release history for the RBC Community Map application, oldest first.
 
-- **Current development version:** 1.0.5, `main_1.0.5.py` on the `dev` branch.
+- **Current development version:** 1.0.6, `main_1.0.6.py` on the `dev` branch.
 - **Latest stable release:** [1.0.5](#version-105--keyring-credentials-packaged-installers--fixes), with
   the release snapshot on the
   [`version/1.0.5`](https://github.com/JELollis/RBC-Map/tree/version/1.0.5) branch.
@@ -1228,3 +1228,4 @@ were never released separately; their changes ship here as 1.0.5.
   when the setting can't be saved to the database (for example while it is
   locked): the opt-out is kept in a small file beside the database, and if
   that fails too, the app says the setting may turn back on at restart.
+- Bumped the version to 1.0.6; the entry point is now `main_1.0.6.py`.

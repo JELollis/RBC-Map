@@ -1,6 +1,6 @@
 # RBC Community Map Application
 
-**Current development version: 1.0.5** · **Latest stable release: 1.0.5** ([release branch](https://github.com/JELollis/RBC-Map/tree/version/1.0.5)) · [Repository](https://github.com/JELollis/RBC-Map) · [Changelog](Changelog.md)
+**Current development version: 1.0.6** · **Latest stable release: 1.0.5** ([release branch](https://github.com/JELollis/RBC-Map/tree/version/1.0.5)) · [Repository](https://github.com/JELollis/RBC-Map) · [Changelog](Changelog.md)
 
 RBC Community Map is a Python desktop companion for **Vampires! The Dark Alleyway** in [RavenBlack City](https://quiz.ravenblack.net/blood.pl). It combines an interactive minimap, character management, community-maintained location information, and in-game planning tools.
 
@@ -94,28 +94,32 @@ python -m pip install -r requirements.txt
 ### Run
 
 The instructions in this section run the application from the Python source.
-Starting with the 1.0.5 release, each release will publish a packaged build
+Starting with the 1.0.5 release, each release publishes a packaged build
 with an installer on the [releases](https://github.com/JELollis/RBC-Map/releases)
 page; installers bundle everything the app needs and require no Python setup.
-For macOS, choose the `arm64` DMG for Apple Silicon or the `x86_64` DMG for Intel.
-On Debian-based Linux, install the downloaded package with
-`sudo apt install ./RBC-Map-1.0.5-amd64.deb` so APT can resolve the system runtime dependencies.
+Each download is a `.zip` holding the platform package and its SHA-256 checksum file.
+For Windows, unzip the download and run the installer inside it.
+For macOS, unzip the `arm64` download for Apple Silicon or the `x86_64` download for
+Intel, then open the `.dmg` inside it.
+On Debian-based Linux, unzip the downloaded package and install the `.deb` inside it
+with `sudo apt install ./RBC-Map-<version>-amd64.deb`, where `<version>` is the release
+you downloaded (for example `1.0.5`), so APT can resolve the system runtime dependencies.
 
 ```bash
-python main_1.0.5.py
+python main_1.0.6.py
 ```
 
 When running the script directly, keep the folders it loads at runtime —
 `images/` (interface and minimap artwork), `css/` (bundled themes; the Fern
 theme appears as an optional profile in the CSS dialog), `docs/help/`
 (help files), and any existing `sessions/` folder from a previous version —
-in the same directory as `main_1.0.5.py`. The per-user data folder
+in the same directory as `main_1.0.6.py`. The per-user data folder
 (`%LOCALAPPDATA%\RBC-Map` on Windows, `~/.local/share/RBC-Map` on macOS and
 Linux) is created automatically and does not need to sit next to the script.
 
 For a packaged build, check the repository's [releases](https://github.com/JELollis/RBC-Map/releases) for available downloads and release-specific instructions.
 
-Packagers must include the monolithic `main_1.0.5.py` application and the
+Packagers must include the monolithic `main_1.0.6.py` application and the
 platform-appropriate `keyring` backend modules. For frozen builds, verify that
 the selected backend (for example, Windows Credential Locker) is included and
 available at runtime. The release workflow builds Windows with Nuitka and NSIS,
@@ -164,7 +168,7 @@ The bundled **Fern** theme is available but not active by default. Selecting it
 loads fonts from Google Fonts (`fonts.googleapis.com`) and tile images from
 `fernlove.bond`; the Default theme makes no such requests.
 
-On Linux, the keyring needs an available, unlocked Secret Service collection. If it does not respond, the app stops waiting and retries the backend only after a restart. If you cannot use a keyring, launch with `RBC_MAP_CREDENTIAL_STORAGE=sqlite python main_1.0.5.py` to use a separate `RBC-Map-SQLite` profile. Add your characters again in that profile. Its SQLite database stores saved passwords and session cookies in plaintext. Launch without the environment variable to return to the original keyring-backed profile. See the [Linux installation guide](docs/help/Linux_Installation.html) for package requirements and workarounds.
+On Linux, the keyring needs an available, unlocked Secret Service collection. If it does not respond, the app stops waiting and retries the backend only after a restart. If you cannot use a keyring, launch with `RBC_MAP_CREDENTIAL_STORAGE=sqlite python main_1.0.6.py` to use a separate `RBC-Map-SQLite` profile. Add your characters again in that profile. Its SQLite database stores saved passwords and session cookies in plaintext. Launch without the environment variable to return to the original keyring-backed profile. See the [Linux installation guide](docs/help/Linux_Installation.html) for package requirements and workarounds.
 
 After confirming your characters, settings, and sign-in work in the new data folder, consider deleting the old copies in `sessions/` or `testing/sessions/` next to the old installation and any `rbc_map_data.db.pre-migration` backup in the new sessions folder. These backups may contain plaintext passwords or session cookies. Keep them if you still need rollback, and protect any copies you retain.
 
@@ -180,7 +184,7 @@ Reporter credit is a separate, optional checkbox in the same dialog where you ag
 
 | Branch | Contents |
 | --- | --- |
-| `dev` | **Beta.** Active development, currently on 1.0.5 (`main_1.0.5.py`); bug fixes and feature work merge here through pull requests. |
+| `dev` | **Beta.** Active development, currently on 1.0.6 (`main_1.0.6.py`); bug fixes and feature work merge here through pull requests. |
 | `release` | **Stable.** Receives release candidates from `version/<number>` branches through pull requests; each merge is tagged `v<number>`. All releases are based on `release`. |
 | [`version/1.0.5`](https://github.com/JELollis/RBC-Map/tree/version/1.0.5) | Release 1.0.5 (`main_1.0.5.py`), the first release with packaged installers. |
 | [`version/1.0.0`](https://github.com/JELollis/RBC-Map/tree/version/1.0.0) | Release 1.0.0 (`main_1.0.0.py`). |
@@ -193,13 +197,13 @@ Each `version/<number>` branch holds that version as `main_<number>.py`, with a
 README and changelog for that version. Branches are snapshots for reference and
 are not maintained.
 
-The `version/1.0.5` branch is the latest fixed release snapshot, while `dev` moves on as new work lands in `main_1.0.5.py`. Version tags and [releases](https://github.com/JELollis/RBC-Map/releases) mark published builds from `release`.
+The `version/1.0.5` branch is the latest fixed release snapshot, while `dev` moves on as new work lands in `main_1.0.6.py`. Version tags and [releases](https://github.com/JELollis/RBC-Map/releases) mark published builds from `release`.
 
 ## Repository layout
 
 | Path | Purpose |
 | --- | --- |
-| `main_1.0.5.py` | The current development application, packaged as a single file. |
+| `main_1.0.6.py` | The current development application, packaged as a single file. |
 | `requirements.txt` | Runtime dependencies. |
 | `images/`, `css/` | Icons, artwork, and stylesheets used by the app. |
 | `docs/help/` | Help documentation (HTML, PDF, CHM, EPUB, DOCX). |
