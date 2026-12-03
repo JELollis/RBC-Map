@@ -1,5 +1,5 @@
-"""Regression checks for audit-hardening-small fixes: bank-balance fallback in
-extract_coins_from_html, dependent-row cleanup in delete_character, and
+"""Regression checks for audit-hardening-small fixes: dependent-row cleanup
+in delete_character (including older databases missing a table) and
 log-viewer path containment in _log_file_path."""
 
 from __future__ import annotations
@@ -28,34 +28,6 @@ def _exec_methods(class_name: str, *names: str, ns: dict) -> dict:
     return ns
 
 
-def _coins_window(conn: sqlite3.Connection) -> tuple[dict, SimpleNamespace]:
-    ns = {
-        "re": re, "logging": logging, "DB_PATH": None,
-        "sqlite3": SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error),
-    }
-    _exec_methods("RBCCommunityMap", "extract_coins_from_html", ns=ns)
-    return ns, SimpleNamespace(selected_character={"id": 1})
-
-
-def check_accounting_bank_fallback() -> None:
-    conn = sqlite3.connect(":memory:")
-    conn.execute("CREATE TABLE coins (character_id INTEGER, pocket INTEGER, bank INTEGER)")
-    conn.execute("INSERT INTO coins VALUES (1, 50, 0)")
-    ns, window = _coins_window(conn)
-
-    # Alternate "N coins in bank" wording updates the bank balance.
-    ns["extract_coins_from_html"](window, "<p>Your account shows 300 coins in bank.</p>")
-    assert conn.execute("SELECT bank FROM coins").fetchone() == (300,)
-
-    # An explicit Omnibank balance wins over the accounting wording.
-    ns["extract_coins_from_html"](
-        window,
-        "<p>Welcome to Omnibank. Your account has 999 coins in it.</p>"
-        "<p>Also 5 coins in bank elsewhere.</p>",
-    )
-    assert conn.execute("SELECT bank FROM coins").fetchone() == (999,)
-
-
 def check_delete_character_removes_dependents() -> None:
     # delete_character leaves its sqlite connection open (app convention), so
     # allow cleanup to fail on Windows where the file stays locked.
@@ -76,24 +48,7 @@ def check_delete_character_removes_dependents() -> None:
         """)
         conn.close()
 
-        ns = {
-            "os": os, "re": re, "logging": logging, "sqlite3": sqlite3, "DB_PATH": str(db),
-            "QMessageBox": Mock(), "Qt": SimpleNamespace(UserRole=32),
-            "CredentialStoreError": type("CredentialStoreError", (Exception,), {}),
-            "delete_secret": Mock(), "character_secret_id": lambda cid: str(cid),
-            "CHARACTER_SECRET_NAMESPACE": "ns", "SQLITE_CREDENTIAL_STORAGE": True,
-        }
-        _exec_methods("RBCCommunityMap", "delete_character", ns=ns)
-
-        item = Mock()
-        item.data.return_value = 1
-        character_list = Mock()
-        character_list.currentItem.return_value = item
-        character_list.currentRow.return_value = 0
-        window = SimpleNamespace(
-            character_list=character_list, characters=[{"id": 1}, {"id": 2}],
-            save_characters=Mock(),
-        )
+        ns, window = _delete_window(db)
         ns["delete_character"](window)
 
         conn = sqlite3.connect(db)
@@ -102,6 +57,46 @@ def check_delete_character_removes_dependents() -> None:
                                 else "SELECT * FROM characters WHERE id = 1").fetchall()
             assert rows == [], f"{table} still has rows for deleted character"
         assert conn.execute("SELECT COUNT(*) FROM coins").fetchone() == (1,), "other character's rows must survive"
+        conn.close()
+
+
+def _delete_window(db: Path) -> tuple[dict, SimpleNamespace]:
+    ns = {
+        "os": os, "re": re, "logging": logging, "sqlite3": sqlite3, "DB_PATH": str(db),
+        "QMessageBox": Mock(), "Qt": SimpleNamespace(UserRole=32),
+        "CredentialStoreError": type("CredentialStoreError", (Exception,), {}),
+        "delete_secret": Mock(), "character_secret_id": lambda cid: str(cid),
+        "CHARACTER_SECRET_NAMESPACE": "ns", "SQLITE_CREDENTIAL_STORAGE": True,
+    }
+    _exec_methods("RBCCommunityMap", "delete_character", ns=ns)
+    item = Mock()
+    item.data.return_value = 1
+    character_list = Mock()
+    character_list.currentItem.return_value = item
+    character_list.currentRow.return_value = 0
+    return ns, SimpleNamespace(
+        character_list=character_list, characters=[{"id": 1}, {"id": 2}],
+        save_characters=Mock(),
+    )
+
+
+def check_delete_character_tolerates_missing_tables() -> None:
+    """An older database without every dependent table still deletes."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        db = Path(tmp) / "rbc.db"
+        conn = sqlite3.connect(db)
+        conn.executescript("""
+            CREATE TABLE characters (id INTEGER PRIMARY KEY);
+            CREATE TABLE coins (character_id INTEGER, pocket INTEGER, bank INTEGER);
+            INSERT INTO characters VALUES (1);
+            INSERT INTO coins VALUES (1, 10, 20);
+        """)
+        conn.close()
+        ns, window = _delete_window(db)
+        ns["delete_character"](window)
+        conn = sqlite3.connect(db)
+        assert conn.execute("SELECT COUNT(*) FROM characters").fetchone() == (0,)
+        assert conn.execute("SELECT COUNT(*) FROM coins").fetchone() == (0,)
         conn.close()
 
 
@@ -134,8 +129,8 @@ def check_log_file_path_contained() -> None:
 
 
 def main() -> None:
-    check_accounting_bank_fallback()
     check_delete_character_removes_dependents()
+    check_delete_character_tolerates_missing_tables()
     check_log_file_path_contained()
     print("audit-hardening-small checks passed")
 

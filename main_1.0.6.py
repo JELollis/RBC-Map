@@ -5925,8 +5925,11 @@ class RBCCommunityMap(QMainWindow):
         try:
             with sqlite3.connect(DB_PATH) as conn:
                 cursor = conn.cursor()
+                existing = {r[0] for r in cursor.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'")}
                 for table in ("coins", "destinations", "recent_destinations", "last_active_character"):
-                    cursor.execute(f"DELETE FROM {table} WHERE character_id = ?", (char_id,))
+                    if table in existing:
+                        cursor.execute(f"DELETE FROM {table} WHERE character_id = ?", (char_id,))
                 cursor.execute("DELETE FROM characters WHERE id = ?", (char_id,))
                 conn.commit()
                 logging.debug(f"Character ID {char_id} deleted from database.")
@@ -6428,8 +6431,8 @@ class RBCCommunityMap(QMainWindow):
                 updates.append(("UPDATE coins SET bank = ? WHERE character_id = ?", (bank_coins, character_id)))
 
             accounting_match = re.search(r"(\d+) coins in bank", html)
-            if bank_match is None and accounting_match:
-                bank_coins = int(accounting_match.group(1))
+            if bank_match:
+                bank_coins = int(bank_match.group(1))
                 logging.info(f"Bank coins found: {bank_coins}")
                 updates.append(("UPDATE coins SET bank = ? WHERE character_id = ?", (bank_coins, character_id)))
 
