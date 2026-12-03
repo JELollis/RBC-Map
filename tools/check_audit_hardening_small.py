@@ -127,6 +127,15 @@ def check_log_file_path_contained() -> None:
         assert not os.path.lexists(str(logs / "link.log")), "the link entry itself is removed"
         assert (logs / "real.log").exists(), "deleting the link must keep its target"
 
+        # A symlink whose target escapes the directory is refused outright.
+        outside = Path(tmp) / "outside.log"
+        outside.write_text("x")
+        try:
+            os.symlink(str(outside), str(logs / "escape.log"))
+        except OSError:
+            return
+        assert ns["_log_file_path"](viewer, "escape.log") is None
+
 
 def main() -> None:
     check_delete_character_removes_dependents()
