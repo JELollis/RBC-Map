@@ -1,0 +1,209 @@
+"""Check the help sources and the exported help files stay consistent.
+
+The help ships in four compiled forms beside its two HTML sources.  A stale or
+half-rebuilt export is invisible to the application until a user opens it, and
+a link that points at a topic which no longer exists only shows up as a dead
+click.  This check keeps those failures in CI:
+
+* every image and in-page anchor the sources reference exists, matched with the
+  exact case (a Windows checkout hides case mistakes that break the CHM);
+* the ``[FILES]`` list in the .hhp and the topic targets in the .hhc describe
+  files and anchors that exist;
+* the exports exist, carry the current version, and their internal links
+  resolve (DOCX bookmarks, EPUB entries, EPUB mimetype placement).
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+import zipfile
+import zlib
+from pathlib import Path
+from urllib.parse import unquote
+
+ROOT = Path(__file__).resolve().parents[1]
+HELP = ROOT / "docs" / "help"
+SOURCES = ("RBC_Map_Help.html", "Linux_Installation.html")
+EXPORTS = (
+    "RBC Community Map Help.chm",
+    "RBC Community Map Help.docx",
+    "RBC Community Map Help.pdf",
+    "RBC Community Map Help.epub",
+)
+HHP = "RBC Community Map Help.hhp"
+HHC = "RBC Community Map Help.hhc"
+
+IMAGE_SRC = re.compile(r'<img\b[^>]*\bsrc="([^"]+)"', re.IGNORECASE)
+ANCHOR_HREF = re.compile(r'<a\b[^>]*\bhref="(#[^"]*)"', re.IGNORECASE)
+IDENTIFIER = re.compile(r'\b(?:id|name)="([^"]+)"')
+
+
+def exact_exists(path: Path) -> bool:
+    """True when every path component matches the on-disk case."""
+
+    if not path.exists():
+        return False
+    current = path
+    while current != current.parent:
+        try:
+            if current.name not in {child.name for child in current.parent.iterdir()}:
+                return False
+        except OSError:
+            return False
+        current = current.parent
+    return True
+
+
+def read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def source_ids(html: str) -> set[str]:
+    return set(IDENTIFIER.findall(html))
+
+
+def check_sources(errors: list[str]) -> tuple[dict[str, str], str]:
+    documents: dict[str, str] = {}
+    for name in SOURCES:
+        path = HELP / name
+        if not path.is_file():
+            errors.append(f"{name}: missing help source")
+            continue
+        documents[name] = read_text(path)
+
+    for name, html in documents.items():
+        for src in sorted(set(IMAGE_SRC.findall(html))):
+            target = HELP / src
+            if not exact_exists(target):
+                errors.append(f"{name}: image not found with that case: {src}")
+
+    anchors_by_document = {name: source_ids(html) for name, html in documents.items()}
+    for name, html in documents.items():
+        for href in sorted(set(ANCHOR_HREF.findall(html))):
+            anchor = href[1:]
+            if anchor and anchor not in anchors_by_document.get(name, set()):
+                errors.append(f"{name}: link target does not exist: {href}")
+
+    return anchors_by_document, documents.get(SOURCES[0], "")
+
+
+def check_project_files(errors: list[str], anchors: dict[str, set[str]]) -> None:
+    hhp = HELP / HHP
+    if not hhp.is_file():
+        errors.append(f"{HHP}: missing project file")
+    else:
+        in_files = False
+        for line in read_text(hhp).splitlines():
+            stripped = line.strip()
+            if stripped.startswith("["):
+                in_files = stripped.lower() == "[files]"
+                continue
+            if not in_files or not stripped:
+                continue
+            if not exact_exists(HELP / stripped):
+                errors.append(f"{HHP}: listed file does not exist: {stripped}")
+
+    hhc = HELP / HHC
+    if not hhc.is_file():
+        errors.append(f"{HHC}: missing contents file")
+        return
+    for value in re.findall(r'<param name="Local" value="([^"]+)"', read_text(hhc)):
+        page, _, anchor = value.partition("#")
+        if page == "":
+            errors.append(f"{HHC}: empty topic target: {value}")
+            continue
+        if not exact_exists(HELP / page):
+            errors.append(f"{HHC}: topic page does not exist: {page}")
+            continue
+        if anchor and anchor not in anchors.get(page, set()):
+            errors.append(f"{HHC}: topic anchor does not exist: {value}")
+
+
+def current_version() -> str | None:
+    entries = sorted(ROOT.glob("main_*.py"))
+    if len(entries) != 1:
+        return None
+    return entries[0].stem.removeprefix("main_")
+
+
+def check_exports(errors: list[str], version: str | None) -> None:
+    for name in EXPORTS:
+        path = HELP / name
+        if not path.is_file():
+            errors.append(f"{name}: missing export")
+        elif path.stat().st_size < 100_000:
+            errors.append(f"{name}: export looks truncated ({path.stat().st_size} bytes)")
+
+    docx = HELP / EXPORTS[1]
+    if docx.is_file():
+        try:
+            with zipfile.ZipFile(docx) as archive:
+                document = archive.read("word/document.xml").decode("utf-8", "replace")
+                anchors = set(re.findall(r'<w:hyperlink[^>]*w:anchor="([^"]+)"', document))
+                bookmarks = set(re.findall(r'w:bookmarkStart [^>]*w:name="([^"]+)"', document))
+                for anchor in sorted(anchors - bookmarks):
+                    errors.append(f"{EXPORTS[1]}: link to missing bookmark: {anchor}")
+                media = [n for n in archive.namelist() if n.startswith("word/media/")]
+                if not media:
+                    errors.append(f"{EXPORTS[1]}: no images embedded")
+                if version and version not in document:
+                    errors.append(f"{EXPORTS[1]}: does not carry version {version}")
+        except zipfile.BadZipFile:
+            errors.append(f"{EXPORTS[1]}: not a readable DOCX archive")
+
+    epub = HELP / EXPORTS[3]
+    if epub.is_file():
+        try:
+            with zipfile.ZipFile(epub) as archive:
+                names = archive.namelist()
+                if not names or names[0] != "mimetype":
+                    errors.append(f"{EXPORTS[3]}: mimetype is not the first entry")
+                elif archive.getinfo("mimetype").compress_type != zipfile.ZIP_STORED:
+                    errors.append(f"{EXPORTS[3]}: mimetype is compressed")
+                pages = [n for n in names if n.endswith((".html", ".xhtml"))]
+                text = ""
+                for page in pages:
+                    body = archive.read(page).decode("utf-8", "replace")
+                    text += body
+                    for target in re.findall(r'(?:href|src)="([^"]+)"', body):
+                        if re.match(r"[a-z]+:", target) or target.startswith("#"):
+                            continue
+                        wanted = unquote(target.split("#", 1)[0])
+                        if not any(entry.endswith(wanted) for entry in names):
+                            errors.append(f"{EXPORTS[3]}: link to missing entry: {target}")
+                if version and version not in text:
+                    errors.append(f"{EXPORTS[3]}: does not carry version {version}")
+        except zipfile.BadZipFile:
+            errors.append(f"{EXPORTS[3]}: not a readable EPUB archive")
+
+    pdf = HELP / EXPORTS[2]
+    if pdf.is_file() and version:
+        raw = pdf.read_bytes()
+        text = b""
+        for match in re.finditer(rb"stream\r?\n(.*?)endstream", raw, re.S):
+            try:
+                text += zlib.decompress(match.group(1))
+            except zlib.error:
+                continue
+        if version.encode() not in text:
+            errors.append(f"{EXPORTS[2]}: does not carry version {version}")
+
+
+def main() -> int:
+    errors: list[str] = []
+    anchors, _ = check_sources(errors)
+    check_project_files(errors, anchors)
+    check_exports(errors, current_version())
+
+    for error in errors:
+        print(error)
+    if errors:
+        print(f"{len(errors)} help-bundle problem(s)")
+        return 1
+    print("help-bundle checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

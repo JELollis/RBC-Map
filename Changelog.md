@@ -1229,3 +1229,9 @@ were never released separately; their changes ship here as 1.0.5.
   locked): the opt-out is kept in a small file beside the database, and if
   that fails too, the app says the setting may turn back on at restart.
 - Bumped the version to 1.0.6; the entry point is now `main_1.0.6.py`.
+- The PDF, Word and EPUB help no longer contain dead links. Splitting the
+guide into one topic per section had turned 35 cross-section references into
+links to a page that is never generated, so they did nothing when clicked;
+the exports are rebuilt and their links resolve. A new
+`tools/check_help_bundle.py` check now runs in CI and verifies the help
+sources, the `.hhp`/`.hhc` topic lists and the four exported files.
