@@ -1274,3 +1274,6 @@ were never released separately; their changes ship here as 1.0.5.
 - A database created by the previous build replaces its building-revision
   triggers on the next update, so existing installs get the same protection
   as a fresh one.
+- A shop or guild found in game after its move time no longer keeps that
+  passed move time through a refresh, so it expires with the feed's next
+  schedule instead of staying on the map.

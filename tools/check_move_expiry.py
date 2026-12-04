@@ -272,6 +272,57 @@ def check_sync_keeps_local_only_deadline() -> None:
             conn.close()
 
 
+def check_passed_deadline_is_not_retained() -> None:
+    """A sighting learned after its inherited move time must not keep that deadline.
+
+    Expiry keeps a row whose ``learned_at`` is later than its own deadline, so
+    restoring a deadline that has already passed would leave the sighting on the
+    map for good: nothing later than that deadline could ever clear it.
+    """
+    sync_clock = "2026-12-02 09:00:00"
+    later_move = "2026-12-02 09:40:00"
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(sync_clock).replace(tzinfo=tz)
+
+    ns = _namespace(DB_PATH=None, datetime=FrozenDatetime, utc_now_text=lambda: sync_clock)
+    methods = [_class_method("update_database_with_json")]
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), ns)
+    conn = _db()
+    try:
+        # The shop was found at 04:00, after the 03:40 move, so the only
+        # deadline it could inherit has already passed when the sync runs.
+        conn.execute("DELETE FROM shops WHERE Name <> 'Feed Shop'")
+        conn.execute("UPDATE shops SET next_update = ? WHERE Name = 'Feed Shop'", (MOVE,))
+        conn.execute(
+            "INSERT INTO shops (Name, `Column`, Row, next_update, learned_at) "
+            "VALUES ('Late Shop', 'Ivy', '1st', NULL, ?)",
+            (AFTER,),
+        )
+        conn.execute("INSERT OR REPLACE INTO settings VALUES ('shops_move_deadline', ?)", (MOVE,))
+        conn.commit()
+        ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+        window = SimpleNamespace(_move_expiry_refresh_owed=False, _map_data_generation=0)
+        ns["update_database_with_json"](window, {
+            "shops": {"Feed Shop": {"column": "Vexation", "row": "16th"}},
+            "shops_next_update": later_move,
+            "last_updated": "not a timestamp",
+        })
+
+        kept = conn.execute(
+            "SELECT `Column`, Row, next_update FROM shops WHERE Name = 'Late Shop'"
+        ).fetchone()
+        assert kept == ("Ivy", "1st", later_move), kept
+        assert ns["expire_moved_locations"](conn, "2026-12-02 09:41:00"), "the 09:40 move expires rows"
+        assert _locations(conn, "shops")["Late Shop"] == ("NA", "NA"), (
+            "a passed inherited deadline must not keep the sighting"
+        )
+    finally:
+        conn.close()
+
+
 def check_retained_deadline_does_not_become_the_default() -> None:
     class FrozenDatetime(datetime):
         @classmethod
@@ -752,6 +803,7 @@ def main() -> None:
     check_sightings_are_stamped()
     check_sync_keeps_newer_learned_locations()
     check_sync_keeps_local_only_deadline()
+    check_passed_deadline_is_not_retained()
     check_retained_deadline_does_not_become_the_default()
     check_legacy_writer_invalidates_default()
     check_countdown_uses_feed_schedule()

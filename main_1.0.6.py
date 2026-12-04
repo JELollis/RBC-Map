@@ -8639,18 +8639,28 @@ class RBCCommunityMap(QMainWindow):
                 for table in mover_sections:
                     # Capture the same deadline used by expiry before the
                     # reset replaces the table's default and row deadlines.
-                    deadline = f"COALESCE(next_update, {_mover_default_deadline_sql(table)})"
+                    # Only a deadline still ahead of this sync is worth
+                    # keeping: expiry keeps a row learned after its own
+                    # deadline, so restoring one that has already passed
+                    # would show pre-move coordinates for good (nothing
+                    # later than that deadline could ever clear them).
+                    inherited = _mover_default_deadline_sql(table)
+                    deadline = (
+                        f"CASE WHEN COALESCE(next_update, {inherited}) > ? "
+                        f"THEN COALESCE(next_update, {inherited}) END"
+                    )
                     if cutoff is None:
                         learned_after_snapshot[table] = cursor.execute(
                             f"SELECT Name, `Column`, Row, {deadline}, learned_at FROM {table} "
                             "WHERE `Column` <> 'NA' AND Row <> 'NA' "
-                            "AND learned_at IS NOT NULL AND learned_at <> ''"
+                            "AND learned_at IS NOT NULL AND learned_at <> ''",
+                            (scrape_timestamp,),
                         ).fetchall()
                     else:
                         learned_after_snapshot[table] = cursor.execute(
                             f"SELECT Name, `Column`, Row, {deadline}, learned_at FROM {table} "
                             "WHERE learned_at >= ? AND `Column` <> 'NA' AND Row <> 'NA'",
-                            (cutoff,),
+                            (scrape_timestamp, cutoff),
                         ).fetchall()
 
                 # A missing section says nothing about this dataset. An

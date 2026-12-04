@@ -157,6 +157,11 @@ def check_startup_trigger_upgrade(ns: dict) -> None:
                      "BEGIN DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'; END")
     conn.execute("INSERT INTO settings VALUES ('locations_buildings_last_updated', ?)", (revision,))
     conn.execute("INSERT INTO banks (Name, `Column`, Row) VALUES ('OmniBank', 'Cedar', '1st')")
+    # The startup duplicate merge deletes this row. It must run under the
+    # migrated trigger: the old unconditional one would clear the revision on
+    # that single delete, and a same-revision refresh would then replace the
+    # building tables and drop 'Local Bank'.
+    conn.execute("INSERT INTO banks (Name, `Column`, Row) VALUES ('OmniBank', 'Cedar', '1st')")
     conn.execute("INSERT INTO banks (Name, `Column`, Row) VALUES ('Local Bank', 'Ash', '2nd')")
     conn.commit()
     nodes = _module_nodes("ensure_building_revision_triggers", "initialize_database")
@@ -169,6 +174,9 @@ def check_startup_trigger_upgrade(ns: dict) -> None:
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MAIN), "exec"), startup)
     startup["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
     assert startup["initialize_database"](None)
+    assert conn.execute(
+        "SELECT COUNT(*) FROM banks WHERE `Column` = 'Cedar' AND Row = '1st'"
+    ).fetchone() == (1,), "the duplicate building row is merged during startup"
     assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = 'locations_buildings_last_updated'").fetchone() == (revision,)
     assert conn.execute("SELECT COUNT(*) FROM banks WHERE Name = 'OmniBank' AND `Column` = 'Cedar'").fetchone() == (1,)
     assert conn.execute("SELECT COUNT(*) FROM banks WHERE Name = 'Local Bank'").fetchone() == (1,)
