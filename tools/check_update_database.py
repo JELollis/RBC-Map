@@ -718,13 +718,37 @@ def corrected_building_revision_recovers_from_future_timestamp(root: Path) -> No
     apply_bank("Future Bank", future)
     assert_building_snapshot(db, ("Future Bank", "A", "1st"))
     with sqlite3.connect(db) as conn:
-        assert not conn.execute("SELECT * FROM settings").fetchall()
+        # Kept only as a replay marker; it never parses as a revision.
+        assert conn.execute(
+            "SELECT setting_value FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
+        ).fetchone() == (future,)
+        assert conn.execute(
+            "SELECT * FROM settings WHERE setting_name = 'locations_last_updated'"
+        ).fetchone() is None
         # Simulate a future marker saved by an earlier build.
-        conn.execute("INSERT INTO settings VALUES ('locations_buildings_last_updated', ?)", (future,))
+        conn.execute("INSERT OR REPLACE INTO settings VALUES ('locations_buildings_last_updated', ?)", (future,))
 
     apply_bank("Corrected Bank", "2026-01-02 00:00:00 UTC")
     apply_bank("Older Bank", "2026-01-01 00:00:00 UTC")
     assert_building_snapshot(db, ("Corrected Bank", "A", "1st"))
+
+
+def replayed_future_snapshot_keeps_local_discoveries(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    snapshot = {
+        "shops": {},
+        "last_updated": "9999-01-01 00:00:00 UTC",
+        "buildings": {"bank": {"kind": "bank", "name": "Server Bank", "column": "A", "row": "1st"}},
+    }
+    app.update(snapshot)
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO banks VALUES ('Local Bank', 'B', '2nd')")
+    app.update(snapshot)
+    with sqlite3.connect(db) as conn:
+        banks = sorted(conn.execute("SELECT Name FROM banks").fetchall())
+    assert banks == [("Local Bank",), ("Server Bank",)], banks
 
 
 def invalid_shared_timestamp_is_not_stored(root: Path) -> None:
@@ -851,6 +875,7 @@ for case in (
     repeated_partial_snapshot_preserves_new_buildings,
     rollback_writer_invalidates_buildings_revision,
     corrected_building_revision_recovers_from_future_timestamp,
+    replayed_future_snapshot_keeps_local_discoveries,
     invalid_shared_timestamp_is_not_stored,
     timestamp_advanced_ignores_invalid_baseline,
     startup_close_waits_for_worker,

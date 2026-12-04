@@ -8594,12 +8594,25 @@ class RBCCommunityMap(QMainWindow):
                         "SELECT setting_value FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
                     ).fetchone()
                     last_building_revision = comparable_revision(stored_revision[0]) if stored_revision else None
-                    if building_revision is None or last_building_revision is None or building_revision > last_building_revision:
+                    # The exact revision already applied is a replay, even when
+                    # its timestamp is untrusted (e.g. ahead of this clock), so
+                    # it must not erase discoveries made since that apply.
+                    replayed = (
+                        isinstance(server_last_updated, str) and bool(server_last_updated)
+                        and stored_revision is not None and stored_revision[0] == server_last_updated
+                    )
+                    if not replayed and (
+                        building_revision is None or last_building_revision is None
+                        or building_revision > last_building_revision
+                    ):
                         for table in building_tables:
                             cursor.execute(f"DELETE FROM {table}")
                         for kind, name, col, row in valid_buildings:
                             self._upsert_building(cursor, kind, name, col, row)
-                        if building_revision:
+                        # Record the raw value as the replay marker. An
+                        # untrusted value never parses as a revision, so it
+                        # can't block a different, corrected snapshot.
+                        if isinstance(server_last_updated, str) and server_last_updated:
                             cursor.execute(
                                 """
                                 INSERT INTO settings (setting_name, setting_value)
