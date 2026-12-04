@@ -19,7 +19,7 @@ from location_name_helpers import load_location_name_helpers, load_server_timest
 MAIN = main_path()
 TREE = ast.parse(MAIN.read_text(encoding="utf-8"))
 MODULE_FUNCTIONS = {
-    "utc_now_text", "ensure_mover_learned_at", "table_move_time", "expire_moved_locations", "next_move_time",
+    "utc_now_text", "ensure_mover_learned_at", "_mover_default_deadline_sql", "expire_moved_locations", "next_move_time",
 }
 MODULE_CONSTANTS = {"MOVER_TABLES", "MOVE_TIME_FORMAT", "MOVE_EXPIRY_RECHECK_MS", "BUILDING_CLASS_MAP", "MAP_DATA_LOCK"}
 
@@ -261,10 +261,52 @@ def check_sync_keeps_local_only_deadline() -> None:
                 "SELECT `Column`, Row, next_update FROM shops WHERE Name = 'New Shop'"
             ).fetchone()
             assert kept == ("Ivy", "1st", expected), (timestamp, supplied, kept)
+            if supplied is None:
+                assert upsert(conn.cursor(), "shops", "Unrelated Shop", "Anguish", "71st") == "inserted"
             ns["expire_moved_locations"](conn, expected)
             assert _locations(conn, "shops")["New Shop"] == ("NA", "NA")
+            if supplied is None:
+                assert _locations(conn, "shops")["Unrelated Shop"] == ("Anguish", "71st")
         finally:
             conn.close()
+
+
+def check_retained_deadline_does_not_become_the_default() -> None:
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(BEFORE).replace(tzinfo=tz)
+
+    ns = _namespace(DB_PATH=None, datetime=FrozenDatetime, utc_now_text=lambda: BEFORE)
+    methods = [_class_method("_upsert_mover"), _class_method("update_database_with_json")]
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), ns)
+    upsert = ns["_upsert_mover"].__func__
+    later_move = "2026-12-02 09:40:00"
+    conn = _db()
+    try:
+        conn.execute("DELETE FROM shops")
+        conn.execute(
+            "INSERT INTO shops (Name, `Column`, Row, next_update, learned_at) VALUES (?, ?, ?, ?, ?)",
+            ("Retained Shop", "Ivy", "1st", later_move, BEFORE),
+        )
+        conn.commit()
+        ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+        window = SimpleNamespace(_move_expiry_refresh_owed=False, _map_data_generation=0)
+        ns["update_database_with_json"](window, {
+            "shops": {"Feed Shop": {"column": "Cobalt", "row": "28th"}},
+            "shops_next_update": MOVE,
+        })
+        assert upsert(conn.cursor(), "shops", "New Shop", "Anguish", "71st") == "inserted"
+        assert ns["expire_moved_locations"](conn, MOVE)
+        shops = _locations(conn, "shops")
+        assert shops["New Shop"] == ("NA", "NA"), "the feed deadline applies to new sightings"
+        assert shops["Retained Shop"] == ("Ivy", "1st"), "the retained deadline applies only to its own row"
+        assert ns["next_move_time"](conn, BEFORE) == MOVE, "arm the timer for the earlier feed deadline"
+        assert ns["next_move_time"](conn, MOVE) == later_move, "then arm the timer for the retained deadline"
+        assert ns["expire_moved_locations"](conn, later_move)
+        assert _locations(conn, "shops")["Retained Shop"] == ("NA", "NA")
+    finally:
+        conn.close()
 
 
 def check_timer_and_refresh() -> None:
@@ -629,6 +671,7 @@ def main() -> None:
     check_sightings_are_stamped()
     check_sync_keeps_newer_learned_locations()
     check_sync_keeps_local_only_deadline()
+    check_retained_deadline_does_not_become_the_default()
     check_timer_and_refresh()
     check_first_pass_with_nothing_to_clear()
     check_sync_takes_write_lock()

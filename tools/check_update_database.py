@@ -122,11 +122,12 @@ def load_update_method():
     ]
     assert len(map_assignments) == 1, "expected one BUILDING_CLASS_MAP assignment"
     building_map = ast.literal_eval(map_assignments[0].value)
+    expiry_helpers = {"_mover_default_deadline_sql", "expire_moved_locations"}
     expiry = [
         node for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef) and node.name == "expire_moved_locations"
+        if isinstance(node, ast.FunctionDef) and node.name in expiry_helpers
     ]
-    assert len(expiry) == 1, "expected one expire_moved_locations function"
+    assert {node.name for node in expiry} == expiry_helpers
     namespace = {
         "sqlite3": sqlite3,
         "datetime": datetime,
@@ -141,7 +142,7 @@ def load_update_method():
     }
     load_location_name_helpers(namespace)
     load_server_timestamp_helpers(namespace)
-    exec(compile(ast.Module(body=[expiry[0], methods[0]], type_ignores=[]), str(MAIN), "exec"), namespace)
+    exec(compile(ast.Module(body=[*expiry, methods[0]], type_ignores=[]), str(MAIN), "exec"), namespace)
     return namespace["update_database_with_json"], namespace
 
 
@@ -634,26 +635,30 @@ def partial_mover_snapshot_preserves_missing_data(root: Path) -> None:
     guild_move = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
     with sqlite3.connect(db) as conn:
         conn.execute("INSERT INTO settings VALUES ('locations_last_updated', ?)", (old_timestamp,))
+        conn.execute("INSERT INTO settings VALUES ('guilds_move_deadline', ?)", (guild_move,))
         conn.execute("INSERT INTO shops (Name, `Column`, Row) VALUES ('Known Shop', 'A', '1st')")
         conn.execute(
             "INSERT INTO guilds (Name, `Column`, Row, next_update) VALUES ('Known Guild', 'B', '2nd', ?)",
             (guild_move,),
         )
 
-    def assert_saved_state(shop_location, guild_location, timestamp):
+    def assert_saved_state(shop_location, guild_location, timestamp, schedules):
         conn = sqlite3.connect(db)
         try:
             assert conn.execute("SELECT `Column`, Row FROM shops").fetchone() == shop_location
             assert conn.execute("SELECT `Column`, Row, next_update FROM guilds").fetchone() == guild_location
-            assert conn.execute("SELECT setting_value FROM settings").fetchone() == (timestamp,)
+            assert dict(conn.execute("SELECT setting_name, setting_value FROM settings")) == {
+                "locations_last_updated": timestamp, **schedules,
+            }
         finally:
             conn.close()
 
     FakeMap(db).update({"buildings": {}, "last_updated": new_timestamp})
-    assert_saved_state(("A", "1st"), (("B", "2nd", guild_move)), old_timestamp)
+    assert_saved_state(("A", "1st"), ("B", "2nd", guild_move), old_timestamp, {"guilds_move_deadline": guild_move})
 
     FakeMap(db).update({"shops": {}, "last_updated": new_timestamp})
-    assert_saved_state(("NA", "NA"), (("B", "2nd", guild_move)), old_timestamp)
+    partial_schedules = {"shops_move_deadline": "", "guilds_move_deadline": guild_move}
+    assert_saved_state(("NA", "NA"), ("B", "2nd", guild_move), old_timestamp, partial_schedules)
 
     try:
         FakeMap(db).update({"guilds": {}, "shops": {"Bad entry": []}, "last_updated": new_timestamp})
@@ -661,10 +666,11 @@ def partial_mover_snapshot_preserves_missing_data(root: Path) -> None:
         assert "shops" in str(exc)
     else:
         raise AssertionError("malformed mover entry was accepted")
-    assert_saved_state(("NA", "NA"), (("B", "2nd", guild_move)), old_timestamp)
+    assert_saved_state(("NA", "NA"), ("B", "2nd", guild_move), old_timestamp, partial_schedules)
 
     FakeMap(db).update({"shops": {}, "guilds": {}, "last_updated": new_timestamp})
-    assert_saved_state(("NA", "NA"), ("NA", "NA", None), new_timestamp)
+    assert_saved_state(("NA", "NA"), ("NA", "NA", None), new_timestamp,
+                       {"shops_move_deadline": "", "guilds_move_deadline": ""})
 
 
 def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
@@ -684,9 +690,10 @@ def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
         assert conn.execute("SELECT Name FROM banks ORDER BY Name").fetchall() == [
             ("Local Bank",), ("Server Bank",),
         ]
-        assert conn.execute("SELECT * FROM settings").fetchall() == [
-            ("locations_buildings_last_updated", timestamp),
-        ]
+        assert dict(conn.execute("SELECT * FROM settings")) == {
+            "locations_buildings_last_updated": timestamp,
+            "shops_move_deadline": "",
+        }
 
     app.update({**partial, "guilds": {"Known Guild": {"column": "C", "row": "3rd"}}})
     with sqlite3.connect(db) as conn:
@@ -699,6 +706,8 @@ def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
         assert dict(conn.execute("SELECT * FROM settings")) == {
             "locations_buildings_last_updated": timestamp,
             "locations_last_updated": timestamp,
+            "shops_move_deadline": "",
+            "guilds_move_deadline": "",
         }
 
 

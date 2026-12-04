@@ -281,10 +281,14 @@ def ensure_mover_learned_at(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN learned_at TIMESTAMP DEFAULT NULL")
 
 
-def table_move_time(conn: sqlite3.Connection, table: str) -> str | None:
-    """The table's move time from the last sync (every synced row shares it)."""
-    (move_at,) = conn.execute(f"SELECT MAX(next_update) FROM {table}").fetchone()
-    return str(move_at) if move_at else None
+def _mover_default_deadline_sql(table: str) -> str:
+    """The feed schedule, or the legacy table fallback before the first sync."""
+    # An empty stored value means the feed gave no schedule. Only a missing
+    # setting falls back to the rows, whose deadlines may differ after a sync.
+    return (
+        "NULLIF(COALESCE((SELECT setting_value FROM settings "
+        f"WHERE setting_name = '{table}_move_deadline'), (SELECT MAX(next_update) FROM {table})), '')"
+    )
 
 
 def expire_moved_locations(conn: sqlite3.Connection, now: str) -> bool:
@@ -302,7 +306,7 @@ def expire_moved_locations(conn: sqlite3.Connection, now: str) -> bool:
     """
     cleared = False
     for table in MOVER_TABLES:
-        deadline = f"COALESCE(next_update, (SELECT MAX(next_update) FROM {table}))"
+        deadline = f"COALESCE(next_update, {_mover_default_deadline_sql(table)})"
         missions = " AND Name NOT LIKE 'Peacekeepers Mission%'" if table == "guilds" else ""
         cur = conn.execute(
             f"UPDATE {table} SET `Column` = 'NA', Row = 'NA' "
@@ -316,8 +320,16 @@ def expire_moved_locations(conn: sqlite3.Connection, now: str) -> bool:
 
 def next_move_time(conn: sqlite3.Connection, now: str) -> str | None:
     """The soonest shop/guild move time still in the future, if known."""
-    upcoming = [m for m in (table_move_time(conn, t) for t in MOVER_TABLES) if m and m > now]
-    return min(upcoming) if upcoming else None
+    upcoming = []
+    for table in MOVER_TABLES:
+        (move_at,) = conn.execute(
+            f"SELECT MIN(deadline) FROM (SELECT {_mover_default_deadline_sql(table)} AS deadline "
+            f"UNION ALL SELECT next_update FROM {table}) WHERE deadline > ?",
+            (now,),
+        ).fetchone()
+        if move_at:
+            upcoming.append(str(move_at))
+    return min(upcoming, default=None)
 
 
 # Standing on a guild: "You have come upon a hidden guild!<BR /><B>Allurists Guild 1</B>".
@@ -8503,9 +8515,9 @@ class RBCCommunityMap(QMainWindow):
                 # Both clocks record whole seconds. Prefer a local sighting
                 # on a tie so a later observation in that second survives.
                 for table in mover_sections:
-                    # Capture the same deadline used by expiry before the reset
-                    # erases the fallback supplied by other rows in this table.
-                    deadline = f"COALESCE(next_update, (SELECT MAX(next_update) FROM {table}))"
+                    # Capture the same deadline used by expiry before the
+                    # reset replaces the table's default and row deadlines.
+                    deadline = f"COALESCE(next_update, {_mover_default_deadline_sql(table)})"
                     if cutoff is None:
                         learned_after_snapshot[table] = cursor.execute(
                             f"SELECT Name, `Column`, Row, {deadline}, learned_at FROM {table} "
@@ -8521,6 +8533,13 @@ class RBCCommunityMap(QMainWindow):
 
                 # A missing section says nothing about this dataset. An
                 # explicitly empty mapping still clears its old locations.
+                for table in mover_sections:
+                    next_time = guilds_next if table == "guilds" else shops_next
+                    cursor.execute(
+                        "INSERT INTO settings (setting_name, setting_value) VALUES (?, ?) "
+                        "ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value",
+                        (f"{table}_move_deadline", next_time or ""),
+                    )
                 if "guilds" in mover_sections:
                     cursor.execute("""
                         UPDATE guilds
