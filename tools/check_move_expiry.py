@@ -425,6 +425,71 @@ def check_reobserved_mover_keeps_known_deadline_without_feed_schedule() -> None:
             conn.close()
 
 
+def check_na_schedule_preserves_known_deadline() -> None:
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(BEFORE).replace(tzinfo=tz)
+
+    ns = _namespace(DB_PATH=None, datetime=FrozenDatetime, utc_now_text=lambda: "2026-12-02 03:20:00")
+    methods = [_class_method("_upsert_mover"), _class_method("update_database_with_json")]
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), ns)
+    upsert = ns["_upsert_mover"].__func__
+    for table, name in (("shops", "Feed Shop"), ("guilds", "Thieves Guild 1")):
+        for timestamp in ("invalid", BEFORE + " UTC"):
+            conn = _db()
+            try:
+                conn.execute(f"UPDATE {table} SET next_update = ?, learned_at = ? WHERE Name = ?", (MOVE, BEFORE, name))
+                ns["ensure_mover_schedule_triggers"](conn)
+                conn.commit()
+                ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+                window = SimpleNamespace(_move_expiry_refresh_owed=False, _map_data_generation=0)
+                ns["update_database_with_json"](window, {
+                    table: {name: {"column": "NA", "row": "NA"}},
+                    f"{table}_next_update": "NA", "last_updated": timestamp,
+                })
+                assert conn.execute(f"SELECT next_update FROM {table} WHERE Name = ?", (name,)).fetchone() == (MOVE,)
+                assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = ?",
+                                    (f"{table}_move_deadline",)).fetchone() == ("",)
+                upsert(conn.cursor(), table, name, "Ivy", "1st")
+                ns["expire_moved_locations"](conn, MOVE)
+                assert _locations(conn, table)[name] == ("NA", "NA"), (table, timestamp)
+            finally:
+                conn.close()
+
+        # A marker persisted by an earlier version must also preserve the deadline.
+        conn = _db()
+        try:
+            ns["ensure_mover_schedule_triggers"](conn)
+            conn.execute(f"UPDATE {table} SET next_update = ?, learned_at = ? WHERE Name = ?", (MOVE, BEFORE, name))
+            conn.execute("INSERT INTO settings VALUES (?, 'NA')", (f"{table}_move_deadline",))
+            upsert(conn.cursor(), table, name, "Ivy", "1st")
+            ns["expire_moved_locations"](conn, MOVE)
+            assert _locations(conn, table)[name] == ("NA", "NA"), table
+        finally:
+            conn.close()
+
+        # An old row carrying NA uses a valid feed schedule for expiry.
+        conn = _db()
+        try:
+            conn.execute(f"UPDATE {table} SET next_update = 'NA', learned_at = ? WHERE Name = ?", (BEFORE, name))
+            conn.execute("INSERT INTO settings VALUES (?, ?)", (f"{table}_move_deadline", MOVE))
+            ns["expire_moved_locations"](conn, MOVE)
+            assert _locations(conn, table)[name] == ("NA", "NA"), table
+        finally:
+            conn.close()
+
+    # Markers are not scheduled moves and cannot arm a timer.
+    conn = _db()
+    try:
+        conn.execute("UPDATE shops SET next_update = 'NA'")
+        conn.execute("UPDATE guilds SET next_update = 'NA'")
+        conn.executemany("INSERT INTO settings VALUES (?, 'NA')", [("shops_move_deadline",), ("guilds_move_deadline",)])
+        assert ns["next_move_time"](conn, BEFORE) is None
+    finally:
+        conn.close()
+
+
 def check_legacy_writer_invalidates_default() -> None:
     class FrozenDatetime(datetime):
         @classmethod
@@ -871,6 +936,7 @@ def main() -> None:
     check_passed_deadline_is_not_retained()
     check_retained_deadline_does_not_become_the_default()
     check_reobserved_mover_keeps_known_deadline_without_feed_schedule()
+    check_na_schedule_preserves_known_deadline()
     check_legacy_writer_invalidates_default()
     check_countdown_uses_feed_schedule()
     check_timer_and_refresh()

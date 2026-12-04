@@ -304,11 +304,12 @@ def ensure_mover_schedule_triggers(conn: sqlite3.Connection) -> None:
 
 def _mover_default_deadline_sql(table: str) -> str:
     """The feed schedule, or the legacy table fallback before the first sync."""
-    # An empty stored value means the feed gave no schedule. Only a missing
+    # Empty and NA values mean the feed gave no schedule. Only a missing
     # setting falls back to the rows, whose deadlines may differ after a sync.
     return (
-        "NULLIF(COALESCE((SELECT setting_value FROM settings "
-        f"WHERE setting_name = '{table}_move_deadline'), (SELECT MAX(next_update) FROM {table})), '')"
+        "NULLIF(NULLIF(COALESCE((SELECT setting_value FROM settings "
+        f"WHERE setting_name = '{table}_move_deadline'), "
+        f"(SELECT MAX(NULLIF(NULLIF(next_update, ''), 'NA')) FROM {table})), ''), 'NA')"
     )
 
 
@@ -317,9 +318,10 @@ def _mover_sighting_deadline_sql(table: str) -> str:
 
     Fresh observations clear the row deadline when the feed has a schedule.
     """
+    row_deadline = "NULLIF(NULLIF(next_update, ''), 'NA')"
     return (
-        "COALESCE(CASE WHEN learned_at IS NULL OR learned_at < next_update "
-        f"THEN next_update END, {_mover_default_deadline_sql(table)})"
+        f"COALESCE(CASE WHEN learned_at IS NULL OR learned_at < {row_deadline} "
+        f"THEN {row_deadline} END, {_mover_default_deadline_sql(table)})"
     )
 
 
@@ -356,7 +358,7 @@ def next_move_time(conn: sqlite3.Connection, now: str) -> str | None:
     for table in MOVER_TABLES:
         (move_at,) = conn.execute(
             f"SELECT MIN(deadline) FROM (SELECT {_mover_default_deadline_sql(table)} AS deadline "
-            f"UNION ALL SELECT next_update FROM {table}) WHERE deadline > ?",
+            f"UNION ALL SELECT NULLIF(NULLIF(next_update, ''), 'NA') FROM {table}) WHERE deadline > ?",
             (now,),
         ).fetchone()
         if move_at:
@@ -7114,7 +7116,7 @@ class RBCCommunityMap(QMainWindow):
         schedule = cur.execute(
             "SELECT setting_value FROM settings WHERE setting_name = ?", (schedule_key,),
         ).fetchone()
-        if schedule and schedule[0]:
+        if schedule and schedule[0] not in (None, "", "NA"):
             cur.execute(
                 f"UPDATE {table} SET next_update = NULL WHERE Name = ? AND next_update IS NOT NULL",
                 (name,),
@@ -8639,8 +8641,11 @@ class RBCCommunityMap(QMainWindow):
                 cursor.execute("BEGIN IMMEDIATE")
 
                 scrape_timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                # The feed uses NA to mean that no move schedule is known.
                 guilds_next = data.get("guilds_next_update")
                 shops_next = data.get("shops_next_update")
+                guilds_next = None if guilds_next == "NA" else guilds_next
+                shops_next = None if shops_next == "NA" else shops_next
                 server_last_updated = data.get("last_updated")
 
                 # Locations learned in game after this snapshot was scraped are
