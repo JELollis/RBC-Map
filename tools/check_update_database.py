@@ -1419,6 +1419,92 @@ def server_clock_judges_server_timestamps(root: Path) -> None:
     finally:
         conn.close()
 
+    # A sighting made after the scrape keeps its square even though this PC's
+    # clock (an hour slow) stamped it earlier than the server's last_updated.
+    pc_now = hour_ahead - timedelta(hours=1)
+    later_server = (hour_ahead + timedelta(minutes=20)).strftime("%Y-%m-%d %H:%M:%S UTC")
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute(
+            "UPDATE shops SET `Column` = 'K', Row = '7th', learned_at = ? WHERE Name = 'Clock Shop'",
+            ((pc_now + timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S"),),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    FakeMap(db).update({
+        "shops": {"s": {"display": "Clock Shop", "column": "NA", "row": "NA"}}, "guilds": {},
+        "buildings": buildings, "last_updated": later_server,
+        "_server_now": (hour_ahead + timedelta(minutes=40)).strftime("%Y-%m-%d %H:%M:%S"),
+        "_local_at_server_now": (pc_now + timedelta(minutes=40)).strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("SELECT `Column`, Row FROM shops WHERE Name = 'Clock Shop'").fetchone() == ("K", "7th"), (
+            "a sighting newer than the scrape survives a slow PC clock")
+    finally:
+        conn.close()
+
+    # A revision that really is in the future (a bad bot clock) stops
+    # fencing once the server's own time shows it is ahead.
+    conn = sqlite3.connect(db)
+    try:
+        far = (hour_ahead + timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S UTC")
+        conn.execute("DELETE FROM settings WHERE setting_name = 'locations_last_updated'")
+        for setting in ("locations_shops_revision", "locations_guilds_revision"):
+            conn.execute("INSERT OR REPLACE INTO settings (setting_name, setting_value) VALUES (?, ?)", (setting, far))
+        conn.commit()
+    finally:
+        conn.close()
+    corrected = (hour_ahead + timedelta(minutes=50)).strftime("%Y-%m-%d %H:%M:%S UTC")
+    FakeMap(db).update({
+        "shops": {"s": {"display": "Clock Shop", "column": "M", "row": "8th"}}, "guilds": {},
+        "buildings": buildings, "last_updated": corrected,
+        "_server_now": (hour_ahead + timedelta(minutes=51)).strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Clock Shop'").fetchone() == ("M",), (
+            "a corrected snapshot replaces data fenced by a future revision")
+    finally:
+        conn.close()
+
+    # Upgrading from a build with only the shared watermark: an older
+    # snapshot is still ignored and a newer one applied, under server time.
+    legacy = root / "legacy-clock.db"
+    make_database(legacy)
+    watermark = (hour_ahead - timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S UTC")
+    conn = sqlite3.connect(legacy)
+    try:
+        conn.execute("INSERT INTO shops (Name, `Column`, Row) VALUES ('Legacy Shop', 'L', '1st')")
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (setting_name, setting_value) VALUES ('locations_last_updated', ?)",
+            (watermark,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    server_stamp = hour_ahead.strftime("%Y-%m-%d %H:%M:%S")
+    FakeMap(legacy).update({
+        "shops": {"s": {"display": "Legacy Shop", "column": "O", "row": "9th"}}, "guilds": {},
+        "buildings": buildings, "last_updated": (hour_ahead - timedelta(minutes=20)).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "_server_now": server_stamp,
+    })
+    conn = sqlite3.connect(legacy)
+    try:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Legacy Shop'").fetchone() == ("L",)
+    finally:
+        conn.close()
+    FakeMap(legacy).update({
+        "shops": {"s": {"display": "Legacy Shop", "column": "N", "row": "2nd"}}, "guilds": {},
+        "buildings": buildings, "last_updated": server_value, "_server_now": server_stamp,
+    })
+    conn = sqlite3.connect(legacy)
+    try:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Legacy Shop'").fetchone() == ("N",)
+    finally:
+        conn.close()
+
 
 def startup_close_waits_for_worker(_root: Path) -> None:
     if not _qt_widgets():
