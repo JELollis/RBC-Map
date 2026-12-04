@@ -300,6 +300,19 @@ def check_learning(ns: dict) -> None:
         "a listed alias still resolves to the real name")
     assert feed_db.execute("SELECT COUNT(*) FROM shops WHERE Name = 'Ace Porn'").fetchone()[0] == 0
 
+    # Two equivalent unlisted spellings in one feed, with neither stored yet,
+    # share the first spelling's row.
+    sync_ns["update_database_with_json"](window, {
+        "shops": {
+            "brand new shop's": {"display": "Brand New Shop's", "column": "Eagle", "row": "3rd"},
+            "brand new shops": {"display": "Brand New Shops", "column": "NA", "row": "NA"},
+        },
+        "guilds": {},
+        "last_updated": "2026-12-02 12:10:00 UTC",
+    })
+    brand = feed_db.execute("SELECT Name, `Column` FROM shops WHERE Name LIKE 'Brand New Shop%'").fetchall()
+    assert brand == [("Brand New Shop's", "Eagle")], ("equivalent spellings share one row", brand)
+
 
 def check_dropdown_order() -> None:
     method = _class_method("SetDestinationDialog", "populate_dropdown")
