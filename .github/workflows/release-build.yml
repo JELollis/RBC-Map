@@ -14,28 +14,17 @@ env:
   RELEASE_VERSION: "1.0.6"
 
 jobs:
-  windows:
+  # Signing is split from building (CodeRabbit, PR 82): the jobs that install
+  # build dependencies, run Nuitka, run the frozen app's self-checks and run
+  # NSIS have no id-token permission and no access to the windows-release
+  # environment. Only the two signing jobs can request the Azure OIDC token,
+  # and they run no repository code or dependencies: each downloads exactly
+  # one file, signs it, verifies the signature and uploads it.
+  windows-build:
     runs-on: windows-latest
-    environment: windows-release
     permissions:
       contents: read
-      id-token: write
     steps:
-      - name: Check Windows signing configuration
-        shell: pwsh
-        env:
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
-          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
-          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
-        run: |
-          $missing = @(
-            'AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID',
-            'AZURE_SIGNING_ENDPOINT', 'AZURE_SIGNING_ACCOUNT', 'AZURE_SIGNING_PROFILE'
-          ) | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) }
-          if ($missing) { throw "Configure windows-release environment settings: $($missing -join ', ')" }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -88,6 +77,53 @@ jobs:
           $negProcess = Start-Process -FilePath $exe -ArgumentList "--self-check-gui=negative" -PassThru
           if (-not $negProcess.WaitForExit(60000)) { Stop-Process -Id $negProcess.Id -Force; throw "Negative render self-check timed out" }
           if ($negProcess.ExitCode -ne 0) { throw "Negative render self-check failed ($($negProcess.ExitCode))" }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-dist-unsigned
+          path: build/windows/main_${{ env.RELEASE_VERSION }}.dist
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-app-unsigned
+          path: build/windows/main_${{ env.RELEASE_VERSION }}.dist/RBC Community Map.exe
+          retention-days: 1
+          if-no-files-found: error
+
+  windows-sign-app:
+    needs: windows-build
+    runs-on: windows-latest
+    environment: windows-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check Windows signing configuration
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+        run: |
+          $missing = @(
+            'AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID',
+            'AZURE_SIGNING_ENDPOINT', 'AZURE_SIGNING_ACCOUNT', 'AZURE_SIGNING_PROFILE'
+          ) | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) }
+          if ($missing) { throw "Configure windows-release environment settings: $($missing -join ', ')" }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-app-unsigned
+          path: build/windows-sign
+      - name: Accept only the application executable
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem -Recurse -File build/windows-sign)
+          if ($files.Count -ne 1 -or $files[0].Name -ne 'RBC Community Map.exe') {
+            throw "Expected only 'RBC Community Map.exe' to sign, got: $($files.Name -join ', ')"
+          }
       - name: Azure login
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
         with:
@@ -100,10 +136,54 @@ jobs:
           endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
           signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
           certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
-          files: ${{ github.workspace }}/build/windows/main_${{ env.RELEASE_VERSION }}.dist/RBC Community Map.exe
+          files: ${{ github.workspace }}/build/windows-sign/RBC Community Map.exe
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
+      - name: Verify application signature
+        shell: pwsh
+        env:
+          SIGNED_FILE: build/windows-sign/RBC Community Map.exe
+        run: |
+          $signature = Get-AuthenticodeSignature -LiteralPath $env:SIGNED_FILE
+          if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
+            throw "Expected a valid timestamped signature on '$env:SIGNED_FILE': $($signature.StatusMessage)"
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-app-signed
+          path: build/windows-sign/RBC Community Map.exe
+          retention-days: 1
+          if-no-files-found: error
+
+  windows-installer:
+    needs: windows-sign-app
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-dist-unsigned
+          path: build/windows/main_${{ env.RELEASE_VERSION }}.dist
+      # Overwrites the unsigned executable with the signed one.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-app-signed
+          path: build/windows/main_${{ env.RELEASE_VERSION }}.dist
+      - name: Verify bundled application signature
+        shell: pwsh
+        env:
+          SIGNED_FILE: build/windows/main_${{ env.RELEASE_VERSION }}.dist/RBC Community Map.exe
+        run: |
+          $signature = Get-AuthenticodeSignature -LiteralPath $env:SIGNED_FILE
+          if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
+            throw "Expected a valid timestamped signature on '$env:SIGNED_FILE': $($signature.StatusMessage)"
+          }
       - name: Install NSIS
         run: choco install nsis --yes --no-progress
       - name: Build NSIS installer
@@ -116,27 +196,72 @@ jobs:
           if (-not $makensisPath) { throw "NSIS compiler not found after installation" }
           & $makensisPath /DVERSION=${{ env.RELEASE_VERSION }} /DDIST="${{ github.workspace }}\build\windows\main_${{ env.RELEASE_VERSION }}.dist" "tools/packaging/RBC Community Map.nsi"
           if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-installer-unsigned
+          path: tools/packaging/RBC-Map-Installer-${{ env.RELEASE_VERSION }}.exe
+          retention-days: 1
+          if-no-files-found: error
+
+  windows:
+    needs: windows-installer
+    runs-on: windows-latest
+    environment: windows-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check Windows signing configuration
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+        run: |
+          $missing = @(
+            'AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID',
+            'AZURE_SIGNING_ENDPOINT', 'AZURE_SIGNING_ACCOUNT', 'AZURE_SIGNING_PROFILE'
+          ) | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) }
+          if ($missing) { throw "Configure windows-release environment settings: $($missing -join ', ')" }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-installer-unsigned
+          path: build/windows-sign
+      - name: Accept only the installer
+        shell: pwsh
+        run: |
+          $expected = "RBC-Map-Installer-${{ env.RELEASE_VERSION }}.exe"
+          $files = @(Get-ChildItem -Recurse -File build/windows-sign)
+          if ($files.Count -ne 1 -or $files[0].Name -ne $expected) {
+            throw "Expected only '$expected' to sign, got: $($files.Name -join ', ')"
+          }
+      - name: Azure login
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       - name: Sign Windows installer
         uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
         with:
           endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
           signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
           certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
-          files: ${{ github.workspace }}/tools/packaging/RBC-Map-Installer-${{ env.RELEASE_VERSION }}.exe
+          files: ${{ github.workspace }}/build/windows-sign/RBC-Map-Installer-${{ env.RELEASE_VERSION }}.exe
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
-      - name: Verify Windows signatures
+      - name: Verify installer signature
         shell: pwsh
         env:
-          WINDOWS_APP: build/windows/main_${{ env.RELEASE_VERSION }}.dist/RBC Community Map.exe
-          WINDOWS_INSTALLER: tools/packaging/RBC-Map-Installer-${{ env.RELEASE_VERSION }}.exe
+          SIGNED_FILE: build/windows-sign/RBC-Map-Installer-${{ env.RELEASE_VERSION }}.exe
         run: |
-          foreach ($path in @($env:WINDOWS_APP, $env:WINDOWS_INSTALLER)) {
-            $signature = Get-AuthenticodeSignature -LiteralPath $path
-            if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
-              throw "Expected a valid timestamped signature on '$path': $($signature.StatusMessage)"
-            }
+          $signature = Get-AuthenticodeSignature -LiteralPath $env:SIGNED_FILE
+          if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
+            throw "Expected a valid timestamped signature on '$env:SIGNED_FILE': $($signature.StatusMessage)"
           }
       - name: Hash Windows installer
         shell: pwsh
@@ -144,7 +269,7 @@ jobs:
           $artifactDir = "build/windows-artifacts"
           New-Item -ItemType Directory -Force $artifactDir | Out-Null
           Set-Content "$artifactDir/BUILD-SHA.txt" "${{ github.sha }}"
-          $installer = "tools/packaging/RBC-Map-Installer-${{ env.RELEASE_VERSION }}.exe"
+          $installer = "build/windows-sign/RBC-Map-Installer-${{ env.RELEASE_VERSION }}.exe"
           Copy-Item $installer $artifactDir
           Push-Location $artifactDir
           $hash = (Get-FileHash (Split-Path $installer -Leaf) -Algorithm SHA256).Hash.ToLower()
