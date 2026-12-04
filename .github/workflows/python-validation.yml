@@ -65,6 +65,8 @@ jobs:
         run: python tools/check_location_names.py
       - name: Run reporter credit regression checks
         run: python tools/check_report_credit.py
+      - name: Run audit hardening regression checks
+        run: python tools/check_audit_hardening.py
       - name: Run CSS profile regression checks
         run: python tools/check_css_profiles.py
       - name: Run release version checks
