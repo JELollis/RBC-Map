@@ -879,20 +879,45 @@ def check_failed_credit_rename_holds_credit_off() -> None:
 def check_failed_rename_hold_waits_for_report_in_flight() -> None:
     """CodeRabbit on #84: the credit hold is set under the report send lock,
     so a report already being sent finishes first and none goes out with the
-    older name once the failure has settled."""
+    older name once the failure has settled. The marker file is written after
+    that lock is released, so uncredited reports never wait on the write."""
     conn = _db()
     ns = _namespace(conn)
     window = _window(ns, conn)
     assert window.save_report_credit(True, "Main A")
+    real_lock = window._report_send_lock
+    held_at_release = []
+
+    class _RecordingLock:
+        def acquire(self, *a, **k):
+            return real_lock.acquire(*a, **k)
+
+        def release(self):
+            held_at_release.append(window._credit_opt_out_held)
+            real_lock.release()
+
+        def locked(self):
+            return real_lock.locked()
+
+        def __enter__(self):
+            self.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            self.release()
+
     seen = []
-    window._write_report_credit_off_marker = lambda: seen.append(window._report_send_lock.locked()) or True
+    window._write_report_credit_off_marker = lambda: seen.append(real_lock.locked()) or True
     window._start_report_credit_save(True, "Main B")
+    window._report_send_lock = _RecordingLock()
     good = ns["sqlite3"]
     ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
                                     Error=sqlite3.Error)
     _send_all(ns)
     ns["sqlite3"] = good
-    assert window._credit_opt_out_held and seen == [True], seen
+    window._report_send_lock = real_lock
+    assert window._credit_opt_out_held and seen == [False], seen
+    assert True in held_at_release, held_at_release
 
 
 def check_superseded_failed_save_does_not_hold_credit_off() -> None:
