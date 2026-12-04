@@ -1258,5 +1258,6 @@ were never released separately; their changes ship here as 1.0.5.
   CI and verifies the help sources, the `.hhp`/`.hhc` topic lists and the
   four exported files.
 - Agreeing to share discovered locations with a renamed reporter credit no
-  longer leaves sharing on under the previous name when the rename cannot be
-  saved; sharing turns back off instead, with a warning that says so.
+  longer credits reports to the previous name when the rename cannot be
+  saved; credit turns off instead (reports are shared without a name until
+  a credit is saved), with a warning that says so.

@@ -39,8 +39,7 @@ MODULE_CONSTANTS = {
 METHODS = ("_load_report_credit", "save_report_credit", "_save_report_credit_locked", "_finish_report_credit_save", "_report_credit_off_marker",
            "_write_report_credit_off_marker",
            "_set_report_credit_choice", "_start_report_credit_save", "_on_report_credit_saved", "_shown_report_credit", "_ask_reporting_consent",
-           "_apply_consent_credit", "_save_credit_off_now", "_flush_reports", "_release_reports",
-           "_persist_reporting_off", "_reporting_off_marker")
+           "_apply_consent_credit", "_save_credit_off_now", "_flush_reports", "_release_reports")
 
 
 def _namespace(conn: sqlite3.Connection, dialog_cls=QDialog) -> dict:
@@ -104,8 +103,6 @@ def _window(namespace: dict, conn: sqlite3.Connection):
     window._credit_marker_lock = threading.Lock()
     window._credit_opt_out_held = False
     window._credit_pending_choice = (False, "")
-    window._credit_consent_blocking_seq = 0
-    window._credit_consent_blocked_seq = 0
     window.report_credit_choice = window._load_report_credit()
     window._seen_buildings = set()
     return window
@@ -762,80 +759,95 @@ def check_stale_dialog_name_is_saved() -> None:
     assert ns["posts"][-1]["reports"][0]["credit"] == "Main B"
 
 
-def check_failed_consent_credit_save_turns_sharing_off() -> None:
+def check_failed_credit_rename_holds_credit_off() -> None:
     """CodeRabbit on #82: agreeing to share with a renamed credit must not
-    leave sharing on under the older stored name when the save fails."""
-    conn = _db()
-    ns = _namespace(conn)
-    window = _window(ns, conn)
-    window.location_reporting_enabled = False
-    toggles = []
+    leave reports going out under the older stored name when the rename
+    can't be saved. Credit is held off (in memory and in the marker) instead;
+    sharing itself is left alone, so no other writer can race the rollback."""
+    import tempfile
+    from pathlib import Path
 
-    def _toggle(enabled):
-        toggles.append(enabled)
-        window.location_reporting_enabled = bool(enabled)
-
-    window.toggle_location_reporting = _toggle
-
-    # Settled credit is Main A; the dialog the user agreed to showed Main B.
-    assert window.save_report_credit(True, "Main A")
-    window._consent_dialog_credit = (True, "Main B")
-    assert window._apply_consent_credit(True, "Main B") is True
-    window.toggle_location_reporting(True)  # what the consent caller does
-    assert window.location_reporting_enabled is True
-    seq = window._credit_save_seq
-    assert window._credit_consent_blocking_seq == seq
-
-    # The rename save fails (database locked); the older name stays settled.
-    good = ns["sqlite3"]
-    ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
-                                    Error=sqlite3.Error)
-    _send_all(ns)
-    ns["sqlite3"] = good
-    assert window.report_credit_choice == (True, "Main A")
-    assert window._credit_consent_blocked_seq == seq, "sends are blocked before the save settles"
-    # The worker stops sharing itself, so nothing can be sent in the gap
-    # before the Qt handler runs — not even uncredited.
-    assert window.location_reporting_enabled is False
-    posts_before = len(ns["posts"])
     report = [{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}]
-    window._seen_buildings.add(("shop", "Interesting Times", "Buzzard|76th"))
-    window._flush_reports(report)
-    _send_all(ns)
-    assert len(ns["posts"]) == posts_before, "sharing is already off; nothing was posted"
+    locked = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
+                             Error=sqlite3.Error)
+    with tempfile.TemporaryDirectory() as tmp:
+        conn = _db()
+        ns = _namespace(conn)
+        ns["DB_PATH"] = Path(tmp) / "rbc_map_data.db"
+        marker = Path(tmp) / "report_credit_off"
+        window = _window(ns, conn)
+        good = ns["sqlite3"]
+        assert window.save_report_credit(True, "Main A")
 
-    # The save's result arrives: sharing must not resume under Main A.
-    window._on_report_credit_saved(False, True, seq)
-    assert window.location_reporting_enabled is False
-    assert toggles[-1] is False
-    assert window._credit_consent_blocking_seq == 0
-    assert window._credit_consent_blocked_seq == 0
+        # Consent accepted with Main B; the caller turns sharing on; the save fails.
+        window._consent_dialog_credit = (True, "Main B")
+        assert window._apply_consent_credit(True, "Main B") is True
+        ns["sqlite3"] = locked
+        _send_all(ns)
+        ns["sqlite3"] = good
+        assert window.report_credit_choice == (True, "Main A"), "the older name is still settled"
+        assert window._credit_opt_out_held and marker.exists(), "credit is held off, durably"
+        assert window.location_reporting_enabled is True, "sharing is not touched"
+        window._flush_reports(report)
+        _send_all(ns)
+        assert "credit" not in ns["posts"][-1]["reports"][0], "Main A is never sent"
+        assert window._load_report_credit()[0] is False, "and stays off after a restart"
+        assert window._shown_report_credit() == (False, "Main A"), "the next dialog shows it off"
 
-    # A later unrelated failed save does not touch sharing.
-    window.toggle_location_reporting(True)
-    ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
-                                    Error=sqlite3.Error)
-    window._start_report_credit_save(True, "Main C")
-    other_seq = window._credit_save_seq
-    _send_all(ns)
-    ns["sqlite3"] = good
-    window._on_report_credit_saved(False, True, other_seq)
-    assert window.location_reporting_enabled is True, "non-consent saves do not stop sharing"
+        # A later successful save lifts the hold and the marker.
+        window._consent_dialog_credit = window._shown_report_credit()
+        assert window._apply_consent_credit(True, "Main B") is True
+        _send_all(ns)
+        assert not window._credit_opt_out_held and not marker.exists()
+        window._flush_reports(report)
+        _send_all(ns)
+        assert ns["posts"][-1]["reports"][0]["credit"] == "Main B"
 
-    # If sharing was already off when the failed consent save lands, the
-    # block still clears so later saves are not stuck uncredited.
-    window.location_reporting_enabled = False
-    window._consent_dialog_credit = (True, "Main B")
-    assert window._apply_consent_credit(True, "Main B") is True
-    fail_seq = window._credit_save_seq
-    ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
-                                    Error=sqlite3.Error)
-    _send_all(ns)
-    ns["sqlite3"] = good
-    assert window._credit_consent_blocked_seq == fail_seq
-    window._on_report_credit_saved(False, True, fail_seq)
-    assert window._credit_consent_blocked_seq == 0
-    assert window.location_reporting_enabled is False, "sharing stays off"
+    # Re-accepting a still-pending name starts no new save; if that pending
+    # save then fails, credit is still held off (no consent seq to re-arm).
+    with tempfile.TemporaryDirectory() as tmp:
+        conn = _db()
+        ns = _namespace(conn)
+        ns["DB_PATH"] = Path(tmp) / "rbc_map_data.db"
+        marker = Path(tmp) / "report_credit_off"
+        window = _window(ns, conn)
+        good = ns["sqlite3"]
+        assert window.save_report_credit(True, "Main A")
+        window._consent_dialog_credit = (True, "Main B")
+        assert window._apply_consent_credit(True, "Main B") is True
+        assert len(ns["queued"]) == 1
+        window._consent_dialog_credit = window._shown_report_credit()  # pending Main B
+        assert window._apply_consent_credit(True, "Main B") is True
+        assert len(ns["queued"]) == 1, "the pending save is reused"
+        ns["sqlite3"] = locked
+        _send_all(ns)
+        ns["sqlite3"] = good
+        assert window._credit_opt_out_held and marker.exists()
+        window._flush_reports(report)
+        _send_all(ns)
+        assert "credit" not in ns["posts"][-1]["reports"][0]
+
+    # A failure that a newer save already superseded changes nothing: the
+    # newer save decides.
+    with tempfile.TemporaryDirectory() as tmp:
+        conn = _db()
+        ns = _namespace(conn)
+        ns["DB_PATH"] = Path(tmp) / "rbc_map_data.db"
+        marker = Path(tmp) / "report_credit_off"
+        window = _window(ns, conn)
+        good = ns["sqlite3"]
+        assert window.save_report_credit(True, "Main A")
+        window._start_report_credit_save(True, "Main B")
+        old_seq = window._credit_save_seq
+        failing_run = ns["queued"].pop(0)
+        window._start_report_credit_save(True, "Main C")
+        ns["sqlite3"] = locked
+        failing_run()               # superseded: skipped before it writes
+        ns["sqlite3"] = good
+        assert old_seq < window._credit_save_seq
+        assert not window._credit_opt_out_held and not marker.exists()
+        _send_all(ns)
+        assert window.report_credit_choice == (True, "Main C")
 
 
 def check_unchecked_credit_saves_no_name() -> None:
@@ -1092,7 +1104,7 @@ def main() -> None:
     check_consent_opt_out_saved_before_sharing()
     check_old_save_cannot_undo_opt_out()
     check_stale_dialog_name_is_saved()
-    check_failed_consent_credit_save_turns_sharing_off()
+    check_failed_credit_rename_holds_credit_off()
     check_unchecked_credit_saves_no_name()
     check_failed_credit_read_saves_the_off_it_shows()
     check_opt_out_without_storage_keeps_sharing_off()
