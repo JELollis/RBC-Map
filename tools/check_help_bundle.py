@@ -21,6 +21,7 @@ import sys
 import zipfile
 import zlib
 from pathlib import Path
+from xml.etree import ElementTree
 from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,13 +38,32 @@ HHC = "RBC Community Map Help.hhc"
 
 IMAGE_SRC = re.compile(r'<img\b[^>]*\bsrc="([^"]+)"', re.IGNORECASE)
 ANCHOR_HREF = re.compile(r'<a\b[^>]*\bhref="(#[^"]*)"', re.IGNORECASE)
-IDENTIFIER = re.compile(r'\b(?:id|name)="([^"]+)"')
+# Exact attribute names only: a leading \b also matches after a hyphen, so
+# `data-id="x"` would count as a fragment target, and a bare `name=` would
+# accept <meta name="..."/> or an input's name. HTML fragments resolve to an
+# element id or to a legacy <a name="...">.
+ID_ATTR = re.compile(r'(?<![\w-])id="([^"]+)"', re.IGNORECASE)
+ANCHOR_NAME = re.compile(r'<a\b[^>]*?(?<![\w-])name="([^"]+)"', re.IGNORECASE)
 
 
 def epub_entry(page: str, target: str) -> str:
     """The EPUB entry a relative link points at, resolved from the linking page."""
 
     return posixpath.normpath(posixpath.join(posixpath.dirname(page), target))
+
+
+def epub_rootfile(container: bytes, names: list[str]) -> str | None:
+    """The package entry META-INF/container.xml points at, or None."""
+
+    try:
+        document = ElementTree.fromstring(container)
+    except ElementTree.ParseError:
+        return None
+    for element in document.iter():
+        if element.tag.rsplit("}", 1)[-1] == "rootfile":
+            path = unquote(element.get("full-path") or "")
+            return path if path in names else None
+    return None
 
 
 def exact_exists(path: Path) -> bool:
@@ -67,7 +87,7 @@ def read_text(path: Path) -> str:
 
 
 def source_ids(html: str) -> set[str]:
-    return set(IDENTIFIER.findall(html))
+    return set(ID_ATTR.findall(html)) | set(ANCHOR_NAME.findall(html))
 
 
 def check_sources(errors: list[str]) -> tuple[dict[str, str], str]:
@@ -141,6 +161,11 @@ def check_exports(errors: list[str], version: str | None) -> None:
             errors.append(f"{name}: missing export")
         elif path.stat().st_size < 100_000:
             errors.append(f"{name}: export looks truncated ({path.stat().st_size} bytes)")
+        elif name == EXPORTS[0] and path.read_bytes()[:8] != b"ITSF\x03\x00\x00\x00":
+            # The compiled topics are compressed, so their text and version can
+            # only be read by a CHM decompressor that CI does not have. The
+            # header still has to say this is a version 3 compiled help file.
+            errors.append(f"{name}: not a compiled HTML Help file")
 
     docx = HELP / EXPORTS[1]
     if docx.is_file():
@@ -168,13 +193,12 @@ def check_exports(errors: list[str], version: str | None) -> None:
                     errors.append(f"{EXPORTS[3]}: mimetype is not the first entry")
                 elif archive.getinfo("mimetype").compress_type != zipfile.ZIP_STORED:
                     errors.append(f"{EXPORTS[3]}: mimetype is compressed")
+                container = archive.read("META-INF/container.xml") if "META-INF/container.xml" in names else b""
+                if epub_rootfile(container, names) is None:
+                    errors.append(f"{EXPORTS[3]}: package document is missing or unreadable")
                 pages = [n for n in names if n.endswith((".html", ".xhtml"))]
                 bodies = {page: archive.read(page).decode("utf-8", "replace") for page in pages}
-                anchors = {
-                    page: set(re.findall(r'\bid="([^"]+)"', body))
-                    | set(re.findall(r'<a\b[^>]*\bname="([^"]+)"', body, re.IGNORECASE))
-                    for page, body in bodies.items()
-                }
+                anchors = {page: source_ids(body) for page, body in bodies.items()}
                 text = "".join(bodies.values())
                 for page, body in bodies.items():
                     for target in re.findall(r'(?:href|src)="([^"]+)"', body):

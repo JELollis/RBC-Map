@@ -38,6 +38,7 @@ jobs:
       - name: Check the help sources and exports
         id: help_bundle
         continue-on-error: true
+        timeout-minutes: 5
         run: python tools/check_help_bundle.py
       - name: Load the main module as at startup
         run: python tools/check_module_import.py
