@@ -20,7 +20,7 @@ MAIN = main_path()
 TREE = ast.parse(MAIN.read_text(encoding="utf-8"))
 MODULE_FUNCTIONS = {
     "utc_now_text", "ensure_mover_learned_at", "ensure_mover_schedule_triggers", "_mover_default_deadline_sql",
-    "expire_moved_locations", "next_move_time", "ensure_building_revision_triggers",
+    "_mover_sighting_deadline_sql", "expire_moved_locations", "next_move_time", "ensure_building_revision_triggers",
 }
 MODULE_CONSTANTS = {"MOVER_TABLES", "MOVE_TIME_FORMAT", "MOVE_EXPIRY_RECHECK_MS", "BUILDING_CLASS_MAP", "MAP_DATA_LOCK"}
 
@@ -108,6 +108,28 @@ def check_expiry() -> None:
     ns["expire_moved_locations"](conn, "2026-12-02 09:40:01")
     assert _locations(conn, "shops")["Found In Game"] == ("NA", "NA")
     assert ns["next_move_time"](conn, "2026-12-07 00:00:00") is None
+
+
+def check_relearned_mover_expires_at_next_move() -> None:
+    ns = _namespace(utc_now_text=lambda: AFTER)
+    method = _class_method("_upsert_mover")
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(MAIN), "exec"), ns)
+    upsert = ns["_upsert_mover"].__func__
+    later = "2026-12-02 09:40:00"
+    for table, name in (("shops", "Feed Shop"), ("guilds", "Thieves Guild 1")):
+        with _db() as conn:
+            ns["ensure_mover_schedule_triggers"](conn)
+            conn.execute(f"UPDATE {table} SET next_update = ? WHERE Name = ?", (MOVE, name))
+            conn.execute("INSERT INTO settings VALUES (?, ?)", (f"{table}_move_deadline", later))
+            ns["expire_moved_locations"](conn, MOVE)
+            assert _locations(conn, table)[name] == ("NA", "NA")
+            assert upsert(conn.cursor(), table, name, "Ivy", "1st") == "updated"
+            ns["expire_moved_locations"](conn, "2026-12-02 09:39:59")
+            assert _locations(conn, table)[name] == ("Ivy", "1st")
+            ns["expire_moved_locations"](conn, later)
+            assert _locations(conn, table)[name] == ("NA", "NA"), table
+            assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = ?",
+                                (f"{table}_move_deadline",)).fetchone() == (later,)
 
 
 def check_learned_at_column() -> None:
@@ -801,6 +823,7 @@ def main() -> None:
     check_expiry()
     check_learned_at_column()
     check_sightings_are_stamped()
+    check_relearned_mover_expires_at_next_move()
     check_sync_keeps_newer_learned_locations()
     check_sync_keeps_local_only_deadline()
     check_passed_deadline_is_not_retained()

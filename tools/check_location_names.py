@@ -188,7 +188,7 @@ def check_startup_trigger_upgrade(ns: dict) -> None:
                                        "MAP_DATA_LOCK": threading.Lock(), "DB_PATH": None,
                                        "BUILDING_CLASS_MAP": ns["BUILDING_CLASS_MAP"]})
     load_server_timestamp_helpers(sync)
-    helpers = _module_nodes("_mover_default_deadline_sql", "expire_moved_locations", "ensure_building_revision_triggers")
+    helpers = _module_nodes("_mover_default_deadline_sql", "_mover_sighting_deadline_sql", "expire_moved_locations", "ensure_building_revision_triggers")
     exec(compile(ast.Module(body=[*helpers, _class_method("RBCCommunityMap", "update_database_with_json")],
                             type_ignores=[]), str(MAIN), "exec"), sync)
     sync["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
@@ -254,7 +254,7 @@ def check_learning(ns: dict) -> None:
                                           "MAP_DATA_LOCK": __import__("threading").Lock(), "DB_PATH": None,
                                           "BUILDING_CLASS_MAP": ns["BUILDING_CLASS_MAP"]})
     load_server_timestamp_helpers(sync_ns)
-    expiry_helpers = {"_mover_default_deadline_sql", "expire_moved_locations", "ensure_building_revision_triggers"}
+    expiry_helpers = {"_mover_default_deadline_sql", "_mover_sighting_deadline_sql", "expire_moved_locations", "ensure_building_revision_triggers"}
     expiry_nodes = [node for node in TREE.body
                     if isinstance(node, ast.FunctionDef) and node.name in expiry_helpers]
     assert {node.name for node in expiry_nodes} == expiry_helpers

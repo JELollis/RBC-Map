@@ -312,14 +312,22 @@ def _mover_default_deadline_sql(table: str) -> str:
     )
 
 
+def _mover_sighting_deadline_sql(table: str) -> str:
+    """Use a row's deadline only if the sighting predates it."""
+    return (
+        "COALESCE(CASE WHEN learned_at IS NULL OR learned_at < next_update "
+        f"THEN next_update END, {_mover_default_deadline_sql(table)})"
+    )
+
+
 def expire_moved_locations(conn: sqlite3.Connection, now: str) -> bool:
     """Clear shop/guild locations once their move time has passed (AUD-057).
 
     Every shop (or guild) moves at the time the bot reports, so after it any
     location seen before then is stale. Each row is judged against its own
-    move time (``next_update``); a row found only in game has none and uses
-    the table's. Locations seen after the move (``learned_at``) are kept, and
-    Peacekeepers Missions never move.
+    move time (``next_update``) if it predates that move. A sighting with no
+    row deadline or one made at or after its row deadline uses the table's
+    schedule. Peacekeepers Missions never move.
 
     Each table is cleared in one UPDATE, so a sync writing new rows (with a
     later move time) at the same moment cannot have them cleared by a
@@ -327,7 +335,7 @@ def expire_moved_locations(conn: sqlite3.Connection, now: str) -> bool:
     """
     cleared = False
     for table in MOVER_TABLES:
-        deadline = f"COALESCE(next_update, {_mover_default_deadline_sql(table)})"
+        deadline = _mover_sighting_deadline_sql(table)
         missions = " AND Name NOT LIKE 'Peacekeepers Mission%'" if table == "guilds" else ""
         cur = conn.execute(
             f"UPDATE {table} SET `Column` = 'NA', Row = 'NA' "
@@ -8639,16 +8647,9 @@ class RBCCommunityMap(QMainWindow):
                 for table in mover_sections:
                     # Capture the same deadline used by expiry before the
                     # reset replaces the table's default and row deadlines.
-                    # Only a deadline still ahead of this sync is worth
-                    # keeping: expiry keeps a row learned after its own
-                    # deadline, so restoring one that has already passed
-                    # would show pre-move coordinates for good (nothing
-                    # later than that deadline could ever clear them).
-                    inherited = _mover_default_deadline_sql(table)
-                    deadline = (
-                        f"CASE WHEN COALESCE(next_update, {inherited}) > ? "
-                        f"THEN COALESCE(next_update, {inherited}) END"
-                    )
+                    # Only keep a deadline that is still ahead of this sync.
+                    effective_deadline = _mover_sighting_deadline_sql(table)
+                    deadline = f"CASE WHEN {effective_deadline} > ? THEN {effective_deadline} END"
                     if cutoff is None:
                         learned_after_snapshot[table] = cursor.execute(
                             f"SELECT Name, `Column`, Row, {deadline}, learned_at FROM {table} "

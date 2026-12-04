@@ -122,7 +122,7 @@ def load_update_method():
     ]
     assert len(map_assignments) == 1, "expected one BUILDING_CLASS_MAP assignment"
     building_map = ast.literal_eval(map_assignments[0].value)
-    expiry_helpers = {"_mover_default_deadline_sql", "expire_moved_locations", "ensure_building_revision_triggers"}
+    expiry_helpers = {"_mover_default_deadline_sql", "_mover_sighting_deadline_sql", "expire_moved_locations", "ensure_building_revision_triggers"}
     expiry = [
         node for node in ast.walk(tree)
         if isinstance(node, ast.FunctionDef) and node.name in expiry_helpers
