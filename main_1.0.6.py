@@ -8503,15 +8503,18 @@ class RBCCommunityMap(QMainWindow):
                 # Both clocks record whole seconds. Prefer a local sighting
                 # on a tie so a later observation in that second survives.
                 for table in mover_sections:
+                    # Capture the same deadline used by expiry before the reset
+                    # erases the fallback supplied by other rows in this table.
+                    deadline = f"COALESCE(next_update, (SELECT MAX(next_update) FROM {table}))"
                     if cutoff is None:
                         learned_after_snapshot[table] = cursor.execute(
-                            f"SELECT Name, `Column`, Row, next_update, learned_at FROM {table} "
+                            f"SELECT Name, `Column`, Row, {deadline}, learned_at FROM {table} "
                             "WHERE `Column` <> 'NA' AND Row <> 'NA' "
                             "AND learned_at IS NOT NULL AND learned_at <> ''"
                         ).fetchall()
                     else:
                         learned_after_snapshot[table] = cursor.execute(
-                            f"SELECT Name, `Column`, Row, next_update, learned_at FROM {table} "
+                            f"SELECT Name, `Column`, Row, {deadline}, learned_at FROM {table} "
                             "WHERE learned_at >= ? AND `Column` <> 'NA' AND Row <> 'NA'",
                             (cutoff,),
                         ).fetchall()

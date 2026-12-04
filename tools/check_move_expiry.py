@@ -223,6 +223,50 @@ def check_sync_keeps_newer_learned_locations() -> None:
     assert kept_next == "2026-12-02 09:40:00", "kept rows expire at the new move time"
 
 
+def check_sync_keeps_local_only_deadline() -> None:
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(BEFORE).replace(tzinfo=tz)
+
+    ns = _namespace(DB_PATH=None, datetime=FrozenDatetime, utc_now_text=lambda: BEFORE)
+    methods = [_class_method("_upsert_mover"), _class_method("update_database_with_json")]
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), ns)
+    upsert = ns["_upsert_mover"].__func__
+    trusted = "2026-12-02 02:50:00 UTC"
+    later_move = "2026-12-02 09:40:00"
+    for timestamp, supplied, expected in (
+        (None, None, MOVE),
+        (trusted, None, MOVE),
+        (None, later_move, MOVE),
+        (trusted, later_move, later_move),
+    ):
+        conn = _db()
+        try:
+            # The feed row supplies the deadline that the local-only row
+            # inherits. Use the real sighting path, which leaves next_update null.
+            conn.execute("DELETE FROM shops WHERE Name <> 'Feed Shop'")
+            assert upsert(conn.cursor(), "shops", "New Shop", "Ivy", "1st") == "inserted"
+            conn.commit()
+            ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+            snapshot = {"shops": {"Feed Shop": {"column": "Cobalt", "row": "28th"}}}
+            if timestamp is not None:
+                snapshot["last_updated"] = timestamp
+            if supplied is not None:
+                snapshot["shops_next_update"] = supplied
+            window = SimpleNamespace(_move_expiry_refresh_owed=False, _map_data_generation=0)
+            ns["update_database_with_json"](window, snapshot)
+
+            kept = conn.execute(
+                "SELECT `Column`, Row, next_update FROM shops WHERE Name = 'New Shop'"
+            ).fetchone()
+            assert kept == ("Ivy", "1st", expected), (timestamp, supplied, kept)
+            ns["expire_moved_locations"](conn, expected)
+            assert _locations(conn, "shops")["New Shop"] == ("NA", "NA")
+        finally:
+            conn.close()
+
+
 def check_timer_and_refresh() -> None:
     ns = _namespace(DB_PATH=None)
     conn = _db()
@@ -584,6 +628,7 @@ def main() -> None:
     check_learned_at_column()
     check_sightings_are_stamped()
     check_sync_keeps_newer_learned_locations()
+    check_sync_keeps_local_only_deadline()
     check_timer_and_refresh()
     check_first_pass_with_nothing_to_clear()
     check_sync_takes_write_lock()
