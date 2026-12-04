@@ -261,6 +261,12 @@ GUILD_NAMES = tuple(
 
 # Tables whose rows move on the bot's schedule (AUD-057).
 MOVER_TABLES = ("shops", "guilds")
+# The revision of the snapshot each mover table last applied (see
+# update_database_with_json); literal setting names, never interpolated.
+MOVER_REVISION_SETTINGS = {"guilds": "locations_guilds_revision", "shops": "locations_shops_revision"}
+# Default for process_html/extract_coins_from_html: use the current selection.
+# An explicit None means no character was selected when the page loaded.
+_CURRENT_CHARACTER = object()
 MOVE_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"  # UTC, as stored in next_update
 MOVE_EXPIRY_RECHECK_MS = 60_000  # longest wait between move-time checks
 # Guards the owed-reload flag and map-data generation together: the startup
@@ -6457,7 +6463,7 @@ class RBCCommunityMap(QMainWindow):
             self.update_minimap()
             self.pending_character_id_for_map = None
 
-    def process_html(self, html, learn: bool = True, character_id=None):
+    def process_html(self, html, learn: bool = True, character_id=_CURRENT_CHARACTER):
         """
         Process the HTML content of the webview to extract coordinates and coin information.
 
@@ -6748,7 +6754,7 @@ class RBCCommunityMap(QMainWindow):
         logging.debug(f"Safe Fallback: x={first_x}, y={first_y}")
         return first_x, first_y
 
-    def extract_coins_from_html(self, html, character_id=None):
+    def extract_coins_from_html(self, html, character_id=_CURRENT_CHARACTER):
         """
         Extract bank coins, pocket coins, and handle coin-related actions such as deposits,
         withdrawals, transit handling, and coins gained from hunting or stealing.
@@ -6765,13 +6771,14 @@ class RBCCommunityMap(QMainWindow):
         SQLite database based on character_id.
 
         ``character_id`` is the character the page was loaded for. When the
-        selection has changed since then, the page's coins belong to the earlier
-        character and nothing is written.
+        selection has changed since then, or no character was selected when it
+        loaded, the page's coins don't belong to the current character and
+        nothing is written. Omitted, the current selection is used.
         """
         current_id = self.selected_character['id']
-        if character_id is None:
+        if character_id is _CURRENT_CHARACTER:
             character_id = current_id
-        elif character_id != current_id:
+        elif character_id is None or character_id != current_id:
             logging.info("Coin update skipped: the character changed after the page loaded")
             return
         with sqlite3.connect(DB_PATH) as conn:
@@ -7778,8 +7785,8 @@ class RBCCommunityMap(QMainWindow):
                     block_size, label_height, color, name, style_key
                 )
 
-            # Get current location
-            current_x, current_y = self.column_start + self.zoom_level // 2, self.row_start + self.zoom_level // 2
+            # The character's square; the viewport only places the drawing.
+            current_x, current_y = self._route_start()
 
             # Find and draw lines to nearest locations
             nearest_tavern = self.find_nearest_tavern(current_x, current_y)
@@ -8297,7 +8304,8 @@ class RBCCommunityMap(QMainWindow):
         """
         Update the information frame with the closest locations and AP costs.
         """
-        current_x, current_y = self.column_start + self.zoom_level // 2, self.row_start + self.zoom_level // 2
+        # Measured from the character, like the compass route, not the viewport.
+        current_x, current_y = self._route_start()
 
         # Closest Bank
         nearest_bank = self.find_nearest_bank(current_x, current_y)
@@ -8717,21 +8725,31 @@ class RBCCommunityMap(QMainWindow):
                 cursor.execute("BEGIN IMMEDIATE")
 
                 # An older snapshot (e.g. a delayed startup worker finishing
-                # after a manual refresh) must not reset the movers to older
-                # data or move the watermark back. Checked under the write lock
-                # so the stored watermark can't change before the reset.
+                # after a manual refresh) must not reset a mover table to older
+                # data. Each table records the revision it last applied, which
+                # can be newer than the complete-snapshot watermark (that one
+                # waits for usable buildings). Checked under the write lock so
+                # no revision can change before the reset.
                 snapshot_time = _parse_server_timestamp(data.get("last_updated"))
-                stored_mover_row = cursor.execute(
-                    "SELECT setting_value FROM settings WHERE setting_name = 'locations_last_updated'"
-                ).fetchone()
-                stored_mover_time = _parse_server_timestamp(stored_mover_row[0]) if stored_mover_row else None
-                if (mover_sections and snapshot_time is not None and stored_mover_time is not None
-                        and snapshot_time < stored_mover_time):
-                    logging.info(
-                        "Ignoring shop/guild locations from an older snapshot (%s < %s)",
-                        data.get("last_updated"), stored_mover_row[0],
-                    )
-                    mover_sections = {}
+                if snapshot_time is not None:
+                    stored_revisions = {
+                        name: value for name, value in cursor.execute(
+                            "SELECT setting_name, setting_value FROM settings WHERE setting_name IN "
+                            "('locations_last_updated', 'locations_guilds_revision', 'locations_shops_revision')"
+                        ).fetchall()
+                    }
+                    for table in list(mover_sections):
+                        applied = [
+                            parsed for parsed in (
+                                _parse_server_timestamp(stored_revisions.get("locations_last_updated")),
+                                _parse_server_timestamp(stored_revisions.get(MOVER_REVISION_SETTINGS[table])),
+                            ) if parsed is not None
+                        ]
+                        if applied and snapshot_time < max(applied):
+                            logging.info(
+                                "Ignoring %s locations from an older snapshot (%s)", table, data.get("last_updated")
+                            )
+                            del mover_sections[table]
 
                 scrape_timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
                 # The feed uses NA to mean that no move schedule is known.
@@ -9006,6 +9024,15 @@ class RBCCommunityMap(QMainWindow):
                 # The cooldown skip also covers the buildings, so a snapshot
                 # without a usable buildings section can't advance it either;
                 # the next /refresh at that timestamp downloads it again.
+                if snapshot_time is not None:
+                    for table in mover_sections:
+                        cursor.execute(
+                            """
+                            INSERT INTO settings (setting_name, setting_value) VALUES (?, ?)
+                            ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
+                            """,
+                            (MOVER_REVISION_SETTINGS[table], server_last_updated),
+                        )
                 if (snapshot_time is not None
                         and len(mover_sections) == len(MOVER_TABLES)
                         and valid_buildings and not malformed_buildings):

@@ -706,6 +706,30 @@ def older_mover_snapshot_is_ignored(root: Path) -> None:
         ).fetchone() == (newer,), "the watermark never moves back"
     finally:
         conn.close()
+    # Movers from a newer snapshot without usable buildings don't advance the
+    # complete-snapshot watermark, but a delayed complete snapshot that is
+    # older than them still can't overwrite them.
+    FakeMap(db).update({
+        "shops": {"s": {"display": "Fresh Shop", "column": "F", "row": "6th"}},
+        "guilds": {"g": {"display": "Fresh Guild", "column": "G", "row": "7th"}},
+        "last_updated": "2026-01-02 12:10:00 UTC",
+    })
+    FakeMap(db).update({
+        "shops": {"s": {"display": "Fresh Shop", "column": "Y", "row": "9th"}},
+        "guilds": {"g": {"display": "Fresh Guild", "column": "Y", "row": "9th"}},
+        "buildings": buildings, "last_updated": "2026-01-02 12:05:00 UTC",
+    })
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Fresh Shop'").fetchone() == ("F",)
+        assert conn.execute("SELECT `Column` FROM guilds WHERE Name = 'Fresh Guild'").fetchone() == ("G",)
+        assert conn.execute(
+            "SELECT setting_value FROM settings WHERE setting_name = 'locations_last_updated'"
+        ).fetchone() == (newer,), "only a complete snapshot moves the cooldown watermark"
+    finally:
+        conn.close()
+    newer = "2026-01-02 12:10:00 UTC"
+
     # The same revision again (a replay) is still applied.
     FakeMap(db).update({
         "shops": {"s": {"display": "Fresh Shop", "column": "E", "row": "5th"}},
@@ -739,6 +763,7 @@ def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
         assert dict(conn.execute("SELECT * FROM settings")) == {
             "locations_buildings_last_updated": timestamp,
             "shops_move_deadline": "",
+            "locations_shops_revision": timestamp,
         }
 
     app.update({**partial, "guilds": {"Known Guild": {"column": "C", "row": "3rd"}}})
@@ -754,6 +779,8 @@ def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
             "locations_last_updated": timestamp,
             "shops_move_deadline": "",
             "guilds_move_deadline": "",
+            "locations_guilds_revision": timestamp,
+            "locations_shops_revision": timestamp,
         }
 
 

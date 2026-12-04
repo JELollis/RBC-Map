@@ -27,7 +27,7 @@ MODULE_NAMES = {
     "fold_quotes", "strip_quotes", "barman_tip_pattern", "canonical_street_label",
     "canonical_street_names_by_coordinate", "is_history_navigation", "utc_now_text",
 }
-MODULE_CONSTANTS = {"_QUOTE_FOLDS", "BARMAN_TIP_TABLES", "CITY_LIMIT_ALIASES", "HIDDEN_GUILD_RE", "REPORTING_CONSENT_TEXT", "REPORTING_TERMS_VERSION", "GUILD_NAMES", "MOVE_TIME_FORMAT"}
+MODULE_CONSTANTS = {"_CURRENT_CHARACTER", "_QUOTE_FOLDS", "BARMAN_TIP_TABLES", "CITY_LIMIT_ALIASES", "HIDDEN_GUILD_RE", "REPORTING_CONSENT_TEXT", "REPORTING_TERMS_VERSION", "GUILD_NAMES", "MOVE_TIME_FORMAT"}
 METHODS = (
     "_upsert_mover", "_known_mover_names", "_pick_known_name", "_apply_learned_mover", "_mark_reported",
     "learn_locations_from_barman_tips", "learn_guild_from_arrival", "extract_coordinates_from_html",
@@ -323,7 +323,7 @@ LEARNERS = ("learn_buildings_from_html", "learn_locations_from_barman_tips", "le
 
 def check_process_html_learning_gate() -> None:
     """Run the real process_html: learn=False calls no learner, learn=True calls all three."""
-    ns = {"logging": logging}
+    ns = {"logging": logging, "_CURRENT_CHARACTER": object()}
     exec(compile(ast.Module(body=_class_methods("process_html"), type_ignores=[]), str(MAIN), "exec"), ns)
 
     def window():
@@ -368,7 +368,7 @@ def check_theft_message_and_coin_isolation() -> None:
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE TABLE coins (character_id INTEGER, pocket INTEGER, bank INTEGER)")
     conn.execute("INSERT INTO coins VALUES (1, 100, 0)")
-    ns = {"re": re, "logging": logging, "DB_PATH": None,
+    ns = {"re": re, "logging": logging, "DB_PATH": None, "_CURRENT_CHARACTER": object(),
           "sqlite3": SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)}
     exec(compile(ast.Module(body=_class_methods("extract_coins_from_html"), type_ignores=[]), str(MAIN), "exec"), ns)
     window = SimpleNamespace(selected_character={"id": 1})
@@ -402,6 +402,11 @@ def check_theft_message_and_coin_isolation() -> None:
     )
     ns["extract_coins_from_html"](window, "<p>You have 90 coins.</p>", character_id=1)
     assert conn.execute("SELECT pocket FROM coins WHERE character_id = 1").fetchone() == (90,)
+    # A page loaded before any character was selected belongs to nobody.
+    ns["extract_coins_from_html"](window, "<p>You have 7 coins.</p>", character_id=None)
+    assert conn.execute("SELECT pocket FROM coins WHERE character_id = 1").fetchone() == (90,), (
+        "a page captured with no character can't credit the one selected later"
+    )
 
 
     # process_html: only fresh pages update coins (Back/Forward pages are old,
