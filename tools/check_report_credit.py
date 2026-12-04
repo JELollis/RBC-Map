@@ -876,6 +876,50 @@ def check_failed_credit_rename_holds_credit_off() -> None:
         assert window.report_credit_choice == (True, "Main C")
 
 
+def check_superseded_failed_save_does_not_hold_credit_off() -> None:
+    """A save that was replaced while it waited for the database returns False,
+    but that is not a failure of the user's current choice: only the latest
+    save may hold credit off."""
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        conn = _db()
+        ns = _namespace(conn)
+        ns["DB_PATH"] = Path(tmp) / "rbc_map_data.db"
+        marker = Path(tmp) / "report_credit_off"
+        window = _window(ns, conn)
+        ns["posts"].clear()
+        assert window.save_report_credit(True, "Main A")
+        assert not marker.exists()
+
+        def _replaced_while_waiting(enabled, name, seq=None):
+            # A newer Save landed between the worker's first sequence check and
+            # the re-check under the settings lock, so this one is skipped.
+            window._credit_save_seq += 1
+            return False
+
+        real_save = window._save_report_credit_locked
+        window._save_report_credit_locked = _replaced_while_waiting
+        window._start_report_credit_save(True, "Main B")
+        _send_all(ns)
+        assert window._credit_opt_out_held is False, "a replaced save is not a failure"
+        assert not marker.exists(), "and writes no opt-out marker"
+
+        # The newer save the sequence stands for is what settles the choice.
+        window._save_report_credit_locked = real_save
+        window._start_report_credit_save(True, "Main A")
+        _send_all(ns)
+        assert window._credit_applied_seq == window._credit_save_seq
+
+        # Reports carry the settled credit, not the abandoned rename.
+        report = [{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}]
+        window._seen_buildings.add(("shop", "Interesting Times", "Buzzard|76th"))
+        window._flush_reports(report)
+        _send_all(ns)
+        assert ns["posts"][-1]["reports"][0]["credit"] == "Main A"
+
+
 def check_unchecked_credit_saves_no_name() -> None:
     """Devin on #71: with credit unchecked the name box is only a prefill, so
     agreeing must not store that character and offer it next time."""
@@ -1131,6 +1175,7 @@ def main() -> None:
     check_old_save_cannot_undo_opt_out()
     check_stale_dialog_name_is_saved()
     check_failed_credit_rename_holds_credit_off()
+    check_superseded_failed_save_does_not_hold_credit_off()
     check_unchecked_credit_saves_no_name()
     check_failed_credit_read_saves_the_off_it_shows()
     check_opt_out_without_storage_keeps_sharing_off()
