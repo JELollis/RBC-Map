@@ -282,10 +282,23 @@ def check_learning(ns: dict) -> None:
         "a feed spelling without a location never erases one with a location", fed)
     assert feed_db.execute("SELECT COUNT(*) FROM guilds WHERE Name = 'Thieves Guild 1'").fetchone()[0] == 1
 
-    sync = ast.unparse(_class_method("RBCCommunityMap", "update_database_with_json"))
-    assert "real_location_name('guild'" in sync and "real_location_name('shop'" in sync, (
-        "the feed's guild and shop names resolve to real names"
-    )
+    # An unlisted feed spelling updates the stored row with the same spelling
+    # key, so the location stays on the name the shop catalog uses.
+    feed_db.execute("INSERT OR IGNORE INTO shops (Name, `Column`, Row) VALUES ('Odds Emporium', 'NA', 'NA')")
+    feed_db.commit()
+    sync_ns["update_database_with_json"](window, {
+        "shops": {
+            "odd's emporium": {"display": "Odd's Emporium", "column": "Eagle", "row": "9th"},
+            "ace porn": {"display": "Ace Porn", "column": "Haddock", "row": "2nd"},
+        },
+        "guilds": {},
+        "last_updated": "2026-12-02 12:05:00 UTC",
+    })
+    odds = feed_db.execute("SELECT Name, `Column` FROM shops WHERE Name LIKE 'Odd%Emporium'").fetchall()
+    assert odds == [("Odds Emporium", "Eagle")], ("the feed spelling lands on the stored row", odds)
+    assert feed_db.execute("SELECT `Column` FROM shops WHERE Name = 'Ace Pawn'").fetchone() == ("Haddock",), (
+        "a listed alias still resolves to the real name")
+    assert feed_db.execute("SELECT COUNT(*) FROM shops WHERE Name = 'Ace Porn'").fetchone()[0] == 0
 
 
 def check_dropdown_order() -> None:

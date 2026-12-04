@@ -158,7 +158,10 @@ one; the release notes explain how to continue.
 Apart from loading the RavenBlack game website and downloading public map data
 from the community update service, the program does not transfer information to
 other networked systems unless you enable **Contribute Discovered Locations**.
-That feature is opt-in and described below.
+That feature is opt-in and described below. Selecting the bundled **Fern** theme
+is the one other exception: it requests fonts and images from third-party
+servers whether or not location reporting is on (see
+[Data and privacy](#data-and-privacy)).
 
 ## Data and privacy
 

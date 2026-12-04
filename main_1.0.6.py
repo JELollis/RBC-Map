@@ -4075,6 +4075,18 @@ class RBCCommunityMap(QMainWindow):
                 logging.warning("Map still shows cleared locations; retrying the reload shortly")
         self._schedule_move_expiry(upcoming, retry=getattr(self, "_move_expiry_refresh_owed", False))
 
+    def _owe_map_reload(self) -> None:
+        """Keep a failed reload after a committed discovery owed, and retry it.
+
+        A later sighting of the same square only updates ``learned_at``, so it
+        would not reload again; the debt is settled by the expiry pass instead,
+        which reloads while ``_move_expiry_refresh_owed`` is set.
+        """
+        logging.warning("Map reload after a discovery failed; retrying shortly")
+        with MAP_DATA_LOCK:
+            self._move_expiry_refresh_owed = True
+        self._schedule_move_expiry(None, retry=True)
+
     def _reload_owed_map(self) -> bool:
         """Reload the in-memory map; settle the owed reload only if it is current.
 
@@ -6415,7 +6427,13 @@ class RBCCommunityMap(QMainWindow):
         logging.info("Webpage loaded successfully.")
         navigation = getattr(self.website_frame.page(), "last_main_frame_navigation", None)
         learn = not is_history_navigation(navigation)
-        self.website_frame.page().toHtml(lambda html: self.process_html(html, learn=learn))
+        # Pin the coin update to the character selected when this page loaded,
+        # so a switch before the callback can't credit another character.
+        selected = self.selected_character if isinstance(self.selected_character, dict) else None
+        character_id = selected.get("id") if selected else None
+        self.website_frame.page().toHtml(
+            lambda html: self.process_html(html, learn=learn, character_id=character_id)
+        )
         css = self.load_current_css()
         self.apply_custom_css(css)
 
@@ -6439,9 +6457,12 @@ class RBCCommunityMap(QMainWindow):
             self.update_minimap()
             self.pending_character_id_for_map = None
 
-    def process_html(self, html, learn: bool = True):
+    def process_html(self, html, learn: bool = True, character_id=None):
         """
         Process the HTML content of the webview to extract coordinates and coin information.
+
+        ``character_id`` is the character selected when the page was requested;
+        coin changes are applied only while that character is still selected.
         """
         try:
             # Extract coordinates for the minimap
@@ -6464,7 +6485,7 @@ class RBCCommunityMap(QMainWindow):
             # current page, already counted when it loaded.
             if learn:
                 try:
-                    self.extract_coins_from_html(html)
+                    self.extract_coins_from_html(html, character_id=character_id)
                 except Exception as e:
                     logging.warning(f"Coin update skipped: {e}")
             logging.debug("HTML processed successfully for coordinates and coin count.")
@@ -6515,8 +6536,22 @@ class RBCCommunityMap(QMainWindow):
             self.compass_overlay.refresh(direct_route, transit_route)
 
 
+    def _route_selection_key(self):
+        """The character and destination a manual route choice belongs to."""
+        selected = getattr(self, "selected_character", None)
+        character_id = selected.get("id") if isinstance(selected, dict) else None
+        destination = tuple(self.destination) if self.destination else None
+        return character_id, destination
+
     def _select_compass_route(self, direct_route, transit_route):
-        """Choose a route while distinguishing manual and automatic choices."""
+        """Choose a route while distinguishing manual and automatic choices.
+
+        A manual choice holds only for the character and destination it was
+        made for; restoring another character's or destination's target goes
+        back to the shortest route.
+        """
+        if self.manual_route_selection and getattr(self, "_manual_route_key", None) != self._route_selection_key():
+            self.manual_route_selection = False
         if self.manual_route_selection:
             if self.selected_route_label == "Direct Route":
                 return direct_route
@@ -6527,7 +6562,14 @@ class RBCCommunityMap(QMainWindow):
         self.selected_route_label = "Direct Route" if selected == direct_route else "Transit Route"
         return selected
 
-    def extract_coordinates_from_html(self, html):
+    def extract_coordinates_from_html(self, html, zoom_level=None):
+        """Return the minimap anchor (x, y) for this page.
+
+        The city-limit adjustments depend on the minimap zoom; pass
+        ``zoom_level=3`` to get the zoom-independent value whose ``+ 1`` is the
+        player's own cell.
+        """
+        zoom = self.zoom_level if zoom_level is None else zoom_level
 
         soup = BeautifulSoup(html, 'html.parser')
         # logging.debug("Extracting coordinates from HTML...")
@@ -6570,7 +6612,7 @@ class RBCCommunityMap(QMainWindow):
 
             logging.debug(f"First detected coordinate: x={first_x}, y={first_y}")
 
-            if self.zoom_level == 3:
+            if zoom == 3:
                 if text == "Aardvark and 1st" and len(city_limit_cells) == 5:
                     logging.debug("Top-left corner detected with full border row: Aardvark and 1st")
                     return -1, -1
@@ -6615,7 +6657,7 @@ class RBCCommunityMap(QMainWindow):
                 # If no adjustments, return detected values
                 return first_x, first_y
 
-            if self.zoom_level == 5:
+            if zoom == 5:
                 if text == "Aardvark and 1st" and len(city_limit_cells) == 5:
                     logging.debug("Top-left corner detected with full border row: Aardvark and 1st")
                     return -2, -2
@@ -6659,7 +6701,7 @@ class RBCCommunityMap(QMainWindow):
 
                 return first_x - 1, first_y - 1
 
-            if self.zoom_level == 7:
+            if zoom == 7:
                 if text == "Aardvark and 1st" and len(city_limit_cells) == 5:
                     logging.debug("Top-left corner detected with full border row: Aardvark and 1st")
                     return -3, -3
@@ -6706,7 +6748,7 @@ class RBCCommunityMap(QMainWindow):
         logging.debug(f"Safe Fallback: x={first_x}, y={first_y}")
         return first_x, first_y
 
-    def extract_coins_from_html(self, html):
+    def extract_coins_from_html(self, html, character_id=None):
         """
         Extract bank coins, pocket coins, and handle coin-related actions such as deposits,
         withdrawals, transit handling, and coins gained from hunting or stealing.
@@ -6721,10 +6763,19 @@ class RBCCommunityMap(QMainWindow):
         This method searches for bank balance, deposits, withdrawals, hunting, robbing, receiving,
         and transit coin actions in the HTML content, updating both bank and pocket coins in the
         SQLite database based on character_id.
+
+        ``character_id`` is the character the page was loaded for. When the
+        selection has changed since then, the page's coins belong to the earlier
+        character and nothing is written.
         """
+        current_id = self.selected_character['id']
+        if character_id is None:
+            character_id = current_id
+        elif character_id != current_id:
+            logging.info("Coin update skipped: the character changed after the page loaded")
+            return
         with sqlite3.connect(DB_PATH) as conn:
             cursor = conn.cursor()
-            character_id = self.selected_character['id']
             updates = []
 
             bank_match = re.search(r"Welcome to Omnibank. Your account has (\d+) coins in it.", html)
@@ -6908,9 +6959,12 @@ class RBCCommunityMap(QMainWindow):
         # failure cannot suppress a valid discovery report.
         if map_data_changed:
             try:
-                self.refresh_map_data_from_db()
+                reloaded = self.refresh_map_data_from_db() is not False
             except Exception as e:
                 logging.warning(f"Auto-learn map refresh skipped: {e}")
+                reloaded = False
+            if not reloaded:
+                self._owe_map_reload()
 
     def _building_game_coord(self, el) -> tuple[int | None, int | None]:
         """Return the RBC game (x, y) of the cell a building span sits in.
@@ -7211,7 +7265,9 @@ class RBCCommunityMap(QMainWindow):
         if not match:
             return
         try:
-            x, y = self.extract_coordinates_from_html(html)
+            # Zoom 3 gives the page's own cell at every minimap zoom; the other
+            # zooms shift the anchor at the city limits to clamp the viewport.
+            x, y = self.extract_coordinates_from_html(html, zoom_level=3)
         except Exception as e:
             logging.debug(f"Hidden guild position unreadable: {e}")
             return
@@ -7243,9 +7299,12 @@ class RBCCommunityMap(QMainWindow):
             self._flush_reports([report])
         if map_data_changed:
             try:
-                self.refresh_map_data_from_db()
+                reloaded = self.refresh_map_data_from_db() is not False
             except Exception as e:
                 logging.warning(f"Guild arrival map refresh skipped: {e}")
+                reloaded = False
+            if not reloaded:
+                self._owe_map_reload()
 
     def learn_locations_from_barman_tips(self, html: str) -> None:
         """Learn shop/guild locations from a tavern barman's tip (AUD-058).
@@ -7302,9 +7361,12 @@ class RBCCommunityMap(QMainWindow):
             self._flush_reports(pending_reports)
         if map_data_changed:
             try:
-                self.refresh_map_data_from_db()
+                reloaded = self.refresh_map_data_from_db() is not False
             except Exception as e:
                 logging.warning(f"Barman tip map refresh skipped: {e}")
+                reloaded = False
+            if not reloaded:
+                self._owe_map_reload()
 
     def _report_discovered_location(self, cls: str, name: str, col: str, row: str) -> None:
         """Report a single discovered location (convenience wrapper)."""
@@ -7786,8 +7848,8 @@ class RBCCommunityMap(QMainWindow):
                 logging.debug(f"Transit route path: {self.selected_route_path}")
                 painter.setPen(PySide6.QtGui.QPen(self.minimap_route_colors.get("transit_route", PySide6.QtGui.QColor(170, 0, 170)), 3))
 
-                # Current player position
-                current_x, current_y = self.column_start + self.zoom_level // 2, self.row_start + self.zoom_level // 2
+                # Current player position (the viewport only places the drawing)
+                current_x, current_y = self._route_start()
                 dest_x, dest_y = self.destination
                 logging.debug(f"Player position: ({current_x}, {current_y})")
                 logging.debug(f"Destination: ({dest_x}, {dest_y})")
@@ -8082,6 +8144,13 @@ class RBCCommunityMap(QMainWindow):
 
         self.column_start = self.character_x - zoom_offset
         self.row_start = self.character_y - zoom_offset
+        # The character's square in map coordinates. Routes start here; the
+        # viewport (column_start/row_start) can move with the map controls
+        # while the character stands still.
+        self.character_square = (
+            self.column_start + self.zoom_level // 2,
+            self.row_start + self.zoom_level // 2,
+        )
 
         logging.debug(f"Recentered minimap: x={self.character_x}, y={self.character_y}, col_start={self.column_start}, row_start={self.row_start}")
         self.update_minimap()
@@ -8492,6 +8561,13 @@ class RBCCommunityMap(QMainWindow):
             self.compass_overlay = CompassOverlay(direct_route, transit_route, self)
             self.compass_overlay.show()
 
+    def _route_start(self):
+        """The character's square, or the minimap centre before one is known."""
+        square = getattr(self, "character_square", None)
+        if square is not None:
+            return square
+        return self.column_start + self.zoom_level // 2, self.row_start + self.zoom_level // 2
+
     def get_compass_routes(self):
         def get_arrow_description(start, end):
             dx = end[0] - start[0]
@@ -8523,8 +8599,7 @@ class RBCCommunityMap(QMainWindow):
                 parts.append(f"{steps_straight}{straight_arrow}")
             return " + ".join(parts) if parts else "0⦿"
 
-        current_x = self.column_start + self.zoom_level // 2
-        current_y = self.row_start + self.zoom_level // 2
+        current_x, current_y = self._route_start()
 
         dest_x, dest_y = self.destination
 
@@ -8568,6 +8643,7 @@ class RBCCommunityMap(QMainWindow):
         """
         self.selected_route_label = label
         self.manual_route_selection = True
+        self._manual_route_key = self._route_selection_key()
         ap_cost, direction_desc, path_coords = route_info
         self.selected_route_description = direction_desc
         self.selected_route_path = path_coords
@@ -8639,6 +8715,23 @@ class RBCCommunityMap(QMainWindow):
                 # discovery saved by the UI thread can't land between that read
                 # and the reset below and be lost (AUD-057).
                 cursor.execute("BEGIN IMMEDIATE")
+
+                # An older snapshot (e.g. a delayed startup worker finishing
+                # after a manual refresh) must not reset the movers to older
+                # data or move the watermark back. Checked under the write lock
+                # so the stored watermark can't change before the reset.
+                snapshot_time = _parse_server_timestamp(data.get("last_updated"))
+                stored_mover_row = cursor.execute(
+                    "SELECT setting_value FROM settings WHERE setting_name = 'locations_last_updated'"
+                ).fetchone()
+                stored_mover_time = _parse_server_timestamp(stored_mover_row[0]) if stored_mover_row else None
+                if (mover_sections and snapshot_time is not None and stored_mover_time is not None
+                        and snapshot_time < stored_mover_time):
+                    logging.info(
+                        "Ignoring shop/guild locations from an older snapshot (%s < %s)",
+                        data.get("last_updated"), stored_mover_row[0],
+                    )
+                    mover_sections = {}
 
                 scrape_timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
                 # The feed uses NA to mean that no move schedule is known.
@@ -8713,9 +8806,27 @@ class RBCCommunityMap(QMainWindow):
                 def _feed_has_location(col, row) -> bool:
                     return str(col or "NA").upper() != "NA" and str(row or "NA").upper() != "NA"
 
+                # An unlisted feed spelling (e.g. "Odd's Emporium") is written to
+                # the stored row with the same spelling key, as the learners do,
+                # so the location and the shop catalog stay on one name. A
+                # listed real name (and its aliases, e.g. "Ace Porn") still
+                # resolves through real_location_name.
+                stored_names = {}
+                for table in mover_sections:
+                    stored_names[table] = {}
+                    for (stored,) in cursor.execute(f"SELECT Name FROM {table} ORDER BY rowid").fetchall():
+                        if stored:
+                            stored_names[table].setdefault(location_name_key(stored), stored)
+
+                def _feed_name(table, kind, raw):
+                    real = real_location_name(kind, raw)
+                    if is_listed_real_name(kind, real):
+                        return real
+                    return stored_names.get(table, {}).get(location_name_key(real), real)
+
                 # Insert guilds
                 for key, entry in mover_sections.get("guilds", {}).items():
-                    name = real_location_name("guild", entry.get("display", key))
+                    name = _feed_name("guilds", "guild", entry.get("display", key))
                     col = entry.get("column", "NA")
                     row = entry.get("row", "NA")
                     if not _feed_has_location(col, row) and ("guilds", name) in located_in_feed:
@@ -8730,7 +8841,7 @@ class RBCCommunityMap(QMainWindow):
 
                 # Insert shops
                 for key, entry in mover_sections.get("shops", {}).items():
-                    name = real_location_name("shop", entry.get("display", key))
+                    name = _feed_name("shops", "shop", entry.get("display", key))
                     col = entry.get("column", "NA")
                     row = entry.get("row", "NA")
                     if not _feed_has_location(col, row) and ("shops", name) in located_in_feed:
@@ -8892,8 +9003,12 @@ class RBCCommunityMap(QMainWindow):
                 # Partial snapshots cannot advance the shared mover watermark,
                 # and neither can an invalid or future timestamp, which would
                 # make every later cooldown look "not newer" and block recovery.
-                if (_parse_server_timestamp(server_last_updated) is not None
-                        and len(mover_sections) == len(MOVER_TABLES)):
+                # The cooldown skip also covers the buildings, so a snapshot
+                # without a usable buildings section can't advance it either;
+                # the next /refresh at that timestamp downloads it again.
+                if (snapshot_time is not None
+                        and len(mover_sections) == len(MOVER_TABLES)
+                        and valid_buildings and not malformed_buildings):
                     cursor.execute(
                         """
                         INSERT INTO settings (setting_name, setting_value)
@@ -8909,12 +9024,13 @@ class RBCCommunityMap(QMainWindow):
                 # at any point after the commit reloads first; a failed commit
                 # only costs one extra reload. Bump the generation on both sides
                 # of the commit so a reload that overlapped it, and may have read
-                # the old rows, can't settle the debt (AUD-057).
+                # the old rows, can't settle the debt (AUD-057). The lock is held
+                # across the commit, so no reload can settle the debt between
+                # the bumps while the old rows are still the committed ones.
                 with MAP_DATA_LOCK:
                     self._move_expiry_refresh_owed = True
                     self._map_data_generation = getattr(self, "_map_data_generation", 0) + 1
-                conn.commit()
-                with MAP_DATA_LOCK:
+                    conn.commit()
                     self._map_data_generation += 1
                     self._move_expiry_refresh_owed = True
                 logging.info(f"Database updated with {len(data.get('guilds', {}))} guilds and {len(data.get('shops', {}))} shops.")

@@ -670,9 +670,53 @@ def partial_mover_snapshot_preserves_missing_data(root: Path) -> None:
         raise AssertionError("malformed mover entry was accepted")
     assert_saved_state(("NA", "NA"), ("B", "2nd", guild_move), old_timestamp, partial_schedules)
 
+    # Both mover sections but no usable buildings: the cooldown skip would also
+    # skip the buildings, so the watermark must not advance yet.
     FakeMap(db).update({"shops": {}, "guilds": {}, "last_updated": new_timestamp})
-    assert_saved_state(("NA", "NA"), ("NA", "NA", None), new_timestamp,
-                       {"shops_move_deadline": "", "guilds_move_deadline": ""})
+    assert_saved_state(("NA", "NA"), ("NA", "NA", None), old_timestamp, {"shops_move_deadline": "", "guilds_move_deadline": ""})
+
+    buildings = {"bank": {"kind": "bank", "name": "Server Bank", "column": "A", "row": "1st"}}
+    FakeMap(db).update({"shops": {}, "guilds": {}, "buildings": buildings, "last_updated": new_timestamp})
+    assert_saved_state(("NA", "NA"), ("NA", "NA", None), new_timestamp, {"shops_move_deadline": "", "guilds_move_deadline": "", "locations_buildings_last_updated": new_timestamp})
+
+
+def older_mover_snapshot_is_ignored(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    buildings = {"bank": {"kind": "bank", "name": "Server Bank", "column": "A", "row": "1st"}}
+    newer = "2026-01-02 12:01:00 UTC"
+    older = "2026-01-02 12:00:00 UTC"
+    FakeMap(db).update({
+        "shops": {"s": {"display": "Fresh Shop", "column": "C", "row": "3rd"}},
+        "guilds": {"g": {"display": "Fresh Guild", "column": "D", "row": "4th"}},
+        "buildings": buildings, "last_updated": newer,
+    })
+    # A delayed worker applies the snapshot scraped a minute earlier.
+    FakeMap(db).update({
+        "shops": {"s": {"display": "Fresh Shop", "column": "X", "row": "9th"}},
+        "guilds": {},
+        "buildings": buildings, "last_updated": older,
+    })
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("SELECT `Column`, Row FROM shops WHERE Name = 'Fresh Shop'").fetchone() == ("C", "3rd")
+        assert conn.execute("SELECT `Column`, Row FROM guilds WHERE Name = 'Fresh Guild'").fetchone() == ("D", "4th")
+        assert conn.execute(
+            "SELECT setting_value FROM settings WHERE setting_name = 'locations_last_updated'"
+        ).fetchone() == (newer,), "the watermark never moves back"
+    finally:
+        conn.close()
+    # The same revision again (a replay) is still applied.
+    FakeMap(db).update({
+        "shops": {"s": {"display": "Fresh Shop", "column": "E", "row": "5th"}},
+        "guilds": {"g": {"display": "Fresh Guild", "column": "D", "row": "4th"}},
+        "buildings": buildings, "last_updated": newer,
+    })
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Fresh Shop'").fetchone() == ("E",)
+    finally:
+        conn.close()
 
 
 def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
@@ -1169,12 +1213,13 @@ def invalid_shared_timestamp_is_not_stored(root: Path) -> None:
             ).fetchone()
         return row[0] if row else None
 
+    buildings = {"bank": {"kind": "bank", "name": "Server Bank", "column": "A", "row": "1st"}}
     for bad in ("9999-01-01 00:00:00 UTC", "not a timestamp", 1767225600):
-        app.update({"shops": {}, "guilds": {}, "last_updated": bad})
+        app.update({"shops": {}, "guilds": {}, "buildings": buildings, "last_updated": bad})
         assert stored() is None, f"{bad!r} must not become the shared watermark"
 
     valid = "2026-01-02 00:00:00 UTC"
-    app.update({"shops": {}, "guilds": {}, "last_updated": valid})
+    app.update({"shops": {}, "guilds": {}, "buildings": buildings, "last_updated": valid})
     assert stored() == valid, "a valid timestamp is still recorded for cooldown suppression"
 
 
@@ -1278,6 +1323,7 @@ for case in (
     shop_viewer_displays_unknown_coordinates_as_blank,
     malformed_payload_is_reported,
     partial_mover_snapshot_preserves_missing_data,
+    older_mover_snapshot_is_ignored,
     repeated_partial_snapshot_preserves_new_buildings,
     rollback_writer_invalidates_buildings_revision,
     single_row_delete_keeps_buildings_revision,
