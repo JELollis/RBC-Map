@@ -8739,26 +8739,28 @@ class RBCCommunityMap(QMainWindow):
                 # can be newer than the complete-snapshot watermark (that one
                 # waits for usable buildings). Checked under the write lock so
                 # no revision can change before the reset.
+                # A snapshot with no usable timestamp can't be ordered, so it
+                # only fills a table that has no applied revision yet.
                 snapshot_time = _parse_server_timestamp(data.get("last_updated"))
-                if snapshot_time is not None:
-                    stored_revisions = {
-                        name: value for name, value in cursor.execute(
-                            "SELECT setting_name, setting_value FROM settings WHERE setting_name IN "
-                            "('locations_last_updated', 'locations_guilds_revision', 'locations_shops_revision')"
-                        ).fetchall()
-                    }
-                    for table in list(mover_sections):
-                        applied = [
-                            parsed for parsed in (
-                                _parse_server_timestamp(stored_revisions.get("locations_last_updated")),
-                                _parse_server_timestamp(stored_revisions.get(MOVER_REVISION_SETTINGS[table])),
-                            ) if parsed is not None
-                        ]
-                        if applied and snapshot_time < max(applied):
-                            logging.info(
-                                "Ignoring %s locations from an older snapshot (%s)", table, data.get("last_updated")
-                            )
-                            del mover_sections[table]
+                stored_revisions = {
+                    name: value for name, value in cursor.execute(
+                        "SELECT setting_name, setting_value FROM settings WHERE setting_name IN "
+                        "('locations_last_updated', 'locations_guilds_revision', 'locations_shops_revision')"
+                    ).fetchall()
+                }
+                for table in list(mover_sections):
+                    applied = [
+                        parsed for parsed in (
+                            _parse_server_timestamp(stored_revisions.get("locations_last_updated")),
+                            _parse_server_timestamp(stored_revisions.get(MOVER_REVISION_SETTINGS[table])),
+                        ) if parsed is not None
+                    ]
+                    if applied and (snapshot_time is None or snapshot_time < max(applied)):
+                        logging.info(
+                            "Ignoring %s locations from an older or undated snapshot (%r)",
+                            table, data.get("last_updated"),
+                        )
+                        del mover_sections[table]
 
                 scrape_timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
                 # The feed uses NA to mean that no move schedule is known.
@@ -8849,7 +8851,9 @@ class RBCCommunityMap(QMainWindow):
                     real = real_location_name(kind, raw)
                     if is_listed_real_name(kind, real):
                         return real
-                    return stored_names.get(table, {}).get(location_name_key(real), real)
+                    # The first spelling seen (stored or earlier in this feed)
+                    # wins, so equivalent spellings share one row.
+                    return stored_names.setdefault(table, {}).setdefault(location_name_key(real), real)
 
                 # Insert guilds
                 for key, entry in mover_sections.get("guilds", {}).items():
