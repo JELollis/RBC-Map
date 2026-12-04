@@ -1384,6 +1384,30 @@ def server_clock_judges_server_timestamps(root: Path) -> None:
     responses.append(Response(None, {"last_updated": "x", "_server_now": "2099-01-01 00:00:00"}))
     assert "_server_now" not in ns["_fetch_locations_json"](5), "a feed-supplied server time is dropped"
 
+    # The local clock is read when the request leaves, not after the body is
+    # decoded, so response delay can't push the local-sighting cutoff later.
+    real_datetime = ns["datetime"]
+    sent = {"done": False}
+
+    class SlowClock(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            moment = datetime(2026, 12, 4, 17, 42, 0, tzinfo=timezone.utc)
+            return moment + timedelta(seconds=10) if sent["done"] else moment
+
+    def slow_get(*_a, **_k):
+        sent["done"] = True
+        return Response("Fri, 04 Dec 2026 17:42:01 GMT", {"last_updated": "x"})
+
+    ns["datetime"], ns["requests"] = SlowClock, SimpleNamespace(get=slow_get)
+    try:
+        fetched = ns["_fetch_locations_json"](5)
+    finally:
+        ns["datetime"] = real_datetime
+        ns["requests"] = SimpleNamespace(get=lambda *a, **k: responses.pop(0), post=lambda *a, **k: responses.pop(0))
+    assert fetched["_local_at_server_now"] == "2026-12-04 17:42:00", fetched
+    assert ns["_snapshot_clock_offset"](fetched) == timedelta(seconds=1), "delay never makes the offset negative"
+
     # A PC clock an hour slow would call this cooldown value "in the future"
     # and treat it as untrusted; the server's Date says it is current, so it
     # is ordered normally (newer than local, so it is fetched).
@@ -1466,6 +1490,32 @@ def server_clock_judges_server_timestamps(root: Path) -> None:
     try:
         assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Clock Shop'").fetchone() == ("M",), (
             "a corrected snapshot replaces data fenced by a future revision")
+    finally:
+        conn.close()
+
+    # A delayed response carries an older Date than the one that accepted the
+    # stored revisions. It must not call those revisions future-dated and
+    # replace newer mover rows with its older snapshot.
+    delayed = root / "delayed-clock.db"
+    make_database(delayed)
+    newer_date = hour_ahead + timedelta(minutes=10)
+    FakeMap(delayed).update({
+        "shops": {"s": {"display": "Fresh Shop", "column": "F", "row": "5th"}}, "guilds": {},
+        "buildings": buildings, "last_updated": newer_date.strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "_server_now": newer_date.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    FakeMap(delayed).update({
+        "shops": {"s": {"display": "Fresh Shop", "column": "D", "row": "4th"}}, "guilds": {},
+        "buildings": buildings, "last_updated": hour_ahead.strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "_server_now": hour_ahead.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    conn = sqlite3.connect(delayed)
+    try:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Fresh Shop'").fetchone() == ("F",), (
+            "a delayed, older response does not replace newer rows")
+        assert conn.execute(
+            "SELECT setting_value FROM settings WHERE setting_name = 'locations_server_now_seen'"
+        ).fetchone() == (newer_date.strftime("%Y-%m-%d %H:%M:%S"),), "the latest server time is kept"
     finally:
         conn.close()
 
