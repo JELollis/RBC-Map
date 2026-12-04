@@ -82,12 +82,14 @@ jobs:
           name: windows-dist-unsigned
           path: build/windows/main_${{ env.RELEASE_VERSION }}.dist
           retention-days: 30
+          overwrite: true
           if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-app-unsigned
           path: build/windows/main_${{ env.RELEASE_VERSION }}.dist/RBC Community Map.exe
           retention-days: 30
+          overwrite: true
           if-no-files-found: error
 
   windows-sign-app:
@@ -154,6 +156,7 @@ jobs:
           name: windows-app-signed
           path: build/windows-sign/RBC Community Map.exe
           retention-days: 30
+          overwrite: true
           if-no-files-found: error
 
   windows-installer:
@@ -215,6 +218,7 @@ jobs:
           name: windows-installer-unsigned
           path: tools/packaging/RBC-Map-Installer-${{ env.RELEASE_VERSION }}.exe
           retention-days: 30
+          overwrite: true
           if-no-files-found: error
 
   windows:
