@@ -3642,6 +3642,7 @@ class RBCCommunityMap(QMainWindow):
         self._credit_committed_seq = 0  # last worker save whose database commit finished
         self._credit_pending_choice = (False, "")  # what that last Save asked for
         self._credit_consent_blocking_seq = 0  # consent-enabled sharing waits on this save
+        self._credit_consent_blocked = False  # a failed consent save: sends go uncredited until sharing stops
         # Guards the save sequence together with the opt-out marker, so an
         # older save can't remove a marker a newer opt-out just wrote.
         self._credit_marker_lock = threading.Lock()
@@ -7199,7 +7200,8 @@ class RBCCommunityMap(QMainWindow):
                 enabled, name = self.report_credit_choice
                 # While a credit save is pending (the user may just have
                 # opted out), reports go uncredited until it finishes.
-                settled = self._credit_save_seq == self._credit_applied_seq
+                settled = (self._credit_save_seq == self._credit_applied_seq
+                           and not getattr(self, "_credit_consent_blocked", False))
                 held_off = self._credit_opt_out_held
                 credit = name if enabled and settled and not held_off and (enabled, name) == built_choice else ""
                 # A fresh body per send, so nothing shares the batched payload.
@@ -9375,6 +9377,14 @@ class RBCCommunityMap(QMainWindow):
                                 bool(enabled and clean_name), clean_name, seq)
                         except Exception as retry_error:
                             logging.error("Report credit save failed: %s", type(retry_error).__name__)
+                if (not saved and enabled and clean_name
+                        and seq == getattr(self, "_credit_consent_blocking_seq", 0)):
+                    # A consent-enabled credit save failed: block credited
+                    # sends before this save counts as settled, so a batch in
+                    # flight cannot post the older stored name while the Qt
+                    # handler is still queued to turn sharing off.
+                    with self._report_send_lock:
+                        self._credit_consent_blocked = True
                 self._credit_applied_seq = seq
                 if saved:
                     self._credit_saved_seq = seq
@@ -9395,6 +9405,13 @@ class RBCCommunityMap(QMainWindow):
             # reports would resume credited to the older stored name.
             self._credit_consent_blocking_seq = 0
             self.toggle_location_reporting(False)
+            action = getattr(self, "reporting_action", None)
+            if action is not None:
+                action.blockSignals(True)
+                action.setChecked(False)
+                action.blockSignals(False)
+            with self._report_send_lock:
+                self._credit_consent_blocked = False
             sharing_stopped = True
         if wanted_enabled and self._credit_opt_out_held:
             marker = self._report_credit_off_marker()

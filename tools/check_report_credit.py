@@ -103,6 +103,8 @@ def _window(namespace: dict, conn: sqlite3.Connection):
     window._credit_marker_lock = threading.Lock()
     window._credit_opt_out_held = False
     window._credit_pending_choice = (False, "")
+    window._credit_consent_blocking_seq = 0
+    window._credit_consent_blocked = False
     window.report_credit_choice = window._load_report_credit()
     window._seen_buildings = set()
     return window
@@ -790,12 +792,22 @@ def check_failed_consent_credit_save_turns_sharing_off() -> None:
     _send_all(ns)
     ns["sqlite3"] = good
     assert window.report_credit_choice == (True, "Main A")
+    assert window._credit_consent_blocked is True, "sends are blocked before the save settles"
+
+    # A batch sent in the gap before the Qt handler runs goes out uncredited
+    # rather than under the older name.
+    report = [{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}]
+    window._seen_buildings.add(("shop", "Interesting Times", "Buzzard|76th"))
+    window._flush_reports(report)
+    _send_all(ns)
+    assert "credit" not in ns["posts"][-1]["reports"][0], "the gap send must not credit Main A"
 
     # The save's result arrives: sharing must not resume under Main A.
     window._on_report_credit_saved(False, True, seq)
     assert window.location_reporting_enabled is False
     assert toggles[-1] is False
     assert window._credit_consent_blocking_seq == 0
+    assert window._credit_consent_blocked is False
 
     # A later unrelated failed save does not touch sharing.
     window.toggle_location_reporting(True)
