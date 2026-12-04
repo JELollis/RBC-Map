@@ -793,6 +793,50 @@ def untrusted_timestamp_keeps_local_sightings(root: Path) -> None:
         ).fetchone()
     assert located == ("C", "3rd"), located
 
+def trigger_upgrade_keeps_the_applied_revision(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    timestamp = "2026-01-02 00:00:00 UTC"
+    # A database from the previous build: the unconditional trigger, the
+    # revision it applied, and a building discovered since.
+    with sqlite3.connect(db) as conn:
+        for statement in (
+            "CREATE TRIGGER invalidate_building_revision_banks AFTER DELETE ON banks "
+            "BEGIN DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'; END",
+            "CREATE TRIGGER invalidate_building_revision_taverns AFTER DELETE ON taverns "
+            "BEGIN DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'; END",
+            "CREATE TRIGGER invalidate_building_revision_transits AFTER DELETE ON transits "
+            "BEGIN DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'; END",
+            "CREATE TRIGGER invalidate_building_revision_userbuildings AFTER DELETE ON userbuildings "
+            "BEGIN DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'; END",
+            "CREATE TRIGGER invalidate_building_revision_placesofinterest AFTER DELETE ON placesofinterest "
+            "BEGIN DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'; END",
+        ):
+            conn.execute(statement)
+        conn.execute(
+            "INSERT OR REPLACE INTO settings VALUES ('locations_buildings_last_updated', ?)",
+            (timestamp,),
+        )
+        conn.execute("INSERT INTO banks VALUES ('Applied Bank', 'A', '1st')")
+        conn.execute("INSERT INTO banks VALUES ('Local Bank', 'B', '2nd')")
+
+    # Migrating the trigger must not discard the revision: the same snapshot
+    # has already been applied, so it must not replace the tables.
+    app.update({
+        "shops": {},
+        "last_updated": timestamp,
+        "buildings": {"bank": {"kind": "bank", "name": "Server Bank", "column": "A", "row": "1st"}},
+    })
+    with sqlite3.connect(db) as conn:
+        names = conn.execute("SELECT Name FROM banks ORDER BY Name").fetchall()
+        definition = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' "
+            "AND name = 'invalidate_building_revision_banks'"
+        ).fetchone()[0]
+    assert names == [("Applied Bank",), ("Existing banks",), ("Local Bank",)], names
+    assert "NOT EXISTS" in definition, definition
+
 def existing_trigger_is_migrated(root: Path) -> None:
     db = root / "map.db"
     make_database(db)
@@ -1090,6 +1134,7 @@ for case in (
     single_row_delete_keeps_buildings_revision,
     untrusted_timestamp_keeps_local_sightings,
     existing_trigger_is_migrated,
+    trigger_upgrade_keeps_the_applied_revision,
     missing_timestamp_still_keeps_local_sightings,
     feed_only_row_is_not_restored,
     stale_sighting_is_expired_before_retention,

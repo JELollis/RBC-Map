@@ -8692,12 +8692,19 @@ class RBCCommunityMap(QMainWindow):
                         )
                         if stored_trigger is not None and "NOT EXISTS" in stored_trigger:
                             continue
-                        # An older writer replacing the tables may already have
-                        # run against this file, so drop any revision it left.
-                        cursor.execute(
-                            "DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
-                        )
-                        if stored_trigger is not None:
+                        if stored_trigger is None:
+                            # No trigger at all: a build older than this one may
+                            # have replaced these tables without clearing the
+                            # revision, so the stored value cannot be trusted.
+                            cursor.execute(
+                                "DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
+                            )
+                        else:
+                            # Only the definition is outdated. The stored
+                            # revision still describes the rows in the table, so
+                            # keep it: clearing it here would let a
+                            # same-revision feed replace the tables and drop
+                            # discoveries the snapshot does not contain.
                             cursor.execute(revision_trigger_drops[table])
                         cursor.execute(revision_triggers[table])
                     # A partial mover feed may be fetched again at the same
