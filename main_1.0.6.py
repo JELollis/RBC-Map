@@ -281,6 +281,27 @@ def ensure_mover_learned_at(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN learned_at TIMESTAMP DEFAULT NULL")
 
 
+def ensure_mover_schedule_triggers(conn: sqlite3.Connection) -> None:
+    """Discard a stored default when an older writer replaces row schedules."""
+    # A current sync writes the default after its rows; older builds leave it
+    # absent and use MAX. Literal SQL keeps identifiers out of runtime inputs.
+    for statement in (
+        """CREATE TRIGGER IF NOT EXISTS invalidate_shops_move_deadline_update
+           AFTER UPDATE OF next_update ON shops BEGIN
+               DELETE FROM settings WHERE setting_name = 'shops_move_deadline'; END""",
+        """CREATE TRIGGER IF NOT EXISTS invalidate_shops_move_deadline_insert
+           AFTER INSERT ON shops WHEN NEW.last_scraped IS NOT NULL BEGIN
+               DELETE FROM settings WHERE setting_name = 'shops_move_deadline'; END""",
+        """CREATE TRIGGER IF NOT EXISTS invalidate_guilds_move_deadline_update
+           AFTER UPDATE OF next_update ON guilds BEGIN
+               DELETE FROM settings WHERE setting_name = 'guilds_move_deadline'; END""",
+        """CREATE TRIGGER IF NOT EXISTS invalidate_guilds_move_deadline_insert
+           AFTER INSERT ON guilds WHEN NEW.last_scraped IS NOT NULL BEGIN
+               DELETE FROM settings WHERE setting_name = 'guilds_move_deadline'; END""",
+    ):
+        conn.execute(statement)
+
+
 def _mover_default_deadline_sql(table: str) -> str:
     """The feed schedule, or the legacy table fallback before the first sync."""
     # An empty stored value means the feed gave no schedule. Only a missing
@@ -2735,6 +2756,7 @@ def initialize_database(db_path: str = DB_PATH) -> bool:
             # shops/guilds drops any indexes created beforehand.
             ensure_location_indexes(conn)
             ensure_mover_learned_at(conn)
+            ensure_mover_schedule_triggers(conn)
             insert_initial_data(conn)                 # THEN populate defaults
             seed_packaged_css_profiles(conn)
             conn.execute(
@@ -8533,13 +8555,6 @@ class RBCCommunityMap(QMainWindow):
 
                 # A missing section says nothing about this dataset. An
                 # explicitly empty mapping still clears its old locations.
-                for table in mover_sections:
-                    next_time = guilds_next if table == "guilds" else shops_next
-                    cursor.execute(
-                        "INSERT INTO settings (setting_name, setting_value) VALUES (?, ?) "
-                        "ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value",
-                        (f"{table}_move_deadline", next_time or ""),
-                    )
                 if "guilds" in mover_sections:
                     cursor.execute("""
                         UPDATE guilds
@@ -8630,6 +8645,16 @@ class RBCCommunityMap(QMainWindow):
                             )
                     if rows:
                         logging.info("Kept %d %s location(s) learned after the snapshot", len(rows), table)
+
+                # Row writes invalidate a default left by an older writer.
+                # Publish this sync's default only after all its row writes.
+                for table in mover_sections:
+                    next_time = guilds_next if table == "guilds" else shops_next
+                    cursor.execute(
+                        "INSERT INTO settings (setting_name, setting_value) VALUES (?, ?) "
+                        "ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value",
+                        (f"{table}_move_deadline", next_time or ""),
+                    )
 
                 # All building locations, including curated POIs, are
                 # server-owned in 0.14.0. Reconcile the complete snapshot.

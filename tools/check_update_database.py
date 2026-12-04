@@ -400,6 +400,7 @@ def shops_remain_available_without_coordinates(root: Path) -> None:
         seed_packaged_css_profiles=lambda _conn: None,
         GUILD_NAMES=(),
         ensure_mover_learned_at=lambda _conn: None,
+        ensure_mover_schedule_triggers=lambda _conn: None,
         expire_moved_locations=lambda _conn, _now: False,
         merge_location_name_variants=lambda _conn: 0,
         utc_now_text=lambda: "2026-01-01 00:00:00",

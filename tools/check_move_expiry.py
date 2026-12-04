@@ -19,7 +19,8 @@ from location_name_helpers import load_location_name_helpers, load_server_timest
 MAIN = main_path()
 TREE = ast.parse(MAIN.read_text(encoding="utf-8"))
 MODULE_FUNCTIONS = {
-    "utc_now_text", "ensure_mover_learned_at", "_mover_default_deadline_sql", "expire_moved_locations", "next_move_time",
+    "utc_now_text", "ensure_mover_learned_at", "ensure_mover_schedule_triggers", "_mover_default_deadline_sql",
+    "expire_moved_locations", "next_move_time",
 }
 MODULE_CONSTANTS = {"MOVER_TABLES", "MOVE_TIME_FORMAT", "MOVE_EXPIRY_RECHECK_MS", "BUILDING_CLASS_MAP", "MAP_DATA_LOCK"}
 
@@ -307,6 +308,56 @@ def check_retained_deadline_does_not_become_the_default() -> None:
         assert _locations(conn, "shops")["Retained Shop"] == ("NA", "NA")
     finally:
         conn.close()
+
+
+def check_legacy_writer_invalidates_default() -> None:
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(BEFORE).replace(tzinfo=tz)
+
+    ns = _namespace(DB_PATH=None, datetime=FrozenDatetime, utc_now_text=lambda: BEFORE)
+    methods = [_class_method("_upsert_mover"), _class_method("update_database_with_json")]
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), ns)
+    upsert = ns["_upsert_mover"].__func__
+    later = "2026-12-02 09:40:00"
+    for table in ("shops", "guilds"):
+        for old_default, legacy_deadline in ((MOVE, later), (later, MOVE), (MOVE, None)):
+            conn = _db()
+            try:
+                conn.execute("UPDATE guilds SET next_update = NULL WHERE Name LIKE 'Peacekeepers Mission%'")
+                ns["ensure_mover_schedule_triggers"](conn)
+                ns["ensure_mover_schedule_triggers"](conn)  # reopening is safe
+                conn.commit()
+                ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+                window = SimpleNamespace(_move_expiry_refresh_owed=False, _map_data_generation=0)
+                ns["update_database_with_json"](window, {
+                    table: {"Feed Place": {"column": "Cobalt", "row": "28th"}},
+                    f"{table}_next_update": old_default,
+                })
+                assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = ?",
+                                    (f"{table}_move_deadline",)).fetchone() == (old_default,)
+                # A legacy refresh resets all non-mission rows, then inserts feed rows.
+                where = " WHERE Name NOT LIKE 'Peacekeepers Mission%'" if table == "guilds" else ""
+                conn.execute(f"UPDATE {table} SET `Column` = 'NA', Row = 'NA', next_update = ?, "
+                             f"last_scraped = ?{where}", (legacy_deadline, BEFORE))
+                assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = ?",
+                                    (f"{table}_move_deadline",)).fetchone() is None
+                # Also cover a legacy insert when there were no rows to reset.
+                conn.execute("INSERT INTO settings VALUES (?, ?)", (f"{table}_move_deadline", old_default))
+                conn.execute(f"INSERT OR REPLACE INTO {table} (Name, `Column`, Row, next_update, last_scraped) "
+                             "VALUES ('Feed Place', 'Cobalt', '28th', ?, ?)", (legacy_deadline, BEFORE))
+                assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = ?",
+                                    (f"{table}_move_deadline",)).fetchone() is None
+                upsert(conn.cursor(), table, "Local Place", "Ivy", "1st")
+                ns["expire_moved_locations"](conn, MOVE)
+                expected = ("NA", "NA") if legacy_deadline == MOVE else ("Ivy", "1st")
+                assert _locations(conn, table)["Local Place"] == expected, (table, legacy_deadline)
+                if legacy_deadline == later:
+                    ns["expire_moved_locations"](conn, later)
+                    assert _locations(conn, table)["Local Place"] == ("NA", "NA")
+            finally:
+                conn.close()
 
 
 def check_timer_and_refresh() -> None:
@@ -672,6 +723,7 @@ def main() -> None:
     check_sync_keeps_newer_learned_locations()
     check_sync_keeps_local_only_deadline()
     check_retained_deadline_does_not_become_the_default()
+    check_legacy_writer_invalidates_default()
     check_timer_and_refresh()
     check_first_pass_with_nothing_to_clear()
     check_sync_takes_write_lock()
