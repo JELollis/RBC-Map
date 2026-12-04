@@ -8481,34 +8481,40 @@ class RBCCommunityMap(QMainWindow):
 
                 # Locations learned in game after this snapshot was scraped are
                 # newer than it; re-apply them after the reset below (AUD-057).
+                # A sighting past its move time is expired before anything is
+                # kept: the reset below rewrites next_update, so restoring one
+                # afterwards would put pre-move coordinates back with a fresh
+                # deadline and the expiry would never clear it (AUD-057).
+                expire_moved_locations(conn, scrape_timestamp)
                 learned_after_snapshot = {}
-                if server_last_updated:
-                    snapshot_clock = _parse_server_timestamp(
-                        server_last_updated, datetime.strptime(scrape_timestamp, "%Y-%m-%d %H:%M:%S")
-                    )
-                    # An untrusted feed timestamp cannot order local sightings.
-                    # Treat the feed as no newer than what this client has
-                    # learned and keep every located sighting, rather than
-                    # discarding them because they predate a value that never
-                    # passed. A trusted timestamp keeps the narrower cutoff.
-                    cutoff = (
-                        snapshot_clock.strftime("%Y-%m-%d %H:%M:%S")
-                        if snapshot_clock is not None else None
-                    )
-                    # Both clocks record whole seconds. Prefer a local sighting
-                    # on a tie so a later observation in that second survives.
-                    for table in mover_sections:
-                        if cutoff is None:
-                            learned_after_snapshot[table] = cursor.execute(
-                                f"SELECT Name, `Column`, Row, learned_at FROM {table} "
-                                "WHERE `Column` <> 'NA' AND Row <> 'NA'"
-                            ).fetchall()
-                        else:
-                            learned_after_snapshot[table] = cursor.execute(
-                                f"SELECT Name, `Column`, Row, learned_at FROM {table} "
-                                "WHERE learned_at >= ? AND `Column` <> 'NA' AND Row <> 'NA'",
-                                (cutoff,),
-                            ).fetchall()
+                snapshot_clock = _parse_server_timestamp(
+                    server_last_updated, datetime.strptime(scrape_timestamp, "%Y-%m-%d %H:%M:%S")
+                )
+                # A missing, blank or untrusted timestamp cannot order local
+                # sightings, but retention still runs: the feed is treated as no
+                # newer than what this client has learned. Only rows this client
+                # actually observed (a learned_at stamp) are kept, so an earlier
+                # feed copy cannot override the coordinates in this feed. A
+                # trusted timestamp keeps the narrower cutoff.
+                cutoff = (
+                    snapshot_clock.strftime("%Y-%m-%d %H:%M:%S")
+                    if snapshot_clock is not None else None
+                )
+                # Both clocks record whole seconds. Prefer a local sighting
+                # on a tie so a later observation in that second survives.
+                for table in mover_sections:
+                    if cutoff is None:
+                        learned_after_snapshot[table] = cursor.execute(
+                            f"SELECT Name, `Column`, Row, learned_at FROM {table} "
+                            "WHERE `Column` <> 'NA' AND Row <> 'NA' "
+                            "AND learned_at IS NOT NULL AND learned_at <> ''"
+                        ).fetchall()
+                    else:
+                        learned_after_snapshot[table] = cursor.execute(
+                            f"SELECT Name, `Column`, Row, learned_at FROM {table} "
+                            "WHERE learned_at >= ? AND `Column` <> 'NA' AND Row <> 'NA'",
+                            (cutoff,),
+                        ).fetchall()
 
                 # A missing section says nothing about this dataset. An
                 # explicitly empty mapping still clears its old locations.
@@ -8621,7 +8627,10 @@ class RBCCommunityMap(QMainWindow):
                     # marker. Persist invalidation in SQLite so it still runs
                     # after a rollback to an older app using the same file.
                     installed_triggers = {
-                        name for (name,) in cursor.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+                        name: (sql or "")
+                        for name, sql in cursor.execute(
+                            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
+                        )
                     }
                     # Literal SQL rather than an interpolated table name (CWE-89).
                     # The trigger clears the stored revision only when a table is
@@ -8666,14 +8675,30 @@ class RBCCommunityMap(QMainWindow):
                                    AND NOT EXISTS (SELECT 1 FROM placesofinterest);
                             END""",
                     }
+                    # A database written by the previous build already holds
+                    # these triggers with the unconditional body, so a name
+                    # check alone would keep the old definition forever.
+                    # Replace any trigger whose stored text is not this one.
+                    revision_trigger_drops = {
+                        "banks": "DROP TRIGGER IF EXISTS invalidate_building_revision_banks",
+                        "taverns": "DROP TRIGGER IF EXISTS invalidate_building_revision_taverns",
+                        "transits": "DROP TRIGGER IF EXISTS invalidate_building_revision_transits",
+                        "userbuildings": "DROP TRIGGER IF EXISTS invalidate_building_revision_userbuildings",
+                        "placesofinterest": "DROP TRIGGER IF EXISTS invalidate_building_revision_placesofinterest",
+                    }
                     for table in building_tables:
-                        if f"invalidate_building_revision_{table}" in installed_triggers:
+                        stored_trigger = installed_triggers.get(
+                            f"invalidate_building_revision_{table}"
+                        )
+                        if stored_trigger is not None and "NOT EXISTS" in stored_trigger:
                             continue
                         # An older writer replacing the tables may already have
                         # run against this file, so drop any revision it left.
                         cursor.execute(
                             "DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
                         )
+                        if stored_trigger is not None:
+                            cursor.execute(revision_trigger_drops[table])
                         cursor.execute(revision_triggers[table])
                     # A partial mover feed may be fetched again at the same
                     # revision. Replacing buildings twice would erase local

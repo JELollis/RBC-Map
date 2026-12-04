@@ -122,6 +122,11 @@ def load_update_method():
     ]
     assert len(map_assignments) == 1, "expected one BUILDING_CLASS_MAP assignment"
     building_map = ast.literal_eval(map_assignments[0].value)
+    expiry = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "expire_moved_locations"
+    ]
+    assert len(expiry) == 1, "expected one expire_moved_locations function"
     namespace = {
         "sqlite3": sqlite3,
         "datetime": datetime,
@@ -136,7 +141,7 @@ def load_update_method():
     }
     load_location_name_helpers(namespace)
     load_server_timestamp_helpers(namespace)
-    exec(compile(ast.Module(body=[methods[0]], type_ignores=[]), str(MAIN), "exec"), namespace)
+    exec(compile(ast.Module(body=[expiry[0], methods[0]], type_ignores=[]), str(MAIN), "exec"), namespace)
     return namespace["update_database_with_json"], namespace
 
 
@@ -624,10 +629,16 @@ def partial_mover_snapshot_preserves_missing_data(root: Path) -> None:
     make_database(db)
     old_timestamp = "2026-01-01 00:00:00 UTC"
     new_timestamp = "2026-01-02 00:00:00 UTC"
+    # A move time in the past is legitimately expired by the sync, so the
+    # fixture keeps its guild current to test only the omitted-section rule.
+    guild_move = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
     with sqlite3.connect(db) as conn:
         conn.execute("INSERT INTO settings VALUES ('locations_last_updated', ?)", (old_timestamp,))
         conn.execute("INSERT INTO shops (Name, `Column`, Row) VALUES ('Known Shop', 'A', '1st')")
-        conn.execute("INSERT INTO guilds (Name, `Column`, Row, next_update) VALUES ('Known Guild', 'B', '2nd', '2026-01-03')")
+        conn.execute(
+            "INSERT INTO guilds (Name, `Column`, Row, next_update) VALUES ('Known Guild', 'B', '2nd', ?)",
+            (guild_move,),
+        )
 
     def assert_saved_state(shop_location, guild_location, timestamp):
         conn = sqlite3.connect(db)
@@ -639,10 +650,10 @@ def partial_mover_snapshot_preserves_missing_data(root: Path) -> None:
             conn.close()
 
     FakeMap(db).update({"buildings": {}, "last_updated": new_timestamp})
-    assert_saved_state(("A", "1st"), ("B", "2nd", "2026-01-03"), old_timestamp)
+    assert_saved_state(("A", "1st"), (("B", "2nd", guild_move)), old_timestamp)
 
     FakeMap(db).update({"shops": {}, "last_updated": new_timestamp})
-    assert_saved_state(("NA", "NA"), ("B", "2nd", "2026-01-03"), old_timestamp)
+    assert_saved_state(("NA", "NA"), (("B", "2nd", guild_move)), old_timestamp)
 
     try:
         FakeMap(db).update({"guilds": {}, "shops": {"Bad entry": []}, "last_updated": new_timestamp})
@@ -650,7 +661,7 @@ def partial_mover_snapshot_preserves_missing_data(root: Path) -> None:
         assert "shops" in str(exc)
     else:
         raise AssertionError("malformed mover entry was accepted")
-    assert_saved_state(("NA", "NA"), ("B", "2nd", "2026-01-03"), old_timestamp)
+    assert_saved_state(("NA", "NA"), (("B", "2nd", guild_move)), old_timestamp)
 
     FakeMap(db).update({"shops": {}, "guilds": {}, "last_updated": new_timestamp})
     assert_saved_state(("NA", "NA"), ("NA", "NA", None), new_timestamp)
@@ -781,6 +792,106 @@ def untrusted_timestamp_keeps_local_sightings(root: Path) -> None:
             "SELECT `Column`, Row FROM shops WHERE Name = 'Known Shop'"
         ).fetchone()
     assert located == ("C", "3rd"), located
+
+def existing_trigger_is_migrated(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    timestamp = "2026-01-02 00:00:00 UTC"
+    snapshot = {
+        "shops": {},
+        "last_updated": timestamp,
+        "buildings": {"bank": {"kind": "bank", "name": "Server Bank", "column": "A", "row": "1st"}},
+    }
+    # The previous build created this trigger with the unconditional body.
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "CREATE TRIGGER invalidate_building_revision_banks AFTER DELETE ON banks "
+            "BEGIN DELETE FROM settings "
+            "WHERE setting_name = 'locations_buildings_last_updated'; END"
+        )
+
+    app.update(snapshot)
+    with sqlite3.connect(db) as conn:
+        definition = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' "
+            "AND name = 'invalidate_building_revision_banks'"
+        ).fetchone()[0]
+        assert "NOT EXISTS" in definition, definition
+        conn.execute("INSERT INTO banks VALUES ('Local Bank', 'B', '2nd')")
+        conn.execute("INSERT INTO banks VALUES ('Duplicate Bank', 'B', '2nd')")
+        conn.execute("DELETE FROM banks WHERE Name = 'Duplicate Bank'")
+
+    app.update({
+        **snapshot,
+        "buildings": {"bank": {"kind": "bank", "name": "Other Bank", "column": "C", "row": "3rd"}},
+    })
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT Name FROM banks ORDER BY Name").fetchall() == [
+            ("Local Bank",), ("Server Bank",),
+        ]
+
+
+def missing_timestamp_still_keeps_local_sightings(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO shops (Name, `Column`, Row, next_update, last_scraped, learned_at) "
+            "VALUES ('Known Shop', 'C', '3rd', NULL, NULL, '2026-01-01 11:00:00')"
+        )
+
+    # No last_updated at all: the feed cannot be proven newer, so the sighting
+    # must survive instead of being cleared by the NA entry.
+    app.update({"shops": {"known": {"display": "Known Shop", "column": "NA", "row": "NA"}}})
+    with sqlite3.connect(db) as conn:
+        located = conn.execute(
+            "SELECT `Column`, Row FROM shops WHERE Name = 'Known Shop'"
+        ).fetchone()
+    assert located == ("C", "3rd"), located
+
+
+def feed_only_row_is_not_restored(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    # No learned_at: this row came from an earlier feed, not an in-game sighting.
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO shops (Name, `Column`, Row) VALUES ('Feed Shop', 'C', '3rd')")
+
+    app.update({
+        "shops": {"feed": {"display": "Feed Shop", "column": "NA", "row": "NA"}},
+        "last_updated": "9999-01-01 00:00:00 UTC",
+    })
+    with sqlite3.connect(db) as conn:
+        located = conn.execute(
+            "SELECT `Column`, Row FROM shops WHERE Name = 'Feed Shop'"
+        ).fetchone()
+    assert located == ("NA", "NA"), located
+
+
+def stale_sighting_is_expired_before_retention(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO shops (Name, `Column`, Row, next_update, last_scraped, learned_at) "
+            "VALUES ('Stale Shop', 'C', '3rd', '2026-01-01 00:00:00', NULL, '2025-12-31 00:00:00')"
+        )
+
+    # The move time has passed, so the pre-move coordinates are stale even
+    # though the row carries a learned_at stamp.
+    app.update({
+        "shops": {"stale": {"display": "Stale Shop", "column": "NA", "row": "NA"}},
+        "last_updated": "9999-01-01 00:00:00 UTC",
+    })
+    with sqlite3.connect(db) as conn:
+        located = conn.execute(
+            "SELECT `Column`, Row FROM shops WHERE Name = 'Stale Shop'"
+        ).fetchone()
+    assert located == ("NA", "NA"), located
 
 def corrected_building_revision_recovers_from_future_timestamp(root: Path) -> None:
     db = root / "map.db"
@@ -978,6 +1089,10 @@ for case in (
     rollback_writer_invalidates_buildings_revision,
     single_row_delete_keeps_buildings_revision,
     untrusted_timestamp_keeps_local_sightings,
+    existing_trigger_is_migrated,
+    missing_timestamp_still_keeps_local_sightings,
+    feed_only_row_is_not_restored,
+    stale_sighting_is_expired_before_retention,
     corrected_building_revision_recovers_from_future_timestamp,
     replayed_future_snapshot_keeps_local_discoveries,
     untrusted_revision_never_becomes_a_watermark,

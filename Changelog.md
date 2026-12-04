@@ -1266,3 +1266,11 @@ were never released separately; their changes ship here as 1.0.5.
   written by an older build.
 - The Damage Calculator's shop list no longer fails when an item row has no
   shop name.
+- A refresh now expires shop and guild sightings whose move time has passed
+  before it restores locations learned in game, so pre-move coordinates are
+  not restored with a fresh deadline. Locations from an earlier feed copy are
+  no longer treated as in-game sightings when the server timestamp cannot be
+  trusted.
+- A database created by the previous build replaces its building-revision
+  triggers on the next update, so existing installs get the same protection
+  as a fresh one.

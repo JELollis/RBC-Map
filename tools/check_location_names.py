@@ -200,6 +200,10 @@ def check_learning(ns: dict) -> None:
                                           "MAP_DATA_LOCK": __import__("threading").Lock(), "DB_PATH": None,
                                           "BUILDING_CLASS_MAP": ns["BUILDING_CLASS_MAP"]})
     load_server_timestamp_helpers(sync_ns)
+    expiry_nodes = [node for node in TREE.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "expire_moved_locations"]
+    assert len(expiry_nodes) == 1, "expected one expire_moved_locations function"
+    exec(compile(ast.Module(body=expiry_nodes, type_ignores=[]), str(MAIN), "exec"), sync_ns)
     exec(compile(ast.Module(body=[_class_method("RBCCommunityMap", "update_database_with_json")],
                             type_ignores=[]), str(MAIN), "exec"), sync_ns)
     feed_db = _cleanup_db()

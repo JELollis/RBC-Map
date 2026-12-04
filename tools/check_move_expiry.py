@@ -135,6 +135,16 @@ def check_sightings_are_stamped() -> None:
 
 def check_sync_keeps_newer_learned_locations() -> None:
     ns = _namespace(DB_PATH=None)
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            # The sync expires rows against its own clock; this fixture is
+            # built for 03:50, before the 03:40 move time is reached.
+            moment = datetime(2026, 12, 2, 3, 50, 0, tzinfo=timezone.utc)
+            return moment.astimezone(tz) if tz else moment.replace(tzinfo=None)
+
+    ns["datetime"] = _FrozenDatetime
     conn = _db()
     ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
     exec(compile(ast.Module(body=[_class_method("update_database_with_json")], type_ignores=[]), str(MAIN), "exec"), ns)
