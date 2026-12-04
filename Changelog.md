@@ -1257,3 +1257,12 @@ were never released separately; their changes ship here as 1.0.5.
   CHM keeps its links. A new `tools/check_help_bundle.py` check now runs in
   CI and verifies the help sources, the `.hhp`/`.hhc` topic lists and the
   four exported files.
+- An untrusted, future-dated server timestamp is no longer used as the cutoff
+  for keeping locations learned in game, so those sightings survive the
+  refresh instead of being cleared by it.
+- Merging duplicate sightings no longer clears the stored building revision,
+  so a refresh at the same revision keeps the buildings learned in game. A
+  snapshot that replaces the building tables still clears it, including one
+  written by an older build.
+- The Damage Calculator's shop list no longer fails when an item row has no
+  shop name.

@@ -705,14 +705,82 @@ def rollback_writer_invalidates_buildings_revision(root: Path) -> None:
     # The older writer replaces the tables and updates the shared timestamp
     # without knowing about the separate buildings revision.
     with sqlite3.connect(db) as conn:
-        for table in BUILDING_TABLES:
-            conn.execute(f"DELETE FROM {table}")
+        for statement in (
+            "DELETE FROM banks",
+            "DELETE FROM taverns",
+            "DELETE FROM transits",
+            "DELETE FROM userbuildings",
+            "DELETE FROM placesofinterest",
+        ):
+            conn.execute(statement)
         conn.execute("INSERT INTO banks VALUES ('Rollback Bank', 'B', '2nd')")
         conn.execute("INSERT INTO settings VALUES ('locations_last_updated', '2026-01-01 00:00:00 UTC')")
 
     app.update(snapshot)
     assert_building_snapshot(db, ("Current Bank", "A", "1st"))
 
+
+def single_row_delete_keeps_buildings_revision(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    timestamp = "2026-01-02 00:00:00 UTC"
+    snapshot = {
+        "shops": {},
+        "last_updated": timestamp,
+        "buildings": {"bank": {"kind": "bank", "name": "Server Bank", "column": "A", "row": "1st"}},
+    }
+    app.update(snapshot)
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO banks VALUES ('Local Bank', 'B', '2nd')")
+
+    # Merging duplicate sightings deletes single rows outside the snapshot
+    # replacement. That alone must not invalidate the stored revision, or the
+    # next same-revision refresh would replace the tables and drop the bank
+    # learned in game since the first apply.
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO banks VALUES ('Duplicate Bank', 'B', '2nd')")
+        conn.execute("DELETE FROM banks WHERE Name = 'Duplicate Bank'")
+
+    app.update({
+        **snapshot,
+        "buildings": {"bank": {"kind": "bank", "name": "Other Bank", "column": "C", "row": "3rd"}},
+    })
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT Name FROM banks ORDER BY Name").fetchall() == [
+            ("Local Bank",), ("Server Bank",),
+        ]
+        assert dict(conn.execute("SELECT * FROM settings"))["locations_buildings_last_updated"] == timestamp
+
+    # Emptying a table is what a replacement, or an older writer, does, so it
+    # must still invalidate the revision and let the next apply through.
+    with sqlite3.connect(db) as conn:
+        conn.execute("DELETE FROM banks")
+    app.update(snapshot)
+    assert_building_snapshot(db, ("Server Bank", "A", "1st"))
+
+def untrusted_timestamp_keeps_local_sightings(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO shops (Name, `Column`, Row, next_update, last_scraped, learned_at) "
+            "VALUES ('Known Shop', 'C', '3rd', NULL, NULL, '2026-01-01 11:00:00')"
+        )
+
+    # The feed's timestamp cannot order the snapshot, so an in-game sighting
+    # must survive it instead of being cleared as older than a value that
+    # never passed.
+    app.update({
+        "shops": {"known": {"display": "Known Shop", "column": "NA", "row": "NA"}},
+        "last_updated": "9999-01-01 00:00:00 UTC",
+    })
+    with sqlite3.connect(db) as conn:
+        located = conn.execute(
+            "SELECT `Column`, Row FROM shops WHERE Name = 'Known Shop'"
+        ).fetchone()
+    assert located == ("C", "3rd"), located
 
 def corrected_building_revision_recovers_from_future_timestamp(root: Path) -> None:
     db = root / "map.db"
@@ -908,6 +976,8 @@ for case in (
     partial_mover_snapshot_preserves_missing_data,
     repeated_partial_snapshot_preserves_new_buildings,
     rollback_writer_invalidates_buildings_revision,
+    single_row_delete_keeps_buildings_revision,
+    untrusted_timestamp_keeps_local_sightings,
     corrected_building_revision_recovers_from_future_timestamp,
     replayed_future_snapshot_keeps_local_discoveries,
     untrusted_revision_never_becomes_a_watermark,

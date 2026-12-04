@@ -8483,15 +8483,32 @@ class RBCCommunityMap(QMainWindow):
                 # newer than it; re-apply them after the reset below (AUD-057).
                 learned_after_snapshot = {}
                 if server_last_updated:
-                    cutoff = str(server_last_updated)[:19]
+                    snapshot_clock = _parse_server_timestamp(
+                        server_last_updated, datetime.strptime(scrape_timestamp, "%Y-%m-%d %H:%M:%S")
+                    )
+                    # An untrusted feed timestamp cannot order local sightings.
+                    # Treat the feed as no newer than what this client has
+                    # learned and keep every located sighting, rather than
+                    # discarding them because they predate a value that never
+                    # passed. A trusted timestamp keeps the narrower cutoff.
+                    cutoff = (
+                        snapshot_clock.strftime("%Y-%m-%d %H:%M:%S")
+                        if snapshot_clock is not None else None
+                    )
                     # Both clocks record whole seconds. Prefer a local sighting
                     # on a tie so a later observation in that second survives.
                     for table in mover_sections:
-                        learned_after_snapshot[table] = cursor.execute(
-                            f"SELECT Name, `Column`, Row, learned_at FROM {table} "
-                            "WHERE learned_at >= ? AND `Column` <> 'NA' AND Row <> 'NA'",
-                            (cutoff,),
-                        ).fetchall()
+                        if cutoff is None:
+                            learned_after_snapshot[table] = cursor.execute(
+                                f"SELECT Name, `Column`, Row, learned_at FROM {table} "
+                                "WHERE `Column` <> 'NA' AND Row <> 'NA'"
+                            ).fetchall()
+                        else:
+                            learned_after_snapshot[table] = cursor.execute(
+                                f"SELECT Name, `Column`, Row, learned_at FROM {table} "
+                                "WHERE learned_at >= ? AND `Column` <> 'NA' AND Row <> 'NA'",
+                                (cutoff,),
+                            ).fetchall()
 
                 # A missing section says nothing about this dataset. An
                 # explicitly empty mapping still clears its old locations.
@@ -8606,18 +8623,58 @@ class RBCCommunityMap(QMainWindow):
                     installed_triggers = {
                         name for (name,) in cursor.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")
                     }
+                    # Literal SQL rather than an interpolated table name (CWE-89).
+                    # The trigger clears the stored revision only when a table is
+                    # emptied: merging duplicate sightings deletes single rows
+                    # outside this snapshot path, and that alone must not
+                    # invalidate the revision the next same-revision refresh
+                    # compares against.
+                    revision_triggers = {
+                        "banks": """CREATE TRIGGER invalidate_building_revision_banks
+                            AFTER DELETE ON banks
+                            BEGIN
+                                DELETE FROM settings
+                                 WHERE setting_name = 'locations_buildings_last_updated'
+                                   AND NOT EXISTS (SELECT 1 FROM banks);
+                            END""",
+                        "taverns": """CREATE TRIGGER invalidate_building_revision_taverns
+                            AFTER DELETE ON taverns
+                            BEGIN
+                                DELETE FROM settings
+                                 WHERE setting_name = 'locations_buildings_last_updated'
+                                   AND NOT EXISTS (SELECT 1 FROM taverns);
+                            END""",
+                        "transits": """CREATE TRIGGER invalidate_building_revision_transits
+                            AFTER DELETE ON transits
+                            BEGIN
+                                DELETE FROM settings
+                                 WHERE setting_name = 'locations_buildings_last_updated'
+                                   AND NOT EXISTS (SELECT 1 FROM transits);
+                            END""",
+                        "userbuildings": """CREATE TRIGGER invalidate_building_revision_userbuildings
+                            AFTER DELETE ON userbuildings
+                            BEGIN
+                                DELETE FROM settings
+                                 WHERE setting_name = 'locations_buildings_last_updated'
+                                   AND NOT EXISTS (SELECT 1 FROM userbuildings);
+                            END""",
+                        "placesofinterest": """CREATE TRIGGER invalidate_building_revision_placesofinterest
+                            AFTER DELETE ON placesofinterest
+                            BEGIN
+                                DELETE FROM settings
+                                 WHERE setting_name = 'locations_buildings_last_updated'
+                                   AND NOT EXISTS (SELECT 1 FROM placesofinterest);
+                            END""",
+                    }
                     for table in building_tables:
-                        trigger = f"invalidate_building_revision_{table}"
-                        if trigger not in installed_triggers:
-                            cursor.execute(
-                                "DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
-                            )
-                            cursor.execute(f"""
-                                CREATE TRIGGER {trigger} AFTER DELETE ON {table}
-                                BEGIN
-                                    DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated';
-                                END
-                            """)
+                        if f"invalidate_building_revision_{table}" in installed_triggers:
+                            continue
+                        # An older writer replacing the tables may already have
+                        # run against this file, so drop any revision it left.
+                        cursor.execute(
+                            "DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
+                        )
+                        cursor.execute(revision_triggers[table])
                     # A partial mover feed may be fetched again at the same
                     # revision. Replacing buildings twice would erase local
                     # discoveries learned after the first replacement.
@@ -11003,7 +11060,8 @@ class ShoppingListTool(QDialog):
             return
         try:
             self.sqlite_cursor.execute(
-                "SELECT DISTINCT shop_name FROM shop_items"
+                "SELECT DISTINCT shop_name FROM shop_items "
+                "WHERE shop_name IS NOT NULL AND TRIM(shop_name) <> ''"
             )
             shops = sorted((row[0] for row in self.sqlite_cursor.fetchall()), key=str.casefold)
             self.shop_combobox.addItems(shops)
