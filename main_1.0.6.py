@@ -3460,10 +3460,13 @@ def _fetch_locations_json(timeout: int) -> dict:
     except ValueError as exc:
         raise ValueError("Invalid JSON received from locations endpoint") from exc
     if isinstance(data, dict):
-        data.pop(SERVER_NOW_KEY, None)  # only ever set from the response header
+        # Only ever set from the response header, never from the feed.
+        data.pop(SERVER_NOW_KEY, None)
+        data.pop(LOCAL_AT_SERVER_NOW_KEY, None)
         server_now = _response_server_now(json_response)
         if server_now is not None:
             data[SERVER_NOW_KEY] = server_now.strftime(SERVER_NOW_FORMAT)
+            data[LOCAL_AT_SERVER_NOW_KEY] = datetime.now(timezone.utc).strftime(SERVER_NOW_FORMAT)
     return data
 
 
@@ -3474,6 +3477,9 @@ SERVER_TIMESTAMP_SKEW = timedelta(minutes=5)
 # Snapshot key holding the server's UTC time from the response's Date header.
 # The bot's feed never sets it; _fetch_locations_json drops any it does send.
 SERVER_NOW_KEY = "_server_now"
+# This machine's UTC time when that header was read, so a local timestamp
+# (e.g. a sighting's learned_at) can be compared with server time.
+LOCAL_AT_SERVER_NOW_KEY = "_local_at_server_now"
 SERVER_NOW_FORMAT = "%Y-%m-%d %H:%M:%S"
 # Prefix for a building replay marker whose timestamp was untrusted when
 # applied; the prefix keeps it from ever parsing as a revision.
@@ -3522,15 +3528,24 @@ def _response_server_now(response) -> datetime | None:
     return parsed.astimezone(timezone.utc).replace(tzinfo=None)
 
 
-def _snapshot_server_now(data) -> datetime | None:
+def _snapshot_server_now(data, key: str = SERVER_NOW_KEY) -> datetime | None:
     """The server time recorded on a fetched snapshot, or None."""
-    value = data.get(SERVER_NOW_KEY) if isinstance(data, dict) else None
+    value = data.get(key) if isinstance(data, dict) else None
     if not isinstance(value, str):
         return None
     try:
         return datetime.strptime(value, SERVER_NOW_FORMAT)
     except ValueError:
         return None
+
+
+def _snapshot_clock_offset(data) -> timedelta:
+    """How far the server's clock is ahead of this machine's (zero if unknown)."""
+    server_now = _snapshot_server_now(data)
+    local_now = _snapshot_server_now(data, LOCAL_AT_SERVER_NOW_KEY)
+    if server_now is None or local_now is None:
+        return timedelta(0)
+    return server_now - local_now
 
 
 def _timestamp_advanced(latest_ts, baseline_ts, now: datetime | None = None) -> bool:
@@ -8805,12 +8820,14 @@ class RBCCommunityMap(QMainWindow):
                         "('locations_last_updated', 'locations_guilds_revision', 'locations_shops_revision')"
                     ).fetchall()
                 }
-                # A per-table revision was checked against the clock when it
-                # was written, so it is not re-checked here: a local clock that
-                # later jumps back must not make it look unusable and drop the
-                # fence. (The shared watermark may come from an older build that
-                # stored a future value, so it keeps the skew check.)
-                trusted_now = datetime.max - SERVER_TIMESTAMP_SKEW
+                # A per-table revision was checked when it was written. With
+                # the server's time it is re-checked, so a revision that is
+                # really in the future (a bad bot clock) stops fencing once the
+                # server says so. Against only this PC's clock it is not: a
+                # clock that later jumps back must not drop the fence. (The
+                # shared watermark may come from an older build that stored a
+                # future value, so it is always checked.)
+                trusted_now = reference_now or (datetime.max - SERVER_TIMESTAMP_SKEW)
                 for table in list(mover_sections):
                     applied = [
                         parsed for parsed in (
@@ -8844,7 +8861,7 @@ class RBCCommunityMap(QMainWindow):
                 expire_moved_locations(conn, scrape_timestamp)
                 learned_after_snapshot = {}
                 snapshot_clock = _parse_server_timestamp(
-                    server_last_updated, datetime.strptime(scrape_timestamp, "%Y-%m-%d %H:%M:%S")
+                    server_last_updated, _snapshot_server_now(data)
                 )
                 # A missing, blank or untrusted timestamp cannot order local
                 # sightings, but retention still runs: the feed is treated as no
@@ -8853,7 +8870,7 @@ class RBCCommunityMap(QMainWindow):
                 # feed copy cannot override the coordinates in this feed. A
                 # trusted timestamp keeps the narrower cutoff.
                 cutoff = (
-                    snapshot_clock.strftime("%Y-%m-%d %H:%M:%S")
+                    (snapshot_clock - _snapshot_clock_offset(data)).strftime(SERVER_NOW_FORMAT)
                     if snapshot_clock is not None else None
                 )
                 # Both clocks record whole seconds. Prefer a local sighting
