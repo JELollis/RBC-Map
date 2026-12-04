@@ -848,6 +848,91 @@ def trigger_upgrade_keeps_the_applied_revision(root: Path) -> None:
     assert names == [("Applied Bank",), ("Existing banks",), ("Local Bank",)], names
     assert "NOT EXISTS" in definition, definition
 
+def interrupted_trigger_upgrade_preserves_revision(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    timestamp = "2026-01-02 00:00:00 UTC"
+    with sqlite3.connect(db) as conn:
+        for table in BUILDING_TABLES:
+            conn.execute(f"CREATE TRIGGER invalidate_building_revision_{table} AFTER DELETE ON {table} "
+                         "BEGIN DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'; END")
+        conn.execute("INSERT INTO settings VALUES ('locations_buildings_last_updated', ?)", (timestamp,))
+        conn.execute("INSERT INTO banks VALUES ('Local Bank', 'B', '2nd')")
+
+    # Kill the writer exactly when SQLite is about to recreate the first
+    # dropped trigger. Reopening the file exercises journal recovery.
+    probe = r"""
+import ast, os, sqlite3, sys
+source, db = sys.argv[1:]
+tree = ast.parse(open(source, encoding="utf-8").read())
+node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "ensure_building_revision_triggers")
+ns = {"sqlite3": sqlite3}
+exec(compile(ast.Module(body=[node], type_ignores=[]), source, "exec"), ns)
+conn = sqlite3.connect(db)
+def interrupt(action, arg1, arg2, dbname, source):
+    if action == sqlite3.SQLITE_CREATE_TRIGGER:
+        os._exit(73)
+    return sqlite3.SQLITE_OK
+conn.set_authorizer(interrupt)
+ns["ensure_building_revision_triggers"](conn)
+os._exit(74)
+"""
+    result = subprocess.run([sys.executable, "-c", probe, str(MAIN), str(db)], capture_output=True, text=True)
+    assert result.returncode == 73, (result.returncode, result.stderr)
+    with sqlite3.connect(db) as conn:
+        trigger = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'trigger' "
+                               "AND name = 'invalidate_building_revision_banks'").fetchone()
+        assert trigger and "NOT EXISTS" not in trigger[0], trigger
+        assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = 'locations_buildings_last_updated'").fetchone() == (timestamp,)
+
+    # Retry the upgrade through a normal sync with the same revision.
+    FakeMap(db).update({
+        "last_updated": timestamp,
+        "buildings": {"bank": {"kind": "bank", "name": "Server Bank", "column": "A", "row": "1st"}},
+    })
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT Name FROM banks WHERE Name = 'Local Bank'").fetchone() == ("Local Bank",)
+        assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = 'locations_buildings_last_updated'").fetchone() == (timestamp,)
+
+
+def trigger_upgrade_respects_outer_transaction(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    _, ns = load_update_method()
+    migrate = ns["ensure_building_revision_triggers"]
+    with sqlite3.connect(db) as conn:
+        for table in BUILDING_TABLES:
+            conn.execute(f"CREATE TRIGGER invalidate_building_revision_{table} AFTER DELETE ON {table} "
+                         "BEGIN DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'; END")
+        conn.execute("INSERT INTO settings VALUES ('locations_buildings_last_updated', 'known')")
+    with sqlite3.connect(db) as conn:
+        conn.execute("BEGIN")
+        conn.execute("INSERT INTO settings VALUES ('outer_write', 'pending')")
+        conn.set_authorizer(lambda action, *_: sqlite3.SQLITE_DENY
+                            if action == sqlite3.SQLITE_CREATE_TRIGGER else sqlite3.SQLITE_OK)
+        try:
+            migrate(conn)
+            raise AssertionError("trigger creation should have been denied")
+        except sqlite3.DatabaseError:
+            pass
+        finally:
+            conn.set_authorizer(None)
+        assert conn.in_transaction
+        assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = 'outer_write'").fetchone() == ("pending",)
+        assert "NOT EXISTS" not in conn.execute("SELECT sql FROM sqlite_master WHERE name = 'invalidate_building_revision_banks'").fetchone()[0]
+        conn.rollback()
+    with sqlite3.connect(db) as conn:
+        conn.execute("BEGIN")
+        conn.execute("INSERT INTO settings VALUES ('outer_write', 'pending')")
+        migrate(conn)
+        assert conn.in_transaction
+        assert "NOT EXISTS" in conn.execute("SELECT sql FROM sqlite_master WHERE name = 'invalidate_building_revision_banks'").fetchone()[0]
+        conn.rollback()
+        assert conn.execute("SELECT 1 FROM settings WHERE setting_name = 'outer_write'").fetchone() is None
+        assert "NOT EXISTS" not in conn.execute("SELECT sql FROM sqlite_master WHERE name = 'invalidate_building_revision_banks'").fetchone()[0]
+        assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = 'locations_buildings_last_updated'").fetchone() == ("known",)
+
+
 def existing_trigger_is_migrated(root: Path) -> None:
     db = root / "map.db"
     make_database(db)
@@ -1199,6 +1284,8 @@ for case in (
     untrusted_timestamp_keeps_local_sightings,
     existing_trigger_is_migrated,
     trigger_upgrade_keeps_the_applied_revision,
+    interrupted_trigger_upgrade_preserves_revision,
+    trigger_upgrade_respects_outer_transaction,
     missing_timestamp_still_keeps_local_sightings,
     untrusted_timestamp_keeps_the_known_deadline,
     untrusted_snapshot_does_not_replace_the_known_deadline,

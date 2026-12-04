@@ -2743,12 +2743,6 @@ def ensure_building_revision_triggers(conn: sqlite3.Connection) -> None:
     # Older versions replace these tables without updating the
     # marker. Persist invalidation in SQLite so it still runs
     # after a rollback to an older app using the same file.
-    installed_triggers = {
-        name: (sql or "")
-        for name, sql in cursor.execute(
-            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
-        )
-    }
     # Literal SQL rather than an interpolated table name (CWE-89).
     # The trigger clears the stored revision only when a table is
     # emptied: merging duplicate sightings deletes single rows
@@ -2803,27 +2797,42 @@ def ensure_building_revision_triggers(conn: sqlite3.Connection) -> None:
         "userbuildings": "DROP TRIGGER IF EXISTS invalidate_building_revision_userbuildings",
         "placesofinterest": "DROP TRIGGER IF EXISTS invalidate_building_revision_placesofinterest",
     }
-    for table in building_tables:
-        stored_trigger = installed_triggers.get(
-            f"invalidate_building_revision_{table}"
-        )
-        if stored_trigger is not None and "NOT EXISTS" in stored_trigger:
-            continue
-        if stored_trigger is None:
-            # No trigger at all: a build older than this one may
-            # have replaced these tables without clearing the
-            # revision, so the stored value cannot be trusted.
-            cursor.execute(
-                "DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
+    # DDL alone does not start a transaction in sqlite3. A savepoint makes
+    # trigger replacement atomic at startup and nests inside a running sync.
+    conn.execute("SAVEPOINT building_revision_triggers")
+    try:
+        installed_triggers = {
+            name: (sql or "")
+            for name, sql in cursor.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
             )
-        else:
-            # Only the definition is outdated. The stored
-            # revision still describes the rows in the table, so
-            # keep it: clearing it here would let a
-            # same-revision feed replace the tables and drop
-            # discoveries the snapshot does not contain.
-            cursor.execute(revision_trigger_drops[table])
-        cursor.execute(revision_triggers[table])
+        }
+        for table in building_tables:
+            stored_trigger = installed_triggers.get(
+                f"invalidate_building_revision_{table}"
+            )
+            if stored_trigger is not None and "NOT EXISTS" in stored_trigger:
+                continue
+            if stored_trigger is None:
+                # No trigger at all: a build older than this one may
+                # have replaced these tables without clearing the
+                # revision, so the stored value cannot be trusted.
+                cursor.execute(
+                    "DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
+                )
+            else:
+                # Only the definition is outdated. The stored
+                # revision still describes the rows in the table, so
+                # keep it: clearing it here would let a
+                # same-revision feed replace the tables and drop
+                # discoveries the snapshot does not contain.
+                cursor.execute(revision_trigger_drops[table])
+            cursor.execute(revision_triggers[table])
+    except BaseException:
+        conn.execute("ROLLBACK TO SAVEPOINT building_revision_triggers")
+        conn.execute("RELEASE SAVEPOINT building_revision_triggers")
+        raise
+    conn.execute("RELEASE SAVEPOINT building_revision_triggers")
 
 
 def initialize_database(db_path: str = DB_PATH) -> bool:
