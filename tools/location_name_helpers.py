@@ -43,7 +43,7 @@ def load_location_name_helpers(namespace: dict | None = None) -> dict:
     return namespace
 
 
-SERVER_TIMESTAMP_HELPERS = ("SERVER_TIMESTAMP_SKEW", "_SERVER_TIMESTAMP_SHAPE", "_parse_server_timestamp", "_timestamp_advanced")
+SERVER_TIMESTAMP_HELPERS = ("SERVER_TIMESTAMP_SKEW", "UNTRUSTED_REVISION_PREFIX", "_SERVER_TIMESTAMP_SHAPE", "_parse_server_timestamp", "_timestamp_advanced")
 
 
 def load_server_timestamp_helpers(namespace: dict | None = None) -> dict:

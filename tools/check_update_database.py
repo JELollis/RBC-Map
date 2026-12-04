@@ -329,13 +329,25 @@ def make_database(path: Path) -> None:
         conn.close()
 
 
+def frozen_datetime(moment: datetime):
+    """A datetime class whose now() returns ``moment`` (UTC)."""
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return moment.replace(tzinfo=timezone.utc).astimezone(tz) if tz else moment
+    return FrozenDatetime
+
+
 class FakeMap:
     def __init__(self, db_path: Path):
         self.db_path = db_path
+        self.clock = None
 
     def update(self, data):
         method, namespace = load_update_method()
         namespace["DB_PATH"] = self.db_path
+        if self.clock is not None:
+            namespace["datetime"] = frozen_datetime(self.clock)
         method(self, data)
 
     def _upsert_building(self, cursor, kind, name, column, row):
@@ -721,7 +733,7 @@ def corrected_building_revision_recovers_from_future_timestamp(root: Path) -> No
         # Kept only as a replay marker; it never parses as a revision.
         assert conn.execute(
             "SELECT setting_value FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
-        ).fetchone() == (future,)
+        ).fetchone() == ("untrusted:" + future,)
         assert conn.execute(
             "SELECT * FROM settings WHERE setting_name = 'locations_last_updated'"
         ).fetchone() is None
@@ -749,6 +761,28 @@ def replayed_future_snapshot_keeps_local_discoveries(root: Path) -> None:
     with sqlite3.connect(db) as conn:
         banks = sorted(conn.execute("SELECT Name FROM banks").fetchall())
     assert banks == [("Local Bank",), ("Server Bank",)], banks
+
+
+def untrusted_revision_never_becomes_a_watermark(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+
+    def apply_bank(name, revision):
+        app.update({
+            "shops": {},
+            "last_updated": revision,
+            "buildings": {"bank": {"kind": "bank", "name": name, "column": "A", "row": "1st"}},
+        })
+
+    # At 12:00 a snapshot dated 12:20 is beyond the skew allowance.
+    app.clock = datetime(2026, 1, 1, 12, 0, 0)
+    apply_bank("Future Bank", "2026-01-01 12:20:00 UTC")
+    # At 12:16 the stored 12:20 would be inside the allowance; a corrected
+    # snapshot dated 12:16 must still replace it.
+    app.clock = datetime(2026, 1, 1, 12, 16, 0)
+    apply_bank("Corrected Bank", "2026-01-01 12:16:00 UTC")
+    assert_building_snapshot(db, ("Corrected Bank", "A", "1st"))
 
 
 def invalid_shared_timestamp_is_not_stored(root: Path) -> None:
@@ -876,6 +910,7 @@ for case in (
     rollback_writer_invalidates_buildings_revision,
     corrected_building_revision_recovers_from_future_timestamp,
     replayed_future_snapshot_keeps_local_discoveries,
+    untrusted_revision_never_becomes_a_watermark,
     invalid_shared_timestamp_is_not_stored,
     timestamp_advanced_ignores_invalid_baseline,
     startup_close_waits_for_worker,

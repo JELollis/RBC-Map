@@ -3305,6 +3305,9 @@ def _fetch_locations_json(timeout: int) -> dict:
 # How far ahead of this machine's clock a server timestamp may be and still
 # count as valid, so ordinary clock skew doesn't reject a fresh snapshot.
 SERVER_TIMESTAMP_SKEW = timedelta(minutes=5)
+# Prefix for a building replay marker whose timestamp was untrusted when
+# applied; the prefix keeps it from ever parsing as a revision.
+UNTRUSTED_REVISION_PREFIX = "untrusted:"
 _SERVER_TIMESTAMP_SHAPE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC", re.ASCII)
 
 
@@ -8597,10 +8600,14 @@ class RBCCommunityMap(QMainWindow):
                     # The exact revision already applied is a replay, even when
                     # its timestamp is untrusted (e.g. ahead of this clock), so
                     # it must not erase discoveries made since that apply.
-                    replayed = (
-                        isinstance(server_last_updated, str) and bool(server_last_updated)
-                        and stored_revision is not None and stored_revision[0] == server_last_updated
+                    # An untrusted value is stored with a prefix so it can mark
+                    # a replay but never becomes an ordering revision later,
+                    # even once the clock catches up with it.
+                    replay_markers = (
+                        {server_last_updated, UNTRUSTED_REVISION_PREFIX + server_last_updated}
+                        if isinstance(server_last_updated, str) and server_last_updated else set()
                     )
+                    replayed = stored_revision is not None and stored_revision[0] in replay_markers
                     if not replayed and (
                         building_revision is None or last_building_revision is None
                         or building_revision > last_building_revision
@@ -8609,17 +8616,19 @@ class RBCCommunityMap(QMainWindow):
                             cursor.execute(f"DELETE FROM {table}")
                         for kind, name, col, row in valid_buildings:
                             self._upsert_building(cursor, kind, name, col, row)
-                        # Record the raw value as the replay marker. An
-                        # untrusted value never parses as a revision, so it
-                        # can't block a different, corrected snapshot.
-                        if isinstance(server_last_updated, str) and server_last_updated:
+                        # Record the revision only if it was valid when
+                        # applied; otherwise record a prefixed replay marker
+                        # that can't block a different, corrected snapshot.
+                        if replay_markers:
+                            marker = (server_last_updated if building_revision is not None
+                                      else UNTRUSTED_REVISION_PREFIX + server_last_updated)
                             cursor.execute(
                                 """
                                 INSERT INTO settings (setting_name, setting_value)
                                 VALUES ('locations_buildings_last_updated', ?)
                                 ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
                                 """,
-                                (server_last_updated,),
+                                (marker,),
                             )
                 elif server_buildings is not None:
                     logging.warning(
