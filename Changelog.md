@@ -1237,6 +1237,7 @@ were never released separately; their changes ship here as 1.0.5.
   own instead of discarding the whole merge.
 - Closing the app during its startup data refresh now waits for the worker to stop before exiting.
 - Partial refreshes preserve shop or guild data the server omitted. The shared freshness timestamp advances only when both datasets are present.
+- A malformed or future server timestamp is no longer stored as the freshness timestamp, and one stored by an earlier build no longer stops a corrected update from downloading.
 - The PDF, Word and EPUB help no longer contain dead links. Splitting the
   guide into one topic per section had turned 35 cross-section references into
   links to a page that is never generated, so they did nothing when clicked;

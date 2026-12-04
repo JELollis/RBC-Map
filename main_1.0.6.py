@@ -3302,21 +3302,49 @@ def _fetch_locations_json(timeout: int) -> dict:
         raise ValueError("Invalid JSON received from locations endpoint") from exc
 
 
+# How far ahead of this machine's clock a server timestamp may be and still
+# count as valid, so ordinary clock skew doesn't reject a fresh snapshot.
+SERVER_TIMESTAMP_SKEW = timedelta(minutes=5)
+
+
+def _parse_server_timestamp(value, now: datetime | None = None) -> datetime | None:
+    """Parse the bot's ``last_updated`` value, or return ``None`` if unusable.
+
+    The bot writes ``"%Y-%m-%d %H:%M:%S UTC"``. Anything else, and any value
+    further in the future than ``SERVER_TIMESTAMP_SKEW``, is rejected so a bad
+    server clock can't be stored as a watermark that blocks later snapshots.
+    """
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.strptime(value, "%Y-%m-%d %H:%M:%S UTC")
+    except ValueError:
+        return None
+    if now is None:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+    if parsed > now + SERVER_TIMESTAMP_SKEW:
+        return None
+    return parsed
+
+
 def _timestamp_advanced(latest_ts, baseline_ts) -> bool:
     """True only if ``latest_ts`` is present and strictly newer than baseline.
 
-    The bot writes ``last_updated`` as a fixed-width ``"%Y-%m-%d %H:%M:%S UTC"``
-    string, which sorts chronologically, so a lexicographic compare is a time
-    compare. A missing/blank ``latest_ts`` is never treated as fresh, and an
+    A missing/blank ``latest_ts`` is never treated as fresh, and an
     equal-or-older timestamp (e.g. a stale cached generation) does not count as
-    progress — only a genuinely newer value does. If there is no baseline (no
-    prior timestamp to advance past), any present timestamp counts.
+    progress — only a genuinely newer value does. If there is no usable
+    baseline (none stored, or an invalid/future value stored by an older
+    build), any present timestamp counts, so a bad stored value can't suppress
+    a corrected snapshot. A present but invalid ``latest_ts`` can't prove the
+    data is unchanged, so it counts as advanced too.
     """
     if not latest_ts:
         return False
-    if not baseline_ts:
+    latest = _parse_server_timestamp(latest_ts)
+    baseline = _parse_server_timestamp(baseline_ts)
+    if latest is None or baseline is None:
         return True
-    return latest_ts > baseline_ts
+    return latest > baseline
 
 
 def _fetch_location_update_v2(
@@ -8551,16 +8579,10 @@ class RBCCommunityMap(QMainWindow):
                     # revision. Replacing buildings twice would erase local
                     # discoveries learned after the first replacement.
                     def comparable_revision(value):
-                        if not isinstance(value, str):
-                            return None
-                        try:
-                            revision = datetime.strptime(value, "%Y-%m-%d %H:%M:%S UTC")
-                        except ValueError:
-                            return None
                         # A bad server clock must not block corrected snapshots.
-                        if revision.strftime("%Y-%m-%d %H:%M:%S") > scrape_timestamp:
-                            return None
-                        return revision
+                        return _parse_server_timestamp(
+                            value, datetime.strptime(scrape_timestamp, "%Y-%m-%d %H:%M:%S")
+                        )
 
                     building_revision = comparable_revision(server_last_updated)
                     stored_revision = cursor.execute(
@@ -8589,8 +8611,11 @@ class RBCCommunityMap(QMainWindow):
                 # Record the server's own data timestamp so later /refresh
                 # "cooldown" responses can be compared against what we hold
                 # (see get_locations_last_updated / fetch_location_update).
-                # Partial snapshots cannot advance the shared mover watermark.
-                if server_last_updated and len(mover_sections) == len(MOVER_TABLES):
+                # Partial snapshots cannot advance the shared mover watermark,
+                # and neither can an invalid or future timestamp, which would
+                # make every later cooldown look "not newer" and block recovery.
+                if (_parse_server_timestamp(server_last_updated) is not None
+                        and len(mover_sections) == len(MOVER_TABLES)):
                     cursor.execute(
                         """
                         INSERT INTO settings (setting_name, setting_value)

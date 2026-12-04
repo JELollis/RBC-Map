@@ -10,11 +10,11 @@ import subprocess
 import sys
 import tempfile
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from entry_point import main_path
-from location_name_helpers import load_location_name_helpers
+from location_name_helpers import load_location_name_helpers, load_server_timestamp_helpers
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -135,6 +135,7 @@ def load_update_method():
         "MAP_DATA_LOCK": threading.Lock(),
     }
     load_location_name_helpers(namespace)
+    load_server_timestamp_helpers(namespace)
     exec(compile(ast.Module(body=[methods[0]], type_ignores=[]), str(MAIN), "exec"), namespace)
     return namespace["update_database_with_json"], namespace
 
@@ -726,6 +727,47 @@ def corrected_building_revision_recovers_from_future_timestamp(root: Path) -> No
     assert_building_snapshot(db, ("Corrected Bank", "A", "1st"))
 
 
+def invalid_shared_timestamp_is_not_stored(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+
+    def stored():
+        with sqlite3.connect(db) as conn:
+            row = conn.execute(
+                "SELECT setting_value FROM settings WHERE setting_name = 'locations_last_updated'"
+            ).fetchone()
+        return row[0] if row else None
+
+    for bad in ("9999-01-01 00:00:00 UTC", "not a timestamp", 1767225600):
+        app.update({"shops": {}, "guilds": {}, "last_updated": bad})
+        assert stored() is None, f"{bad!r} must not become the shared watermark"
+
+    valid = "2026-01-02 00:00:00 UTC"
+    app.update({"shops": {}, "guilds": {}, "last_updated": valid})
+    assert stored() == valid, "a valid timestamp is still recorded for cooldown suppression"
+
+
+def timestamp_advanced_ignores_invalid_baseline(_root: Path) -> None:
+    ns = load_server_timestamp_helpers({})
+    advanced = ns["_timestamp_advanced"]
+    valid = "2026-01-02 00:00:00 UTC"
+    # A valid stored watermark still suppresses an unchanged or older cooldown.
+    assert not advanced(valid, valid)
+    assert not advanced("2026-01-01 00:00:00 UTC", valid)
+    assert advanced("2026-01-03 00:00:00 UTC", valid)
+    # A future or malformed value stored by an earlier build can't block a
+    # corrected snapshot.
+    assert advanced(valid, "9999-01-01 00:00:00 UTC")
+    assert advanced(valid, "garbage")
+    # A missing server value is never fresh; a bad one can't prove "unchanged".
+    assert not advanced(None, valid)
+    assert advanced("9999-01-01 00:00:00 UTC", valid)
+    # Small clock skew still parses as valid.
+    near = (datetime.now(timezone.utc) + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S UTC")
+    assert ns["_parse_server_timestamp"](near) is not None
+
+
 def startup_close_waits_for_worker(_root: Path) -> None:
     if not _qt_widgets():
         raise AssertionError("Qt is required for the startup shutdown check")
@@ -802,6 +844,8 @@ for case in (
     repeated_partial_snapshot_preserves_new_buildings,
     rollback_writer_invalidates_buildings_revision,
     corrected_building_revision_recovers_from_future_timestamp,
+    invalid_shared_timestamp_is_not_stored,
+    timestamp_advanced_ignores_invalid_baseline,
     startup_close_waits_for_worker,
     manual_update_reports_database_failure,
     startup_worker_reports_database_failure,
