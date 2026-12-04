@@ -876,6 +876,25 @@ def check_failed_credit_rename_holds_credit_off() -> None:
         assert window.report_credit_choice == (True, "Main C")
 
 
+def check_failed_rename_hold_waits_for_report_in_flight() -> None:
+    """CodeRabbit on #84: the credit hold is set under the report send lock,
+    so a report already being sent finishes first and none goes out with the
+    older name once the failure has settled."""
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    assert window.save_report_credit(True, "Main A")
+    seen = []
+    window._write_report_credit_off_marker = lambda: seen.append(window._report_send_lock.locked()) or True
+    window._start_report_credit_save(True, "Main B")
+    good = ns["sqlite3"]
+    ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
+                                    Error=sqlite3.Error)
+    _send_all(ns)
+    ns["sqlite3"] = good
+    assert window._credit_opt_out_held and seen == [True], seen
+
+
 def check_superseded_failed_save_does_not_hold_credit_off() -> None:
     """A save that was replaced while it waited for the database returns False,
     but that is not a failure of the user's current choice: only the latest
@@ -1176,6 +1195,7 @@ def main() -> None:
     check_stale_dialog_name_is_saved()
     check_failed_credit_rename_holds_credit_off()
     check_superseded_failed_save_does_not_hold_credit_off()
+    check_failed_rename_hold_waits_for_report_in_flight()
     check_unchecked_credit_saves_no_name()
     check_failed_credit_read_saves_the_off_it_shows()
     check_opt_out_without_storage_keeps_sharing_off()

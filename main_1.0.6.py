@@ -9376,8 +9376,11 @@ class RBCCommunityMap(QMainWindow):
                     # replaced, so hold credit off, in memory and in the
                     # marker that _load_report_credit honours at startup. Only
                     # the latest save may do this: a newer one decides
-                    # instead, and a later successful save clears both.
-                    with self._credit_marker_lock:
+                    # instead, and a later successful save clears both. The
+                    # send lock makes a report already being sent finish
+                    # first, as a successful save does, so none goes out
+                    # with the older name once this failure has settled.
+                    with self._report_send_lock, self._credit_marker_lock:
                         if seq == self._credit_save_seq:
                             self._credit_opt_out_held = True
                             self._write_report_credit_off_marker()
