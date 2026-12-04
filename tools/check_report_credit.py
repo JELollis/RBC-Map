@@ -827,6 +827,32 @@ def check_failed_credit_rename_holds_credit_off() -> None:
         _send_all(ns)
         assert "credit" not in ns["posts"][-1]["reports"][0]
 
+    # The marker can't be written: credit is held off in memory only, and
+    # the warning says it may come back after a restart.
+    with tempfile.TemporaryDirectory() as tmp:
+        conn = _db()
+        ns = _namespace(conn)
+        ns["DB_PATH"] = Path(tmp) / "rbc_map_data.db"
+        window = _window(ns, conn)
+        good = ns["sqlite3"]
+        assert window.save_report_credit(True, "Main A")
+        window._write_report_credit_off_marker = lambda: False
+        window._consent_dialog_credit = (True, "Main B")
+        assert window._apply_consent_credit(True, "Main B") is True
+        seq = window._credit_save_seq
+        ns["sqlite3"] = locked
+        _send_all(ns)
+        ns["sqlite3"] = good
+        assert window._credit_opt_out_held
+        warn = Mock()
+        ns["QMessageBox"] = SimpleNamespace(warning=warn)
+        window._on_report_credit_saved(False, True, seq)
+        message = warn.call_args[0][2]
+        assert "stays off" in message and "restart" in message, message
+        window._flush_reports(report)
+        _send_all(ns)
+        assert "credit" not in ns["posts"][-1]["reports"][0]
+
     # A failure that a newer save already superseded changes nothing: the
     # newer save decides.
     with tempfile.TemporaryDirectory() as tmp:
