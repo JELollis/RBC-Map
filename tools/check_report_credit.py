@@ -877,10 +877,10 @@ def check_failed_credit_rename_holds_credit_off() -> None:
 
 
 def check_failed_rename_hold_waits_for_report_in_flight() -> None:
-    """CodeRabbit on #84: the credit hold is set under the report send lock,
-    so a report already being sent finishes first and none goes out with the
-    older name once the failure has settled. The marker file is written after
-    that lock is released, so uncredited reports never wait on the write."""
+    """A failed rename waits for in-flight reports before it settles.
+
+    Marker writes do not hold the send lock, so uncredited reports can continue.
+    """
     conn = _db()
     ns = _namespace(conn)
     window = _window(ns, conn)
@@ -918,6 +918,41 @@ def check_failed_rename_hold_waits_for_report_in_flight() -> None:
     window._report_send_lock = real_lock
     assert window._credit_opt_out_held and seen == [False], seen
     assert True in held_at_release, held_at_release
+
+
+def check_failed_rename_does_not_block_send_during_newer_opt_out() -> None:
+    """A report can go out uncredited while a newer opt-out writes its marker."""
+    from contextlib import contextmanager
+
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    assert window.save_report_credit(True, "Main A")
+    window._start_report_credit_save(True, "Main B")
+    failed_rename = ns["queued"].pop()
+    window._save_report_credit_locked = Mock(return_value=False)
+    real_marker_lock = window._credit_marker_lock
+
+    def write_marker():
+        assert not window._report_send_lock.locked(), "rename stalls sends during the opt-out write"
+        report = [{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}]
+        window._flush_reports(report)
+        ns["queued"].pop()()
+        assert "credit" not in ns["posts"][-1]["reports"][0]
+        return True
+
+    @contextmanager
+    def opt_out_before_marker_acquisition():
+        # Let the newer opt-out take the marker lock before the failed rename.
+        window._credit_marker_lock = real_marker_lock
+        window._start_report_credit_save(False, "Main A")
+        with real_marker_lock:
+            yield
+
+    window._write_report_credit_off_marker = Mock(side_effect=write_marker)
+    window._credit_marker_lock = opt_out_before_marker_acquisition()
+    failed_rename()
+    window._write_report_credit_off_marker.assert_called_once_with()
 
 
 def check_superseded_failed_save_does_not_hold_credit_off() -> None:
@@ -1221,6 +1256,7 @@ def main() -> None:
     check_failed_credit_rename_holds_credit_off()
     check_superseded_failed_save_does_not_hold_credit_off()
     check_failed_rename_hold_waits_for_report_in_flight()
+    check_failed_rename_does_not_block_send_during_newer_opt_out()
     check_unchecked_credit_saves_no_name()
     check_failed_credit_read_saves_the_off_it_shows()
     check_opt_out_without_storage_keeps_sharing_off()
