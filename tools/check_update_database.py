@@ -1363,6 +1363,12 @@ def server_clock_judges_server_timestamps(root: Path) -> None:
     for bad in (None, "", "not a date", "Fri, 04 Dec 2026 17:42:00"):
         assert server_now(Response(bad)) is None, bad
     assert server_now(object()) is None
+    # A cached response keeps its original Date; its Age is added back.
+    aged = Response("Fri, 04 Dec 2026 17:42:00 GMT")
+    aged.headers["Age"] = "90"
+    assert server_now(aged) == datetime(2026, 12, 4, 17, 43, 30)
+    aged.headers["Age"] = "soon"
+    assert server_now(aged) == datetime(2026, 12, 4, 17, 42, 0), "an unusable Age is ignored"
 
     # locations.json keeps the response's server time; a feed can't set it.
     tree = ast.parse(MAIN.read_text(encoding="utf-8"))
