@@ -6719,6 +6719,7 @@ class RBCCommunityMap(QMainWindow):
             return
 
         pending_reports = []
+        queued_sigs = set()
         map_data_changed = False
         try:
             # Runs on every page load: close the connection explicitly instead
@@ -6733,9 +6734,13 @@ class RBCCommunityMap(QMainWindow):
                             map_data_changed = True
                         # Report each building once per session so the shared files
                         # gain anything they lack; the server dedups by location.
+                        # Signatures are marked only after the commit below
+                        # succeeds, so a rolled-back write is reported on the
+                        # next sighting instead of being suppressed for the
+                        # rest of the session.
                         sig = (it["cls"], it["name"], f"{it['col']}|{it['row']}")
-                        if sig not in self._seen_buildings:
-                            self._seen_buildings.add(sig)
+                        if sig not in self._seen_buildings and sig not in queued_sigs:
+                            queued_sigs.add(sig)
                             pending_reports.append(it)
             finally:
                 conn.close()
@@ -6746,6 +6751,7 @@ class RBCCommunityMap(QMainWindow):
 
         # Only share once the local write succeeded; batched + off-thread.
         if pending_reports:
+            self._mark_reported(pending_reports)
             self._flush_reports(pending_reports)
 
         # The learner runs after the page parser has already loaded the current
@@ -7014,6 +7020,17 @@ class RBCCommunityMap(QMainWindow):
         for r in reports:
             self._seen_buildings.add((r["cls"], r["name"], f"{r['col']}|{r['row']}"))
 
+    def _release_reports(self, reports: list[dict]) -> None:
+        """Let failed or gated-off sends be retried on the next sighting.
+
+        ``_seen_buildings`` doubles as the in-flight set: a signature stays
+        while its POST is on the wire and after a successful send, but is
+        dropped when nothing was delivered so a later sighting reports it
+        again instead of being suppressed for the rest of the session.
+        """
+        for r in reports:
+            self._seen_buildings.discard((r["cls"], r["name"], f"{r['col']}|{r['row']}"))
+
     def learn_guild_from_arrival(self, html: str) -> None:
         """Learn a guild's location when standing on it (AUD-072).
 
@@ -7140,7 +7157,13 @@ class RBCCommunityMap(QMainWindow):
         sent - never position or coins. A character name goes out as
         ``credit`` only while the user has opted in to reporter credit.
         """
-        if not reports or not self.location_reporting_enabled:
+        if not reports:
+            return
+        if not self.location_reporting_enabled:
+            # Nothing was sent, so these sightings stay reportable: a later
+            # eligible sighting (for example after reporting is turned on)
+            # must not find them suppressed for the rest of the session.
+            self._release_reports(reports)
             return
 
         built_choice = self.report_credit_choice
@@ -7170,6 +7193,7 @@ class RBCCommunityMap(QMainWindow):
             # (CWE-367).
             with self._report_send_lock:
                 if not self.location_reporting_enabled:
+                    self._release_reports(reports)
                     return
                 enabled, name = self.report_credit_choice
                 # While a credit save is pending (the user may just have
@@ -7182,12 +7206,22 @@ class RBCCommunityMap(QMainWindow):
                                     for r in payload["reports"]]}
                 try:
                     resp = requests.post(REPORT_LOCATION_URL, json=body, timeout=REPORT_TIMEOUT)
+                    resp.raise_for_status()
                     logging.debug(
                         "Reported %d location(s); server responded %s",
                         len(payload["reports"]), resp.status_code,
                     )
+                except requests.HTTPError as e:
+                    # A permanent rejection (4xx other than 429) can never
+                    # succeed on retry; keep the signatures seen so the
+                    # building is not re-POSTed on every page this session.
+                    status = e.response.status_code if e.response is not None else None
+                    if status is None or status >= 500 or status == 429:
+                        self._release_reports(reports)
+                    logging.info("Location report rejected (HTTP %s)", status)
                 except requests.RequestException as e:
-                    logging.info("Location report skipped (will retry on next sighting): %s", e)
+                    self._release_reports(reports)
+                    logging.info("Location report skipped (will retry on next sighting): %s", type(e).__name__)
 
         threading.Thread(target=_send, name="location-report", daemon=True).start()
 

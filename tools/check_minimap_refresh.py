@@ -100,17 +100,34 @@ class _KeepOpen:
         CLOSED.append(self)
 
 
-def _learner_app(conn, refresh_error=None):
+class _FailFirstCommit(_KeepOpen):
+    """Rolls back and raises on the first transaction exit, like a failed commit.
+
+    The flag is class-level because ``connect`` builds a fresh wrapper per call.
+    """
+
+    failed = False
+
+    def __exit__(self, *exc):
+        if not _FailFirstCommit.failed:
+            _FailFirstCommit.failed = True
+            self._conn.rollback()
+            raise sqlite3.OperationalError("simulated commit failure")
+        return self._conn.__exit__(*exc)
+
+
+def _learner_app(conn, refresh_error=None, keep_open=_KeepOpen):
     namespace = _load_methods({
         "_building_display_name",
         "_building_game_coord",
         "_is_curated_poi",
         "_upsert_building",
         "_upsert_mover",
+        "_mark_reported",
         "learn_buildings_from_html",
         "normalize_building_name",
     })
-    namespace["sqlite3"] = SimpleNamespace(Cursor=sqlite3.Cursor, connect=lambda _path: _KeepOpen(conn))
+    namespace["sqlite3"] = SimpleNamespace(Cursor=sqlite3.Cursor, connect=lambda _path: keep_open(conn))
     namespace["DB_PATH"] = ":memory:"
     reports = []
     refreshes = []
@@ -128,6 +145,7 @@ def _learner_app(conn, refresh_error=None):
         "_building_game_coord",
         "_is_curated_poi",
         "_upsert_building",
+        "_mark_reported",
         "learn_buildings_from_html",
         "normalize_building_name",
     ):
@@ -173,6 +191,23 @@ def refresh_failure_does_not_drop_report() -> None:
         app, reports, _refreshes = _learner_app(conn, RuntimeError("simulated refresh failure"))
         app.learn_buildings_from_html(_shop_html())
         assert len(reports) == 1, "map refresh failure must not suppress reporting"
+    finally:
+        conn.close()
+
+
+def failed_commit_retries_report_on_resight() -> None:
+    conn = sqlite3.connect(":memory:")
+    try:
+        _make_db(conn)
+        app, reports, _refreshes = _learner_app(conn, keep_open=_FailFirstCommit)
+        app.learn_buildings_from_html(_shop_html())
+        assert reports == [], "a rolled-back write must not be reported"
+        assert conn.execute("SELECT COUNT(*) FROM shops").fetchone() == (0,)
+        assert app._seen_buildings == set(), "signatures stay unmarked so the resighting reports"
+
+        app.learn_buildings_from_html(_shop_html())
+        assert len(reports) == 1, "the resighting after a failed commit reports once"
+        assert conn.execute('SELECT "Column", Row FROM shops').fetchone() == ("Vexation", "16th")
     finally:
         conn.close()
 
@@ -386,6 +421,7 @@ def main() -> None:
     failed_redraw_releases_update_guard()
     learned_shop_refreshes_once_and_reports_once()
     refresh_failure_does_not_drop_report()
+    failed_commit_retries_report_on_resight()
     map_refresh_uses_map_only_load()
     minimap_textures_reused_until_theme_changes()
     print("all minimap-refresh checks passed")
