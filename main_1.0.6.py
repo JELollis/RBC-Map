@@ -3305,6 +3305,7 @@ def _fetch_locations_json(timeout: int) -> dict:
 # How far ahead of this machine's clock a server timestamp may be and still
 # count as valid, so ordinary clock skew doesn't reject a fresh snapshot.
 SERVER_TIMESTAMP_SKEW = timedelta(minutes=5)
+_SERVER_TIMESTAMP_SHAPE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC", re.ASCII)
 
 
 def _parse_server_timestamp(value, now: datetime | None = None) -> datetime | None:
@@ -3314,7 +3315,9 @@ def _parse_server_timestamp(value, now: datetime | None = None) -> datetime | No
     further in the future than ``SERVER_TIMESTAMP_SKEW``, is rejected so a bad
     server clock can't be stored as a watermark that blocks later snapshots.
     """
-    if not isinstance(value, str):
+    # strptime accepts unpadded fields ("2026-1-2 0:0:0 UTC"), which would
+    # break the fixed-width ordering, so require the exact shape first.
+    if not isinstance(value, str) or not _SERVER_TIMESTAMP_SHAPE.fullmatch(value):
         return None
     try:
         parsed = datetime.strptime(value, "%Y-%m-%d %H:%M:%S UTC")
@@ -3334,11 +3337,13 @@ def _timestamp_advanced(latest_ts, baseline_ts) -> bool:
     equal-or-older timestamp (e.g. a stale cached generation) does not count as
     progress — only a genuinely newer value does. If there is no usable
     baseline (none stored, or an invalid/future value stored by an older
-    build), any present timestamp counts, so a bad stored value can't suppress
-    a corrected snapshot. A present but invalid ``latest_ts`` can't prove the
-    data is unchanged, so it counts as advanced too.
+    build), any different timestamp counts, so a bad stored value can't
+    suppress a corrected snapshot. A present but invalid ``latest_ts`` that
+    differs from the baseline can't prove the data is unchanged, so it counts
+    as advanced too; an identical value never does, so a triggered scrape
+    keeps polling while the server still reports the pre-trigger value.
     """
-    if not latest_ts:
+    if not latest_ts or latest_ts == baseline_ts:
         return False
     latest = _parse_server_timestamp(latest_ts)
     baseline = _parse_server_timestamp(baseline_ts)

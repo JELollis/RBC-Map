@@ -763,6 +763,13 @@ def timestamp_advanced_ignores_invalid_baseline(_root: Path) -> None:
     # A missing server value is never fresh; a bad one can't prove "unchanged".
     assert not advanced(None, valid)
     assert advanced("9999-01-01 00:00:00 UTC", valid)
+    # Unpadded fields would break the fixed-width ordering.
+    assert ns["_parse_server_timestamp"]("2026-1-2 00:00:00 UTC") is None
+    assert ns["_parse_server_timestamp"]("2026-01-02 0:00:00 UTC") is None
+    # An unchanged malformed value is not progress, so a triggered scrape
+    # keeps polling instead of applying the pre-trigger download.
+    assert not advanced("garbage", "garbage")
+    assert not advanced("9999-01-01 00:00:00 UTC", "9999-01-01 00:00:00 UTC")
     # Small clock skew still parses as valid.
     near = (datetime.now(timezone.utc) + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S UTC")
     assert ns["_parse_server_timestamp"](near) is not None

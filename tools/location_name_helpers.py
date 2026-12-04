@@ -43,7 +43,7 @@ def load_location_name_helpers(namespace: dict | None = None) -> dict:
     return namespace
 
 
-SERVER_TIMESTAMP_HELPERS = ("SERVER_TIMESTAMP_SKEW", "_parse_server_timestamp", "_timestamp_advanced")
+SERVER_TIMESTAMP_HELPERS = ("SERVER_TIMESTAMP_SKEW", "_SERVER_TIMESTAMP_SHAPE", "_parse_server_timestamp", "_timestamp_advanced")
 
 
 def load_server_timestamp_helpers(namespace: dict | None = None) -> dict:
@@ -58,6 +58,7 @@ def load_server_timestamp_helpers(namespace: dict | None = None) -> dict:
     namespace.setdefault("datetime", datetime)
     namespace.setdefault("timedelta", timedelta)
     namespace.setdefault("timezone", timezone)
+    namespace.setdefault("re", re)
     main = main_path()
     tree = ast.parse(main.read_text(encoding="utf-8"))
     nodes = [node for node in tree.body if _node_name(node) in SERVER_TIMESTAMP_HELPERS]
