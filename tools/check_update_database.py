@@ -701,6 +701,31 @@ def rollback_writer_invalidates_buildings_revision(root: Path) -> None:
     assert_building_snapshot(db, ("Current Bank", "A", "1st"))
 
 
+def corrected_building_revision_recovers_from_future_timestamp(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+
+    def apply_bank(name, revision):
+        app.update({
+            "shops": {},
+            "last_updated": revision,
+            "buildings": {"bank": {"kind": "bank", "name": name, "column": "A", "row": "1st"}},
+        })
+
+    future = "9999-01-01 00:00:00 UTC"
+    apply_bank("Future Bank", future)
+    assert_building_snapshot(db, ("Future Bank", "A", "1st"))
+    with sqlite3.connect(db) as conn:
+        assert not conn.execute("SELECT * FROM settings").fetchall()
+        # Simulate a future marker saved by an earlier build.
+        conn.execute("INSERT INTO settings VALUES ('locations_buildings_last_updated', ?)", (future,))
+
+    apply_bank("Corrected Bank", "2026-01-02 00:00:00 UTC")
+    apply_bank("Older Bank", "2026-01-01 00:00:00 UTC")
+    assert_building_snapshot(db, ("Corrected Bank", "A", "1st"))
+
+
 def startup_close_waits_for_worker(_root: Path) -> None:
     if not _qt_widgets():
         raise AssertionError("Qt is required for the startup shutdown check")
@@ -776,6 +801,7 @@ for case in (
     partial_mover_snapshot_preserves_missing_data,
     repeated_partial_snapshot_preserves_new_buildings,
     rollback_writer_invalidates_buildings_revision,
+    corrected_building_revision_recovers_from_future_timestamp,
     startup_close_waits_for_worker,
     manual_update_reports_database_failure,
     startup_worker_reports_database_failure,

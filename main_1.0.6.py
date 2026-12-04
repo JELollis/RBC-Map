@@ -8550,11 +8550,24 @@ class RBCCommunityMap(QMainWindow):
                     # A partial mover feed may be fetched again at the same
                     # revision. Replacing buildings twice would erase local
                     # discoveries learned after the first replacement.
-                    building_revision = str(server_last_updated) if server_last_updated else ""
-                    last_building_revision = cursor.execute(
+                    def comparable_revision(value):
+                        if not isinstance(value, str):
+                            return None
+                        try:
+                            revision = datetime.strptime(value, "%Y-%m-%d %H:%M:%S UTC")
+                        except ValueError:
+                            return None
+                        # A bad server clock must not block corrected snapshots.
+                        if revision.strftime("%Y-%m-%d %H:%M:%S") > scrape_timestamp:
+                            return None
+                        return revision
+
+                    building_revision = comparable_revision(server_last_updated)
+                    stored_revision = cursor.execute(
                         "SELECT setting_value FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
                     ).fetchone()
-                    if not building_revision or not last_building_revision or building_revision > last_building_revision[0]:
+                    last_building_revision = comparable_revision(stored_revision[0]) if stored_revision else None
+                    if building_revision is None or last_building_revision is None or building_revision > last_building_revision:
                         for table in building_tables:
                             cursor.execute(f"DELETE FROM {table}")
                         for kind, name, col, row in valid_buildings:
@@ -8566,7 +8579,7 @@ class RBCCommunityMap(QMainWindow):
                                 VALUES ('locations_buildings_last_updated', ?)
                                 ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
                                 """,
-                                (building_revision,),
+                                (server_last_updated,),
                             )
                 elif server_buildings is not None:
                     logging.warning(
