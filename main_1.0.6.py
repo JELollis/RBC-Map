@@ -149,6 +149,7 @@ import time
 import uuid
 import webbrowser
 import hashlib
+import email.utils
 from concurrent.futures import Future, TimeoutError
 from datetime import datetime, timedelta, timezone
 from importlib import metadata as importlib_metadata
@@ -3446,18 +3447,34 @@ configure_qtwebengine_environment()
 # -----------------------
 
 def _fetch_locations_json(timeout: int) -> dict:
-    """GET and parse locations.json, raising ValueError on invalid JSON."""
+    """GET and parse locations.json, raising ValueError on invalid JSON.
+
+    The response's HTTP ``Date`` (the server's own clock) is kept on the
+    snapshot under ``SERVER_NOW_KEY``, so its ``last_updated`` is judged
+    against server time rather than this machine's clock.
+    """
     json_response = requests.get(UPDATE_LOCATIONS_URL, timeout=timeout)
     json_response.raise_for_status()
     try:
-        return json_response.json()
+        data = json_response.json()
     except ValueError as exc:
         raise ValueError("Invalid JSON received from locations endpoint") from exc
+    if isinstance(data, dict):
+        data.pop(SERVER_NOW_KEY, None)  # only ever set from the response header
+        server_now = _response_server_now(json_response)
+        if server_now is not None:
+            data[SERVER_NOW_KEY] = server_now.strftime(SERVER_NOW_FORMAT)
+    return data
 
 
-# How far ahead of this machine's clock a server timestamp may be and still
-# count as valid, so ordinary clock skew doesn't reject a fresh snapshot.
+# How far ahead of "now" a server timestamp may be and still count as valid.
+# "Now" is the API server's clock (its HTTP Date header) when a response
+# carried one, otherwise this machine's clock.
 SERVER_TIMESTAMP_SKEW = timedelta(minutes=5)
+# Snapshot key holding the server's UTC time from the response's Date header.
+# The bot's feed never sets it; _fetch_locations_json drops any it does send.
+SERVER_NOW_KEY = "_server_now"
+SERVER_NOW_FORMAT = "%Y-%m-%d %H:%M:%S"
 # Prefix for a building replay marker whose timestamp was untrusted when
 # applied; the prefix keeps it from ever parsing as a revision.
 UNTRUSTED_REVISION_PREFIX = "untrusted:"
@@ -3486,7 +3503,37 @@ def _parse_server_timestamp(value, now: datetime | None = None) -> datetime | No
     return parsed
 
 
-def _timestamp_advanced(latest_ts, baseline_ts) -> bool:
+def _response_server_now(response) -> datetime | None:
+    """The server's UTC time from an HTTP response's ``Date`` header, or None.
+
+    Returned naive, like the parsed ``last_updated`` values it is compared
+    with. A missing or unparseable header falls back to the local clock.
+    """
+    headers = getattr(response, "headers", None)
+    raw = headers.get("Date") if headers is not None else None
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = email.utils.parsedate_to_datetime(raw)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if parsed is None or parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _snapshot_server_now(data) -> datetime | None:
+    """The server time recorded on a fetched snapshot, or None."""
+    value = data.get(SERVER_NOW_KEY) if isinstance(data, dict) else None
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.strptime(value, SERVER_NOW_FORMAT)
+    except ValueError:
+        return None
+
+
+def _timestamp_advanced(latest_ts, baseline_ts, now: datetime | None = None) -> bool:
     """True only if ``latest_ts`` is present and strictly newer than baseline.
 
     A missing/blank ``latest_ts`` is never treated as fresh, and an
@@ -3501,8 +3548,8 @@ def _timestamp_advanced(latest_ts, baseline_ts) -> bool:
     """
     if not latest_ts or latest_ts == baseline_ts:
         return False
-    latest = _parse_server_timestamp(latest_ts)
-    baseline = _parse_server_timestamp(baseline_ts)
+    latest = _parse_server_timestamp(latest_ts, now)
+    baseline = _parse_server_timestamp(baseline_ts, now)
     if latest is None or baseline is None:
         return True
     return latest > baseline
@@ -3543,6 +3590,7 @@ def _fetch_location_update_v2(
     resp = requests.post(UPDATE_REFRESH_URL, timeout=timeout)
     resp.raise_for_status()
     info = resp.json()
+    server_now = _response_server_now(resp)
 
     baseline = info.get("last_updated")
     status = info.get("status")
@@ -3552,7 +3600,7 @@ def _fetch_location_update_v2(
         # server's copy is genuinely newer than what we already stored;
         # otherwise the local DB is already current and a re-write would just
         # churn last_scraped with identical data.
-        if _timestamp_advanced(baseline, known_timestamp):
+        if _timestamp_advanced(baseline, known_timestamp, server_now):
             logging.info(
                 "%sCooldown, but server data is newer (%s > %s); fetching current locations",
                 log_prefix, baseline, known_timestamp,
@@ -3570,12 +3618,18 @@ def _fetch_location_update_v2(
 
     logging.info("%sScrape triggered; polling up to %ss for fresh data", log_prefix, poll_max_seconds)
     deadline = time.monotonic() + poll_max_seconds
+
+    def landed(snapshot) -> bool:
+        return _timestamp_advanced(
+            snapshot.get("last_updated"), baseline, _snapshot_server_now(snapshot) or server_now
+        )
+
     latest = _fetch_locations_json(timeout)
-    while not _timestamp_advanced(latest.get("last_updated"), baseline) and time.monotonic() < deadline:
+    while not landed(latest) and time.monotonic() < deadline:
         time.sleep(REFRESH_POLL_INTERVAL_SECONDS)
         latest = _fetch_locations_json(timeout)
 
-    if not _timestamp_advanced(latest.get("last_updated"), baseline):
+    if not landed(latest):
         logging.warning("%sTimed out waiting for fresh data; using latest available", log_prefix)
     return latest
 
@@ -8737,7 +8791,10 @@ class RBCCommunityMap(QMainWindow):
                 # no revision can change before the reset.
                 # A snapshot with no usable timestamp can't be ordered, so it
                 # only fills a table that has no applied revision yet.
-                snapshot_time = _parse_server_timestamp(data.get("last_updated"))
+                # Judge server timestamps against the server's own clock when
+                # the response said what time it was; this PC's clock may be off.
+                reference_now = _snapshot_server_now(data)
+                snapshot_time = _parse_server_timestamp(data.get("last_updated"), reference_now)
                 stored_revisions = {
                     name: value for name, value in cursor.execute(
                         "SELECT setting_name, setting_value FROM settings WHERE setting_name IN "
@@ -8753,7 +8810,7 @@ class RBCCommunityMap(QMainWindow):
                 for table in list(mover_sections):
                     applied = [
                         parsed for parsed in (
-                            _parse_server_timestamp(stored_revisions.get("locations_last_updated")),
+                            _parse_server_timestamp(stored_revisions.get("locations_last_updated"), reference_now),
                             _parse_server_timestamp(
                                 stored_revisions.get(MOVER_REVISION_SETTINGS[table]), now=trusted_now
                             ),
@@ -8986,7 +9043,7 @@ class RBCCommunityMap(QMainWindow):
                     def comparable_revision(value):
                         # A bad server clock must not block corrected snapshots.
                         return _parse_server_timestamp(
-                            value, datetime.strptime(scrape_timestamp, "%Y-%m-%d %H:%M:%S")
+                            value, reference_now or datetime.strptime(scrape_timestamp, "%Y-%m-%d %H:%M:%S")
                         )
 
                     building_revision = comparable_revision(server_last_updated)
