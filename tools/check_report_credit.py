@@ -39,7 +39,8 @@ MODULE_CONSTANTS = {
 METHODS = ("_load_report_credit", "save_report_credit", "_save_report_credit_locked", "_finish_report_credit_save", "_report_credit_off_marker",
            "_write_report_credit_off_marker",
            "_set_report_credit_choice", "_start_report_credit_save", "_on_report_credit_saved", "_shown_report_credit", "_ask_reporting_consent",
-           "_apply_consent_credit", "_save_credit_off_now", "_flush_reports", "_release_reports")
+           "_apply_consent_credit", "_save_credit_off_now", "_flush_reports", "_release_reports",
+           "_persist_reporting_off", "_reporting_off_marker")
 
 
 def _namespace(conn: sqlite3.Connection, dialog_cls=QDialog) -> dict:
@@ -793,14 +794,15 @@ def check_failed_consent_credit_save_turns_sharing_off() -> None:
     ns["sqlite3"] = good
     assert window.report_credit_choice == (True, "Main A")
     assert window._credit_consent_blocked_seq == seq, "sends are blocked before the save settles"
-
-    # A batch sent in the gap before the Qt handler runs goes out uncredited
-    # rather than under the older name.
+    # The worker stops sharing itself, so nothing can be sent in the gap
+    # before the Qt handler runs — not even uncredited.
+    assert window.location_reporting_enabled is False
+    posts_before = len(ns["posts"])
     report = [{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}]
     window._seen_buildings.add(("shop", "Interesting Times", "Buzzard|76th"))
     window._flush_reports(report)
     _send_all(ns)
-    assert "credit" not in ns["posts"][-1]["reports"][0], "the gap send must not credit Main A"
+    assert len(ns["posts"]) == posts_before, "sharing is already off; nothing was posted"
 
     # The save's result arrives: sharing must not resume under Main A.
     window._on_report_credit_saved(False, True, seq)

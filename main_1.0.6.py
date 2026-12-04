@@ -7201,8 +7201,13 @@ class RBCCommunityMap(QMainWindow):
                 # While a credit save is pending (the user may just have
                 # opted out), reports go uncredited until it finishes.
                 blocked_seq = getattr(self, "_credit_consent_blocked_seq", 0)
+                # The block only holds while its save is still the pending
+                # consent save: a newer consent decision or the failure
+                # handler clearing _credit_consent_blocking_seq lifts it.
                 settled = (self._credit_save_seq == self._credit_applied_seq
-                           and not (blocked_seq and blocked_seq == self._credit_applied_seq))
+                           and not (blocked_seq
+                                    and blocked_seq == self._credit_applied_seq
+                                    and blocked_seq == getattr(self, "_credit_consent_blocking_seq", 0)))
                 held_off = self._credit_opt_out_held
                 credit = name if enabled and settled and not held_off and (enabled, name) == built_choice else ""
                 # A fresh body per send, so nothing shares the batched payload.
@@ -8902,6 +8907,35 @@ class RBCCommunityMap(QMainWindow):
             return
         self.toggle_location_reporting(False)
 
+    def _persist_reporting_off(self) -> None:
+        """Worker thread: durably record that location sharing is off.
+
+        Same outcome as the disable path of :meth:`toggle_location_reporting`
+        without touching the GUI. The opt-out marker is always written, not
+        only when the database write fails: a consent toggle racing this
+        failure can still write ``locations_reporting_enabled = 1`` afterwards,
+        and the marker wins at load until sharing is turned on again.
+        """
+        marker = self._reporting_off_marker()
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                conn.execute(
+                    """INSERT INTO settings (setting_name, setting_value)
+                       VALUES (?, ?)
+                       ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value""",
+                    ("locations_reporting_enabled", 0),
+                )
+                conn.commit()
+        except sqlite3.Error as e:
+            logging.error(f"Failed to save reporting preference: {e}")
+        try:
+            if not marker:
+                raise OSError("no data folder")
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write("Contribute Discovered Locations was turned off.\n")
+        except OSError as marker_error:
+            logging.error(f"Failed to record the reporting opt-out: {marker_error}")
+
     def _reporting_off_marker(self) -> str | None:
         """Path of the file that records an opt-out the database didn't save."""
         if not DB_PATH:
@@ -8996,10 +9030,13 @@ class RBCCommunityMap(QMainWindow):
             )
         self.toggle_location_reporting(enabled)
         self._reporting_pref_was_unset = False
-        # Sync the menu check without re-triggering the persist handler.
+        # Sync the menu check without re-triggering the persist handler. Use
+        # the effective state: a queued credit-save failure can have turned
+        # sharing back off while toggle_location_reporting's warning ran the
+        # event loop, and the menu must not disagree with the sender.
         if hasattr(self, "reporting_action") and self.reporting_action is not None:
             self.reporting_action.blockSignals(True)
-            self.reporting_action.setChecked(enabled)
+            self.reporting_action.setChecked(bool(self.location_reporting_enabled))
             self.reporting_action.blockSignals(False)
 
     def _load_report_credit(self) -> tuple[bool, str]:
@@ -9247,6 +9284,11 @@ class RBCCommunityMap(QMainWindow):
         wanted = (bool(enabled and clean_name), clean_name)
         shown = getattr(self, "_consent_dialog_credit", None) or self._shown_report_credit()
         self._consent_dialog_credit = None
+        # A fresh consent decision supersedes any earlier failed save whose
+        # rollback callback has not run yet; clearing the seq also deactivates
+        # its credit block (the send path requires the two seqs to match). A
+        # new save re-arms both below if it needs them.
+        self._credit_consent_blocking_seq = 0
         marker = self._report_credit_off_marker()
         # What is actually in effect now. A rename that failed while the dialog
         # was open leaves the older name settled, so accepting the name the
@@ -9384,13 +9426,16 @@ class RBCCommunityMap(QMainWindow):
                             logging.error("Report credit save failed: %s", type(retry_error).__name__)
                 if (not saved and enabled and clean_name
                         and seq == getattr(self, "_credit_consent_blocking_seq", 0)):
-                    # A consent-enabled credit save failed: record the block
-                    # before this save counts as settled, so a batch in flight
-                    # cannot post the older stored name while the Qt handler is
-                    # still queued to turn sharing off. The block is tied to
-                    # this seq: it expires by itself once a newer save applies.
+                    # A consent-enabled credit save failed: stop sharing now,
+                    # not only when the queued Qt handler runs — the window
+                    # may close first. The settings row and the opt-out marker
+                    # keep it off across restarts; the handler still syncs the
+                    # menu and warns. The block is tied to this seq, so it
+                    # expires by itself once a newer save applies.
                     with self._report_send_lock:
                         self._credit_consent_blocked_seq = seq
+                        self.location_reporting_enabled = False
+                    self._persist_reporting_off()
                 self._credit_applied_seq = seq
                 if saved:
                     self._credit_saved_seq = seq
@@ -9406,22 +9451,21 @@ class RBCCommunityMap(QMainWindow):
         sharing_stopped = False
         if (wanted_enabled and seq
                 and seq == getattr(self, "_credit_consent_blocking_seq", 0)):
-            # Consent enabled sharing contingent on this save; it failed, so
-            # reports would resume credited to the older stored name.
+            # Consent enabled sharing contingent on this save; it failed. The
+            # worker already turned sharing off and persisted it; this handler
+            # re-asserts the off state (also clearing any opt-out marker a
+            # successful write leaves behind is handled inside the toggle),
+            # syncs the menu, and warns. It runs even when sharing is already
+            # off so the checkmark cannot disagree with the sender.
             self._credit_consent_blocking_seq = 0
-            if self.location_reporting_enabled:
-                self.toggle_location_reporting(False)
-                action = getattr(self, "reporting_action", None)
-                if action is not None:
-                    action.blockSignals(True)
-                    action.setChecked(False)
-                    action.blockSignals(False)
-                sharing_stopped = True
+            self.toggle_location_reporting(False)
+            action = getattr(self, "reporting_action", None)
+            if action is not None:
+                action.blockSignals(True)
+                action.setChecked(False)
+                action.blockSignals(False)
+            sharing_stopped = True
             with self._report_send_lock:
-                # Safe to lift the block even with sharing off: sends are
-                # gated by location_reporting_enabled, and re-enabling goes
-                # through a fresh unsettled save or a choice the user just
-                # re-confirmed in the dialog.
                 self._credit_consent_blocked_seq = 0
         if wanted_enabled and self._credit_opt_out_held:
             marker = self._report_credit_off_marker()
