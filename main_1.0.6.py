@@ -3453,6 +3453,11 @@ def _fetch_locations_json(timeout: int) -> dict:
     snapshot under ``SERVER_NOW_KEY``, so its ``last_updated`` is judged
     against server time rather than this machine's clock.
     """
+    # This machine's clock when the request leaves. The server's Date is
+    # produced after that, so transfer and decode time can only make the
+    # offset to the server's clock look larger (moving the local-sighting
+    # cutoff earlier, which keeps sightings), never push it later.
+    sent_at = datetime.now(timezone.utc)
     json_response = requests.get(UPDATE_LOCATIONS_URL, timeout=timeout)
     json_response.raise_for_status()
     try:
@@ -3466,7 +3471,7 @@ def _fetch_locations_json(timeout: int) -> dict:
         server_now = _response_server_now(json_response)
         if server_now is not None:
             data[SERVER_NOW_KEY] = server_now.strftime(SERVER_NOW_FORMAT)
-            data[LOCAL_AT_SERVER_NOW_KEY] = datetime.now(timezone.utc).strftime(SERVER_NOW_FORMAT)
+            data[LOCAL_AT_SERVER_NOW_KEY] = sent_at.strftime(SERVER_NOW_FORMAT)
     return data
 
 
@@ -8808,14 +8813,32 @@ class RBCCommunityMap(QMainWindow):
                 # only fills a table that has no applied revision yet.
                 # Judge server timestamps against the server's own clock when
                 # the response said what time it was; this PC's clock may be off.
-                reference_now = _snapshot_server_now(data)
-                snapshot_time = _parse_server_timestamp(data.get("last_updated"), reference_now)
+                response_now = _snapshot_server_now(data)
                 stored_revisions = {
                     name: value for name, value in cursor.execute(
                         "SELECT setting_name, setting_value FROM settings WHERE setting_name IN "
-                        "('locations_last_updated', 'locations_guilds_revision', 'locations_shops_revision')"
+                        "('locations_last_updated', 'locations_guilds_revision', "
+                        "'locations_shops_revision', 'locations_server_now_seen')"
                     ).fetchall()
                 }
+                # A delayed response carries an older Date than the one that
+                # accepted the stored revisions. Judged against that older
+                # time they could look future-dated and stop fencing, so use
+                # the latest server time seen; only a newer server time may
+                # call a stored revision future-dated.
+                seen_now = _snapshot_server_now(stored_revisions, "locations_server_now_seen")
+                reference_now = (max(response_now, seen_now) if response_now and seen_now
+                                 else response_now)
+                snapshot_time = _parse_server_timestamp(data.get("last_updated"), reference_now)
+                if response_now is not None and (seen_now is None or response_now > seen_now):
+                    cursor.execute(
+                        """
+                        INSERT INTO settings (setting_name, setting_value)
+                        VALUES ('locations_server_now_seen', ?)
+                        ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
+                        """,
+                        (response_now.strftime(SERVER_NOW_FORMAT),),
+                    )
                 # A per-table revision was checked when it was written. With
                 # the server's time it is re-checked, so a revision that is
                 # really in the future (a bad bot clock) stops fencing once the
