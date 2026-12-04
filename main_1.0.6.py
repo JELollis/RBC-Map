@@ -9022,8 +9022,11 @@ class RBCCommunityMap(QMainWindow):
                 # and neither can an invalid or future timestamp, which would
                 # make every later cooldown look "not newer" and block recovery.
                 # The cooldown skip also covers the buildings, so a snapshot
-                # without a usable buildings section can't advance it either;
-                # the next /refresh at that timestamp downloads it again.
+                # with a missing or malformed buildings section can't advance
+                # it either; the next /refresh at that timestamp downloads it
+                # again. A well-formed section (even an empty one) is what the
+                # server holds at this timestamp, so it does advance, and an
+                # unchanged server isn't downloaded on every cooldown.
                 if snapshot_time is not None:
                     for table in mover_sections:
                         cursor.execute(
@@ -9035,7 +9038,7 @@ class RBCCommunityMap(QMainWindow):
                         )
                 if (snapshot_time is not None
                         and len(mover_sections) == len(MOVER_TABLES)
-                        and valid_buildings and not malformed_buildings):
+                        and isinstance(server_buildings, dict) and not malformed_buildings):
                     cursor.execute(
                         """
                         INSERT INTO settings (setting_name, setting_value)
@@ -9054,6 +9057,10 @@ class RBCCommunityMap(QMainWindow):
                 # the old rows, can't settle the debt (AUD-057). The lock is held
                 # across the commit, so no reload can settle the debt between
                 # the bumps while the old rows are still the committed ones.
+                # MAP_DATA_LOCK is a leaf lock: nothing that takes it touches
+                # SQLite while holding it, so taking it inside this write
+                # transaction can't deadlock; a UI reload at most waits for the
+                # commit.
                 with MAP_DATA_LOCK:
                     self._move_expiry_refresh_owed = True
                     self._map_data_generation = getattr(self, "_map_data_generation", 0) + 1

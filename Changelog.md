@@ -1287,7 +1287,7 @@ were never released separately; their changes ship here as 1.0.5.
   the update they last applied, so this holds even after an update that
   carried no building list.
 - The freshness timestamp now advances only when the update also carried a
-  usable building list, so a later update at the same timestamp still
+  well-formed building list, so a later update at the same timestamp still
   refreshes stale buildings.
 - A feed spelling of a shop or guild that differs from the stored name (and
   isn't a listed real name) now updates the stored row, so the location and
