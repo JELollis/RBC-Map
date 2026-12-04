@@ -41,3 +41,28 @@ def load_location_name_helpers(namespace: dict | None = None) -> dict:
     assert found == set(LOCATION_NAME_HELPERS), f"missing helpers: {set(LOCATION_NAME_HELPERS) - found}"
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(main), "exec"), namespace)
     return namespace
+
+
+SERVER_TIMESTAMP_HELPERS = ("SERVER_TIMESTAMP_SKEW", "UNTRUSTED_REVISION_PREFIX", "_SERVER_TIMESTAMP_SHAPE", "_parse_server_timestamp", "_timestamp_advanced")
+
+
+def load_server_timestamp_helpers(namespace: dict | None = None) -> dict:
+    """Exec main's server-timestamp helpers into ``namespace`` and return it.
+
+    ``update_database_with_json`` validates the bot's ``last_updated`` with
+    these before storing it, so checks that exec that method need them too.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    namespace = namespace if namespace is not None else {}
+    namespace.setdefault("datetime", datetime)
+    namespace.setdefault("timedelta", timedelta)
+    namespace.setdefault("timezone", timezone)
+    namespace.setdefault("re", re)
+    main = main_path()
+    tree = ast.parse(main.read_text(encoding="utf-8"))
+    nodes = [node for node in tree.body if _node_name(node) in SERVER_TIMESTAMP_HELPERS]
+    found = {_node_name(node) for node in nodes}
+    assert found == set(SERVER_TIMESTAMP_HELPERS), f"missing helpers: {set(SERVER_TIMESTAMP_HELPERS) - found}"
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(main), "exec"), namespace)
+    return namespace

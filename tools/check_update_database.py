@@ -10,11 +10,11 @@ import subprocess
 import sys
 import tempfile
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from entry_point import main_path
-from location_name_helpers import load_location_name_helpers
+from location_name_helpers import load_location_name_helpers, load_server_timestamp_helpers
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -135,6 +135,7 @@ def load_update_method():
         "MAP_DATA_LOCK": threading.Lock(),
     }
     load_location_name_helpers(namespace)
+    load_server_timestamp_helpers(namespace)
     exec(compile(ast.Module(body=[methods[0]], type_ignores=[]), str(MAIN), "exec"), namespace)
     return namespace["update_database_with_json"], namespace
 
@@ -328,13 +329,25 @@ def make_database(path: Path) -> None:
         conn.close()
 
 
+def frozen_datetime(moment: datetime):
+    """A datetime class whose now() returns ``moment`` (UTC)."""
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return moment.replace(tzinfo=timezone.utc).astimezone(tz) if tz else moment
+    return FrozenDatetime
+
+
 class FakeMap:
     def __init__(self, db_path: Path):
         self.db_path = db_path
+        self.clock = None
 
     def update(self, data):
         method, namespace = load_update_method()
         namespace["DB_PATH"] = self.db_path
+        if self.clock is not None:
+            namespace["datetime"] = frozen_datetime(self.clock)
         method(self, data)
 
     def _upsert_building(self, cursor, kind, name, column, row):
@@ -461,7 +474,8 @@ def malformed_payload_is_reported(root: Path) -> None:
     make_database(db)
     try:
         FakeMap(db).update({"guilds": []})
-    except AttributeError:
+    except ValueError as exc:
+        assert "guilds" in str(exc)
         return
     raise AssertionError("malformed guild payload was swallowed")
 
@@ -520,6 +534,9 @@ def startup_worker_reports_database_failure(root: Path) -> None:
     worker.finished = Signal()
     worker.app = FailingApp()
     worker.REQUEST_TIMEOUT = 10
+    namespace["QThread"] = SimpleNamespace(
+        currentThread=lambda: SimpleNamespace(isInterruptionRequested=lambda: False),
+    )
     namespace["fetch_location_update"] = lambda **kwargs: {"guilds": {}, "shops": {}}
     method(worker)
     assert events[-1][0] is False
@@ -602,6 +619,278 @@ def valid_buildings_replace_snapshot(root: Path) -> None:
         conn.close()
 
 
+def partial_mover_snapshot_preserves_missing_data(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    old_timestamp = "2026-01-01 00:00:00 UTC"
+    new_timestamp = "2026-01-02 00:00:00 UTC"
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO settings VALUES ('locations_last_updated', ?)", (old_timestamp,))
+        conn.execute("INSERT INTO shops (Name, `Column`, Row) VALUES ('Known Shop', 'A', '1st')")
+        conn.execute("INSERT INTO guilds (Name, `Column`, Row, next_update) VALUES ('Known Guild', 'B', '2nd', '2026-01-03')")
+
+    def assert_saved_state(shop_location, guild_location, timestamp):
+        conn = sqlite3.connect(db)
+        try:
+            assert conn.execute("SELECT `Column`, Row FROM shops").fetchone() == shop_location
+            assert conn.execute("SELECT `Column`, Row, next_update FROM guilds").fetchone() == guild_location
+            assert conn.execute("SELECT setting_value FROM settings").fetchone() == (timestamp,)
+        finally:
+            conn.close()
+
+    FakeMap(db).update({"buildings": {}, "last_updated": new_timestamp})
+    assert_saved_state(("A", "1st"), ("B", "2nd", "2026-01-03"), old_timestamp)
+
+    FakeMap(db).update({"shops": {}, "last_updated": new_timestamp})
+    assert_saved_state(("NA", "NA"), ("B", "2nd", "2026-01-03"), old_timestamp)
+
+    try:
+        FakeMap(db).update({"guilds": {}, "shops": {"Bad entry": []}, "last_updated": new_timestamp})
+    except ValueError as exc:
+        assert "shops" in str(exc)
+    else:
+        raise AssertionError("malformed mover entry was accepted")
+    assert_saved_state(("NA", "NA"), ("B", "2nd", "2026-01-03"), old_timestamp)
+
+    FakeMap(db).update({"shops": {}, "guilds": {}, "last_updated": new_timestamp})
+    assert_saved_state(("NA", "NA"), ("NA", "NA", None), new_timestamp)
+
+
+def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    timestamp = "2026-01-02 00:00:00 UTC"
+    buildings = {"bank": {"kind": "bank", "name": "Server Bank", "column": "A", "row": "1st"}}
+    partial = {"shops": {}, "buildings": buildings, "last_updated": timestamp}
+    app.update(partial)
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO banks VALUES ('Local Bank', 'B', '2nd')")
+        conn.execute("INSERT INTO guilds (Name, `Column`, Row) VALUES ('Known Guild', 'B', '2nd')")
+
+    app.update(partial)
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT Name FROM banks ORDER BY Name").fetchall() == [
+            ("Local Bank",), ("Server Bank",),
+        ]
+        assert conn.execute("SELECT * FROM settings").fetchall() == [
+            ("locations_buildings_last_updated", timestamp),
+        ]
+
+    app.update({**partial, "guilds": {"Known Guild": {"column": "C", "row": "3rd"}}})
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT Name FROM banks ORDER BY Name").fetchall() == [
+            ("Local Bank",), ("Server Bank",),
+        ]
+        assert conn.execute("SELECT `Column`, Row FROM guilds WHERE Name = 'Known Guild'").fetchone() == (
+            "C", "3rd",
+        )
+        assert dict(conn.execute("SELECT * FROM settings")) == {
+            "locations_buildings_last_updated": timestamp,
+            "locations_last_updated": timestamp,
+        }
+
+
+def rollback_writer_invalidates_buildings_revision(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    snapshot = {
+        "shops": {},
+        "last_updated": "2026-01-02 00:00:00 UTC",
+        "buildings": {"bank": {"kind": "bank", "name": "Current Bank", "column": "A", "row": "1st"}},
+    }
+    app.update(snapshot)
+
+    # The older writer replaces the tables and updates the shared timestamp
+    # without knowing about the separate buildings revision.
+    with sqlite3.connect(db) as conn:
+        for table in BUILDING_TABLES:
+            conn.execute(f"DELETE FROM {table}")
+        conn.execute("INSERT INTO banks VALUES ('Rollback Bank', 'B', '2nd')")
+        conn.execute("INSERT INTO settings VALUES ('locations_last_updated', '2026-01-01 00:00:00 UTC')")
+
+    app.update(snapshot)
+    assert_building_snapshot(db, ("Current Bank", "A", "1st"))
+
+
+def corrected_building_revision_recovers_from_future_timestamp(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+
+    def apply_bank(name, revision):
+        app.update({
+            "shops": {},
+            "last_updated": revision,
+            "buildings": {"bank": {"kind": "bank", "name": name, "column": "A", "row": "1st"}},
+        })
+
+    future = "9999-01-01 00:00:00 UTC"
+    apply_bank("Future Bank", future)
+    assert_building_snapshot(db, ("Future Bank", "A", "1st"))
+    with sqlite3.connect(db) as conn:
+        # Kept only as a replay marker; it never parses as a revision.
+        assert conn.execute(
+            "SELECT setting_value FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
+        ).fetchone() == ("untrusted:" + future,)
+        assert conn.execute(
+            "SELECT * FROM settings WHERE setting_name = 'locations_last_updated'"
+        ).fetchone() is None
+        # Simulate a future marker saved by an earlier build.
+        conn.execute("INSERT OR REPLACE INTO settings VALUES ('locations_buildings_last_updated', ?)", (future,))
+
+    apply_bank("Corrected Bank", "2026-01-02 00:00:00 UTC")
+    apply_bank("Older Bank", "2026-01-01 00:00:00 UTC")
+    assert_building_snapshot(db, ("Corrected Bank", "A", "1st"))
+
+
+def replayed_future_snapshot_keeps_local_discoveries(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    snapshot = {
+        "shops": {},
+        "last_updated": "9999-01-01 00:00:00 UTC",
+        "buildings": {"bank": {"kind": "bank", "name": "Server Bank", "column": "A", "row": "1st"}},
+    }
+    app.update(snapshot)
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO banks VALUES ('Local Bank', 'B', '2nd')")
+    app.update(snapshot)
+    with sqlite3.connect(db) as conn:
+        banks = sorted(conn.execute("SELECT Name FROM banks").fetchall())
+    assert banks == [("Local Bank",), ("Server Bank",)], banks
+
+
+def untrusted_revision_never_becomes_a_watermark(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+
+    def apply_bank(name, revision):
+        app.update({
+            "shops": {},
+            "last_updated": revision,
+            "buildings": {"bank": {"kind": "bank", "name": name, "column": "A", "row": "1st"}},
+        })
+
+    # At 12:00 a snapshot dated 12:20 is beyond the skew allowance.
+    app.clock = datetime(2026, 1, 1, 12, 0, 0)
+    apply_bank("Future Bank", "2026-01-01 12:20:00 UTC")
+    # At 12:16 the stored 12:20 would be inside the allowance; a corrected
+    # snapshot dated 12:16 must still replace it.
+    app.clock = datetime(2026, 1, 1, 12, 16, 0)
+    apply_bank("Corrected Bank", "2026-01-01 12:16:00 UTC")
+    assert_building_snapshot(db, ("Corrected Bank", "A", "1st"))
+
+
+def invalid_shared_timestamp_is_not_stored(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+
+    def stored():
+        with sqlite3.connect(db) as conn:
+            row = conn.execute(
+                "SELECT setting_value FROM settings WHERE setting_name = 'locations_last_updated'"
+            ).fetchone()
+        return row[0] if row else None
+
+    for bad in ("9999-01-01 00:00:00 UTC", "not a timestamp", 1767225600):
+        app.update({"shops": {}, "guilds": {}, "last_updated": bad})
+        assert stored() is None, f"{bad!r} must not become the shared watermark"
+
+    valid = "2026-01-02 00:00:00 UTC"
+    app.update({"shops": {}, "guilds": {}, "last_updated": valid})
+    assert stored() == valid, "a valid timestamp is still recorded for cooldown suppression"
+
+
+def timestamp_advanced_ignores_invalid_baseline(_root: Path) -> None:
+    ns = load_server_timestamp_helpers({})
+    advanced = ns["_timestamp_advanced"]
+    valid = "2026-01-02 00:00:00 UTC"
+    # A valid stored watermark still suppresses an unchanged or older cooldown.
+    assert not advanced(valid, valid)
+    assert not advanced("2026-01-01 00:00:00 UTC", valid)
+    assert advanced("2026-01-03 00:00:00 UTC", valid)
+    # A future or malformed value stored by an earlier build can't block a
+    # corrected snapshot.
+    assert advanced(valid, "9999-01-01 00:00:00 UTC")
+    assert advanced(valid, "garbage")
+    # A missing server value is never fresh; a bad one can't prove "unchanged".
+    assert not advanced(None, valid)
+    assert advanced("9999-01-01 00:00:00 UTC", valid)
+    # Unpadded fields would break the fixed-width ordering.
+    assert ns["_parse_server_timestamp"]("2026-1-2 00:00:00 UTC") is None
+    assert ns["_parse_server_timestamp"]("2026-01-02 0:00:00 UTC") is None
+    # An unchanged malformed value is not progress, so a triggered scrape
+    # keeps polling instead of applying the pre-trigger download.
+    assert not advanced("garbage", "garbage")
+    assert not advanced("9999-01-01 00:00:00 UTC", "9999-01-01 00:00:00 UTC")
+    # Small clock skew still parses as valid.
+    near = (datetime.now(timezone.utc) + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S UTC")
+    assert ns["_parse_server_timestamp"](near) is not None
+
+
+def startup_close_waits_for_worker(_root: Path) -> None:
+    if not _qt_widgets():
+        raise AssertionError("Qt is required for the startup shutdown check")
+    # Qt can abort the process if a live child QThread is destroyed.
+    probe = """
+import runpy
+import sys
+from threading import Event
+from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
+from PySide6.QtWidgets import QApplication, QMainWindow
+
+app_class = runpy.run_path(sys.argv[1])["RBCCommunityMap"]
+entered = Event()
+release = Event()
+interrupted = []
+
+class SlowWorker(QObject):
+    finished = Signal(bool, str)
+
+    def __init__(self, app):
+        super().__init__()
+
+    @Slot()
+    def run(self):
+        entered.set()
+        assert release.wait(5), "test never released the worker"
+        interrupted.append(QThread.currentThread().isInterruptionRequested())
+        self.finished.emit(False, "Canceled")
+
+class Window(app_class):
+    def __init__(self):
+        QMainWindow.__init__(self)
+
+    def _set_status(self, message):
+        pass
+
+app_class._start_startup_update.__globals__["StartupUpdateWorker"] = SlowWorker
+app = QApplication([])
+window = Window()
+window.show()
+window._start_startup_update()
+assert entered.wait(5), "startup worker did not run"
+assert not window.close(), "closing must wait for the worker"
+assert window.isVisible(), "the last window must keep the event loop alive"
+QTimer.singleShot(0, release.set)
+QTimer.singleShot(6000, app.quit)
+assert app.exec() == 0
+assert interrupted == [True]
+assert window.startup_thread is None and not window.isVisible()
+"""
+    env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
+    result = subprocess.run(
+        [sys.executable, "-c", probe, str(MAIN)],
+        env=env, capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 0, f"shutdown check exited {result.returncode}: {result.stderr}"
+
+
 def run_case(name, case) -> None:
     temp = tempfile.mkdtemp()
     try:
@@ -616,6 +905,15 @@ for case in (
     shops_remain_available_without_coordinates,
     shop_viewer_displays_unknown_coordinates_as_blank,
     malformed_payload_is_reported,
+    partial_mover_snapshot_preserves_missing_data,
+    repeated_partial_snapshot_preserves_new_buildings,
+    rollback_writer_invalidates_buildings_revision,
+    corrected_building_revision_recovers_from_future_timestamp,
+    replayed_future_snapshot_keeps_local_discoveries,
+    untrusted_revision_never_becomes_a_watermark,
+    invalid_shared_timestamp_is_not_stored,
+    timestamp_advanced_ignores_invalid_baseline,
+    startup_close_waits_for_worker,
     manual_update_reports_database_failure,
     startup_worker_reports_database_failure,
     missing_buildings_preserves_local_data,

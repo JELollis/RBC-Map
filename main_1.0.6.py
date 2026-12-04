@@ -3302,21 +3302,57 @@ def _fetch_locations_json(timeout: int) -> dict:
         raise ValueError("Invalid JSON received from locations endpoint") from exc
 
 
+# How far ahead of this machine's clock a server timestamp may be and still
+# count as valid, so ordinary clock skew doesn't reject a fresh snapshot.
+SERVER_TIMESTAMP_SKEW = timedelta(minutes=5)
+# Prefix for a building replay marker whose timestamp was untrusted when
+# applied; the prefix keeps it from ever parsing as a revision.
+UNTRUSTED_REVISION_PREFIX = "untrusted:"
+_SERVER_TIMESTAMP_SHAPE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC", re.ASCII)
+
+
+def _parse_server_timestamp(value, now: datetime | None = None) -> datetime | None:
+    """Parse the bot's ``last_updated`` value, or return ``None`` if unusable.
+
+    The bot writes ``"%Y-%m-%d %H:%M:%S UTC"``. Anything else, and any value
+    further in the future than ``SERVER_TIMESTAMP_SKEW``, is rejected so a bad
+    server clock can't be stored as a watermark that blocks later snapshots.
+    """
+    # strptime accepts unpadded fields ("2026-1-2 0:0:0 UTC"), which would
+    # break the fixed-width ordering, so require the exact shape first.
+    if not isinstance(value, str) or not _SERVER_TIMESTAMP_SHAPE.fullmatch(value):
+        return None
+    try:
+        parsed = datetime.strptime(value, "%Y-%m-%d %H:%M:%S UTC")
+    except ValueError:
+        return None
+    if now is None:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+    if parsed > now + SERVER_TIMESTAMP_SKEW:
+        return None
+    return parsed
+
+
 def _timestamp_advanced(latest_ts, baseline_ts) -> bool:
     """True only if ``latest_ts`` is present and strictly newer than baseline.
 
-    The bot writes ``last_updated`` as a fixed-width ``"%Y-%m-%d %H:%M:%S UTC"``
-    string, which sorts chronologically, so a lexicographic compare is a time
-    compare. A missing/blank ``latest_ts`` is never treated as fresh, and an
+    A missing/blank ``latest_ts`` is never treated as fresh, and an
     equal-or-older timestamp (e.g. a stale cached generation) does not count as
-    progress — only a genuinely newer value does. If there is no baseline (no
-    prior timestamp to advance past), any present timestamp counts.
+    progress — only a genuinely newer value does. If there is no usable
+    baseline (none stored, or an invalid/future value stored by an older
+    build), any different timestamp counts, so a bad stored value can't
+    suppress a corrected snapshot. A present but invalid ``latest_ts`` that
+    differs from the baseline can't prove the data is unchanged, so it counts
+    as advanced too; an identical value never does, so a triggered scrape
+    keeps polling while the server still reports the pre-trigger value.
     """
-    if not latest_ts:
+    if not latest_ts or latest_ts == baseline_ts:
         return False
-    if not baseline_ts:
+    latest = _parse_server_timestamp(latest_ts)
+    baseline = _parse_server_timestamp(baseline_ts)
+    if latest is None or baseline is None:
         return True
-    return latest_ts > baseline_ts
+    return latest > baseline
 
 
 def _fetch_location_update_v2(
@@ -3486,6 +3522,7 @@ class StartupUpdateWorker(QObject):
     def run(self) -> None:
         """Fetch location data and write it to the DB, emitting result signals."""
         self.started.emit()
+        thread = QThread.currentThread()
 
         try:
             data = fetch_location_update(
@@ -3495,6 +3532,9 @@ class StartupUpdateWorker(QObject):
                 known_timestamp=self.app.get_locations_last_updated(),
             )
 
+            if thread.isInterruptionRequested():
+                self.finished.emit(False, "Startup update canceled")
+                return
             if data is None:
                 logging.info("[Startup] Local data already current; no update needed")
                 msg = "Data already up to date"
@@ -3506,10 +3546,11 @@ class StartupUpdateWorker(QObject):
             # Pull crowdsourced non-mover buildings regardless of the locations
             # cooldown (independent data set). Network + DB only here; the UI
             # redraw happens in _on_startup_update_finished on the main thread.
-            try:
-                self.app.fetch_and_merge_community_buildings(timeout=self.REQUEST_TIMEOUT)
-            except Exception as exc:
-                logging.warning("[Startup] Community buildings merge failed: %s", exc)
+            if not thread.isInterruptionRequested():
+                try:
+                    self.app.fetch_and_merge_community_buildings(timeout=self.REQUEST_TIMEOUT)
+                except Exception as exc:
+                    logging.warning("[Startup] Community buildings merge failed: %s", exc)
 
             self.finished.emit(True, msg)
 
@@ -3788,6 +3829,7 @@ class RBCCommunityMap(QMainWindow):
         Start the background startup data update worker.
         """
         try:
+            self._close_after_startup_update = False
             self.startup_worker = StartupUpdateWorker(self)
             self.startup_thread = QThread(self)
 
@@ -3797,6 +3839,7 @@ class RBCCommunityMap(QMainWindow):
 
             self.startup_worker.finished.connect(self.startup_thread.quit)
             self.startup_worker.finished.connect(self.startup_worker.deleteLater)
+            self.startup_thread.finished.connect(self._on_startup_thread_finished)
             self.startup_thread.finished.connect(self.startup_thread.deleteLater)
 
             self.startup_thread.start()
@@ -3804,6 +3847,26 @@ class RBCCommunityMap(QMainWindow):
 
         except Exception as e:
             logging.error(f"Failed to start startup update worker: {e}")
+
+    def closeEvent(self, event) -> None:
+        # The last window must stay open until its worker has finished. Leaving
+        # the Qt event loop sooner can destroy a running child QThread.
+        thread = getattr(self, "startup_thread", None)
+        if thread is not None and thread.isRunning():
+            event.ignore()
+            if not self._close_after_startup_update:
+                self._close_after_startup_update = True
+                thread.requestInterruption()
+                self._set_status("Closing after the startup update stops…")
+            return
+        super().closeEvent(event)
+
+    @pyqtSlot()
+    def _on_startup_thread_finished(self) -> None:
+        self.startup_thread = None
+        self.startup_worker = None
+        if self._close_after_startup_update:
+            self.close()
 
     def resizeEvent(self, event) -> None:
         """Keep the navigation panel usable as the window is resized."""
@@ -3916,6 +3979,8 @@ class RBCCommunityMap(QMainWindow):
         timer.start(max(1000, wait))
 
     def _on_startup_update_finished(self, ok: bool, msg: str):
+        if getattr(self, "_close_after_startup_update", False):
+            return
         # Refresh any UI that depends on DB state (no heavy work here)
         try:
             if hasattr(self, "refresh_all_dropdowns"):
@@ -8358,6 +8423,15 @@ class RBCCommunityMap(QMainWindow):
         while preserving Peacekeeper's Missions.
         """
         try:
+            mover_sections = {}
+            for table in MOVER_TABLES:
+                if table not in data:
+                    continue
+                section = data[table]
+                if not isinstance(section, dict) or any(not isinstance(entry, dict) for entry in section.values()):
+                    raise ValueError(f"Invalid {table} section in locations snapshot")
+                mover_sections[table] = section
+
             with sqlite3.connect(DB_PATH) as conn:
                 cursor = conn.cursor()
                 # Take the write lock before reading in-game sightings, so a
@@ -8377,25 +8451,26 @@ class RBCCommunityMap(QMainWindow):
                     cutoff = str(server_last_updated)[:19]
                     # Both clocks record whole seconds. Prefer a local sighting
                     # on a tie so a later observation in that second survives.
-                    for table in MOVER_TABLES:
+                    for table in mover_sections:
                         learned_after_snapshot[table] = cursor.execute(
                             f"SELECT Name, `Column`, Row, learned_at FROM {table} "
                             "WHERE learned_at >= ? AND `Column` <> 'NA' AND Row <> 'NA'",
                             (cutoff,),
                         ).fetchall()
 
-                # Clear old locations except Peacekeepers
-                cursor.execute("""
-                    UPDATE guilds
-                    SET `Column` = 'NA', `Row` = 'NA', `next_update` = ?, `last_scraped` = ?
-                    WHERE Name NOT LIKE 'Peacekeepers Mission%'""",
-                               (guilds_next, scrape_timestamp)
-                               )
-                cursor.execute("""
-                    UPDATE shops
-                    SET `Column` = 'NA', `Row` = 'NA', `next_update` = ?, `last_scraped` = ?""",
-                               (shops_next, scrape_timestamp)
-                               )
+                # A missing section says nothing about this dataset. An
+                # explicitly empty mapping still clears its old locations.
+                if "guilds" in mover_sections:
+                    cursor.execute("""
+                        UPDATE guilds
+                        SET `Column` = 'NA', `Row` = 'NA', `next_update` = ?, `last_scraped` = ?
+                        WHERE Name NOT LIKE 'Peacekeepers Mission%'""",
+                                   (guilds_next, scrape_timestamp))
+                if "shops" in mover_sections:
+                    cursor.execute("""
+                        UPDATE shops
+                        SET `Column` = 'NA', `Row` = 'NA', `next_update` = ?, `last_scraped` = ?""",
+                                   (shops_next, scrape_timestamp))
 
                 # Two feed spellings of one place resolve to the same real name
                 # (AUD-059); a later one without a location must not overwrite
@@ -8406,7 +8481,7 @@ class RBCCommunityMap(QMainWindow):
                     return str(col or "NA").upper() != "NA" and str(row or "NA").upper() != "NA"
 
                 # Insert guilds
-                for key, entry in data.get("guilds", {}).items():
+                for key, entry in mover_sections.get("guilds", {}).items():
                     name = real_location_name("guild", entry.get("display", key))
                     col = entry.get("column", "NA")
                     row = entry.get("row", "NA")
@@ -8421,7 +8496,7 @@ class RBCCommunityMap(QMainWindow):
                                    )
 
                 # Insert shops
-                for key, entry in data.get("shops", {}).items():
+                for key, entry in mover_sections.get("shops", {}).items():
                     name = real_location_name("shop", entry.get("display", key))
                     col = entry.get("column", "NA")
                     row = entry.get("row", "NA")
@@ -8489,10 +8564,72 @@ class RBCCommunityMap(QMainWindow):
                 # snapshot if any server-owned entry is malformed, so a mixed
                 # valid/malformed response cannot erase known locations.
                 if valid_buildings and not malformed_buildings:
-                    for table in ("banks", "taverns", "transits", "userbuildings", "placesofinterest"):
-                        cursor.execute(f"DELETE FROM {table}")
-                    for kind, name, col, row in valid_buildings:
-                        self._upsert_building(cursor, kind, name, col, row)
+                    building_tables = ("banks", "taverns", "transits", "userbuildings", "placesofinterest")
+                    # Older versions replace these tables without updating the
+                    # marker. Persist invalidation in SQLite so it still runs
+                    # after a rollback to an older app using the same file.
+                    installed_triggers = {
+                        name for (name,) in cursor.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+                    }
+                    for table in building_tables:
+                        trigger = f"invalidate_building_revision_{table}"
+                        if trigger not in installed_triggers:
+                            cursor.execute(
+                                "DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
+                            )
+                            cursor.execute(f"""
+                                CREATE TRIGGER {trigger} AFTER DELETE ON {table}
+                                BEGIN
+                                    DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated';
+                                END
+                            """)
+                    # A partial mover feed may be fetched again at the same
+                    # revision. Replacing buildings twice would erase local
+                    # discoveries learned after the first replacement.
+                    def comparable_revision(value):
+                        # A bad server clock must not block corrected snapshots.
+                        return _parse_server_timestamp(
+                            value, datetime.strptime(scrape_timestamp, "%Y-%m-%d %H:%M:%S")
+                        )
+
+                    building_revision = comparable_revision(server_last_updated)
+                    stored_revision = cursor.execute(
+                        "SELECT setting_value FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
+                    ).fetchone()
+                    last_building_revision = comparable_revision(stored_revision[0]) if stored_revision else None
+                    # The exact revision already applied is a replay, even when
+                    # its timestamp is untrusted (e.g. ahead of this clock), so
+                    # it must not erase discoveries made since that apply.
+                    # An untrusted value is stored with a prefix so it can mark
+                    # a replay but never becomes an ordering revision later,
+                    # even once the clock catches up with it.
+                    replay_markers = (
+                        {server_last_updated, UNTRUSTED_REVISION_PREFIX + server_last_updated}
+                        if isinstance(server_last_updated, str) and server_last_updated else set()
+                    )
+                    replayed = stored_revision is not None and stored_revision[0] in replay_markers
+                    if not replayed and (
+                        building_revision is None or last_building_revision is None
+                        or building_revision > last_building_revision
+                    ):
+                        for table in building_tables:
+                            cursor.execute(f"DELETE FROM {table}")
+                        for kind, name, col, row in valid_buildings:
+                            self._upsert_building(cursor, kind, name, col, row)
+                        # Record the revision only if it was valid when
+                        # applied; otherwise record a prefixed replay marker
+                        # that can't block a different, corrected snapshot.
+                        if replay_markers:
+                            marker = (server_last_updated if building_revision is not None
+                                      else UNTRUSTED_REVISION_PREFIX + server_last_updated)
+                            cursor.execute(
+                                """
+                                INSERT INTO settings (setting_name, setting_value)
+                                VALUES ('locations_buildings_last_updated', ?)
+                                ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
+                                """,
+                                (marker,),
+                            )
                 elif server_buildings is not None:
                     logging.warning(
                         "Ignoring incomplete building snapshot; preserving local building data"
@@ -8501,7 +8638,11 @@ class RBCCommunityMap(QMainWindow):
                 # Record the server's own data timestamp so later /refresh
                 # "cooldown" responses can be compared against what we hold
                 # (see get_locations_last_updated / fetch_location_update).
-                if server_last_updated:
+                # Partial snapshots cannot advance the shared mover watermark,
+                # and neither can an invalid or future timestamp, which would
+                # make every later cooldown look "not newer" and block recovery.
+                if (_parse_server_timestamp(server_last_updated) is not None
+                        and len(mover_sections) == len(MOVER_TABLES)):
                     cursor.execute(
                         """
                         INSERT INTO settings (setting_name, setting_value)
