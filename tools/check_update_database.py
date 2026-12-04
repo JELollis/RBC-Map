@@ -122,7 +122,7 @@ def load_update_method():
     ]
     assert len(map_assignments) == 1, "expected one BUILDING_CLASS_MAP assignment"
     building_map = ast.literal_eval(map_assignments[0].value)
-    expiry_helpers = {"_mover_default_deadline_sql", "expire_moved_locations"}
+    expiry_helpers = {"_mover_default_deadline_sql", "expire_moved_locations", "ensure_building_revision_triggers"}
     expiry = [
         node for node in ast.walk(tree)
         if isinstance(node, ast.FunctionDef) and node.name in expiry_helpers
@@ -401,6 +401,7 @@ def shops_remain_available_without_coordinates(root: Path) -> None:
         GUILD_NAMES=(),
         ensure_mover_learned_at=lambda _conn: None,
         ensure_mover_schedule_triggers=lambda _conn: None,
+        ensure_building_revision_triggers=lambda _conn: None,
         expire_moved_locations=lambda _conn, _now: False,
         merge_location_name_variants=lambda _conn: 0,
         utc_now_text=lambda: "2026-01-01 00:00:00",

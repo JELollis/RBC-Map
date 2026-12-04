@@ -2736,6 +2736,96 @@ def seed_packaged_css_profiles(conn: sqlite3.Connection) -> None:
         conn.execute("INSERT OR REPLACE INTO settings (setting_name, setting_value) VALUES (?, '1')", (marker,))
 
 
+def ensure_building_revision_triggers(conn: sqlite3.Connection) -> None:
+    """Install revision invalidation before any building duplicate cleanup."""
+    cursor = conn.cursor()
+    building_tables = ("banks", "taverns", "transits", "userbuildings", "placesofinterest")
+    # Older versions replace these tables without updating the
+    # marker. Persist invalidation in SQLite so it still runs
+    # after a rollback to an older app using the same file.
+    installed_triggers = {
+        name: (sql or "")
+        for name, sql in cursor.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
+        )
+    }
+    # Literal SQL rather than an interpolated table name (CWE-89).
+    # The trigger clears the stored revision only when a table is
+    # emptied: merging duplicate sightings deletes single rows
+    # outside this snapshot path, and that alone must not
+    # invalidate the revision the next same-revision refresh
+    # compares against.
+    revision_triggers = {
+        "banks": """CREATE TRIGGER invalidate_building_revision_banks
+            AFTER DELETE ON banks
+            BEGIN
+                DELETE FROM settings
+                 WHERE setting_name = 'locations_buildings_last_updated'
+                   AND NOT EXISTS (SELECT 1 FROM banks);
+            END""",
+        "taverns": """CREATE TRIGGER invalidate_building_revision_taverns
+            AFTER DELETE ON taverns
+            BEGIN
+                DELETE FROM settings
+                 WHERE setting_name = 'locations_buildings_last_updated'
+                   AND NOT EXISTS (SELECT 1 FROM taverns);
+            END""",
+        "transits": """CREATE TRIGGER invalidate_building_revision_transits
+            AFTER DELETE ON transits
+            BEGIN
+                DELETE FROM settings
+                 WHERE setting_name = 'locations_buildings_last_updated'
+                   AND NOT EXISTS (SELECT 1 FROM transits);
+            END""",
+        "userbuildings": """CREATE TRIGGER invalidate_building_revision_userbuildings
+            AFTER DELETE ON userbuildings
+            BEGIN
+                DELETE FROM settings
+                 WHERE setting_name = 'locations_buildings_last_updated'
+                   AND NOT EXISTS (SELECT 1 FROM userbuildings);
+            END""",
+        "placesofinterest": """CREATE TRIGGER invalidate_building_revision_placesofinterest
+            AFTER DELETE ON placesofinterest
+            BEGIN
+                DELETE FROM settings
+                 WHERE setting_name = 'locations_buildings_last_updated'
+                   AND NOT EXISTS (SELECT 1 FROM placesofinterest);
+            END""",
+    }
+    # A database written by the previous build already holds
+    # these triggers with the unconditional body, so a name
+    # check alone would keep the old definition forever.
+    # Replace any trigger whose stored text is not this one.
+    revision_trigger_drops = {
+        "banks": "DROP TRIGGER IF EXISTS invalidate_building_revision_banks",
+        "taverns": "DROP TRIGGER IF EXISTS invalidate_building_revision_taverns",
+        "transits": "DROP TRIGGER IF EXISTS invalidate_building_revision_transits",
+        "userbuildings": "DROP TRIGGER IF EXISTS invalidate_building_revision_userbuildings",
+        "placesofinterest": "DROP TRIGGER IF EXISTS invalidate_building_revision_placesofinterest",
+    }
+    for table in building_tables:
+        stored_trigger = installed_triggers.get(
+            f"invalidate_building_revision_{table}"
+        )
+        if stored_trigger is not None and "NOT EXISTS" in stored_trigger:
+            continue
+        if stored_trigger is None:
+            # No trigger at all: a build older than this one may
+            # have replaced these tables without clearing the
+            # revision, so the stored value cannot be trusted.
+            cursor.execute(
+                "DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
+            )
+        else:
+            # Only the definition is outdated. The stored
+            # revision still describes the rows in the table, so
+            # keep it: clearing it here would let a
+            # same-revision feed replace the tables and drop
+            # discoveries the snapshot does not contain.
+            cursor.execute(revision_trigger_drops[table])
+        cursor.execute(revision_triggers[table])
+
+
 def initialize_database(db_path: str = DB_PATH) -> bool:
     """
     Initialize the SQLite database with the required schema and data.
@@ -2757,6 +2847,7 @@ def initialize_database(db_path: str = DB_PATH) -> bool:
             ensure_location_indexes(conn)
             ensure_mover_learned_at(conn)
             ensure_mover_schedule_triggers(conn)
+            ensure_building_revision_triggers(conn)
             insert_initial_data(conn)                 # THEN populate defaults
             seed_packaged_css_profiles(conn)
             conn.execute(
@@ -8695,90 +8786,7 @@ class RBCCommunityMap(QMainWindow):
                 # valid/malformed response cannot erase known locations.
                 if valid_buildings and not malformed_buildings:
                     building_tables = ("banks", "taverns", "transits", "userbuildings", "placesofinterest")
-                    # Older versions replace these tables without updating the
-                    # marker. Persist invalidation in SQLite so it still runs
-                    # after a rollback to an older app using the same file.
-                    installed_triggers = {
-                        name: (sql or "")
-                        for name, sql in cursor.execute(
-                            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
-                        )
-                    }
-                    # Literal SQL rather than an interpolated table name (CWE-89).
-                    # The trigger clears the stored revision only when a table is
-                    # emptied: merging duplicate sightings deletes single rows
-                    # outside this snapshot path, and that alone must not
-                    # invalidate the revision the next same-revision refresh
-                    # compares against.
-                    revision_triggers = {
-                        "banks": """CREATE TRIGGER invalidate_building_revision_banks
-                            AFTER DELETE ON banks
-                            BEGIN
-                                DELETE FROM settings
-                                 WHERE setting_name = 'locations_buildings_last_updated'
-                                   AND NOT EXISTS (SELECT 1 FROM banks);
-                            END""",
-                        "taverns": """CREATE TRIGGER invalidate_building_revision_taverns
-                            AFTER DELETE ON taverns
-                            BEGIN
-                                DELETE FROM settings
-                                 WHERE setting_name = 'locations_buildings_last_updated'
-                                   AND NOT EXISTS (SELECT 1 FROM taverns);
-                            END""",
-                        "transits": """CREATE TRIGGER invalidate_building_revision_transits
-                            AFTER DELETE ON transits
-                            BEGIN
-                                DELETE FROM settings
-                                 WHERE setting_name = 'locations_buildings_last_updated'
-                                   AND NOT EXISTS (SELECT 1 FROM transits);
-                            END""",
-                        "userbuildings": """CREATE TRIGGER invalidate_building_revision_userbuildings
-                            AFTER DELETE ON userbuildings
-                            BEGIN
-                                DELETE FROM settings
-                                 WHERE setting_name = 'locations_buildings_last_updated'
-                                   AND NOT EXISTS (SELECT 1 FROM userbuildings);
-                            END""",
-                        "placesofinterest": """CREATE TRIGGER invalidate_building_revision_placesofinterest
-                            AFTER DELETE ON placesofinterest
-                            BEGIN
-                                DELETE FROM settings
-                                 WHERE setting_name = 'locations_buildings_last_updated'
-                                   AND NOT EXISTS (SELECT 1 FROM placesofinterest);
-                            END""",
-                    }
-                    # A database written by the previous build already holds
-                    # these triggers with the unconditional body, so a name
-                    # check alone would keep the old definition forever.
-                    # Replace any trigger whose stored text is not this one.
-                    revision_trigger_drops = {
-                        "banks": "DROP TRIGGER IF EXISTS invalidate_building_revision_banks",
-                        "taverns": "DROP TRIGGER IF EXISTS invalidate_building_revision_taverns",
-                        "transits": "DROP TRIGGER IF EXISTS invalidate_building_revision_transits",
-                        "userbuildings": "DROP TRIGGER IF EXISTS invalidate_building_revision_userbuildings",
-                        "placesofinterest": "DROP TRIGGER IF EXISTS invalidate_building_revision_placesofinterest",
-                    }
-                    for table in building_tables:
-                        stored_trigger = installed_triggers.get(
-                            f"invalidate_building_revision_{table}"
-                        )
-                        if stored_trigger is not None and "NOT EXISTS" in stored_trigger:
-                            continue
-                        if stored_trigger is None:
-                            # No trigger at all: a build older than this one may
-                            # have replaced these tables without clearing the
-                            # revision, so the stored value cannot be trusted.
-                            cursor.execute(
-                                "DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
-                            )
-                        else:
-                            # Only the definition is outdated. The stored
-                            # revision still describes the rows in the table, so
-                            # keep it: clearing it here would let a
-                            # same-revision feed replace the tables and drop
-                            # discoveries the snapshot does not contain.
-                            cursor.execute(revision_trigger_drops[table])
-                        cursor.execute(revision_triggers[table])
+                    ensure_building_revision_triggers(conn)
                     # A partial mover feed may be fetched again at the same
                     # revision. Replacing buildings twice would erase local
                     # discoveries learned after the first replacement.
@@ -10929,37 +10937,12 @@ class SetDestinationDialog(QDialog):
     def load_next_move_times(self) -> None:
         try:
             with sqlite3.connect(DB_PATH) as conn:
-                cursor = conn.cursor()
-
-                cursor.execute(
-                    """
-                    SELECT next_update, last_scraped
-                    FROM guilds
-                    WHERE next_update IS NOT NULL AND last_scraped IS NOT NULL
-                    ORDER BY next_update ASC
-                    LIMIT 1
-                    """
-                )
-                res = cursor.fetchone()
-                self.next_guild_update = (
-                    datetime.strptime(res[0], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-                    if res else None
-                )
-
-                cursor.execute(
-                    """
-                    SELECT next_update, last_scraped
-                    FROM shops
-                    WHERE next_update IS NOT NULL AND last_scraped IS NOT NULL
-                    ORDER BY next_update ASC
-                    LIMIT 1
-                    """
-                )
-                res = cursor.fetchone()
-                self.next_shop_update = (
-                    datetime.strptime(res[0], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-                    if res else None
-                )
+                for table, attr in (("guilds", "next_guild_update"), ("shops", "next_shop_update")):
+                    (move_at,) = conn.execute(f"SELECT {_mover_default_deadline_sql(table)}").fetchone()
+                    setattr(
+                        self, attr,
+                        datetime.strptime(move_at, MOVE_TIME_FORMAT).replace(tzinfo=timezone.utc) if move_at else None,
+                    )
         except Exception as e:
             logging.error(f"Failed to load next move times: {e}")
             self.next_guild_update = None
@@ -11380,21 +11363,10 @@ class ShoppingListTool(QDialog):
     def load_shop_move_time(self) -> None:
         try:
             with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute(
-                    """
-                    SELECT next_update
-                    FROM shops
-                    WHERE next_update IS NOT NULL
-                    ORDER BY next_update ASC
-                    LIMIT 1
-                    """
+                (move_at,) = conn.execute(f"SELECT {_mover_default_deadline_sql('shops')}").fetchone()
+                self.next_shop_update = (
+                    datetime.strptime(move_at, MOVE_TIME_FORMAT).replace(tzinfo=timezone.utc) if move_at else None
                 )
-                row = cursor.fetchone()
-                if row:
-                    self.next_shop_update = datetime.strptime(
-                        row[0], "%Y-%m-%d %H:%M:%S"
-                    ).replace(tzinfo=timezone.utc)
         except Exception:
             self.next_shop_update = None
 
@@ -12040,23 +12012,10 @@ class PowersDialog(QDialog):
     def _load_guild_move_time(self) -> None:
         try:
             with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute(
-                    """
-                    SELECT next_update
-                    FROM guilds
-                    WHERE next_update IS NOT NULL
-                    ORDER BY next_update ASC
-                    LIMIT 1
-                    """
+                (move_at,) = conn.execute(f"SELECT {_mover_default_deadline_sql('guilds')}").fetchone()
+                self.next_guild_update = (
+                    datetime.strptime(move_at, MOVE_TIME_FORMAT).replace(tzinfo=timezone.utc) if move_at else None
                 )
-                row = cursor.fetchone()
-                if row:
-                    self.next_guild_update = datetime.strptime(
-                        row[0], "%Y-%m-%d %H:%M:%S"
-                    ).replace(tzinfo=timezone.utc)
-                else:
-                    self.next_guild_update = None
         except Exception:
             self.next_guild_update = None
 

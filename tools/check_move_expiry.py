@@ -20,7 +20,7 @@ MAIN = main_path()
 TREE = ast.parse(MAIN.read_text(encoding="utf-8"))
 MODULE_FUNCTIONS = {
     "utc_now_text", "ensure_mover_learned_at", "ensure_mover_schedule_triggers", "_mover_default_deadline_sql",
-    "expire_moved_locations", "next_move_time",
+    "expire_moved_locations", "next_move_time", "ensure_building_revision_triggers",
 }
 MODULE_CONSTANTS = {"MOVER_TABLES", "MOVE_TIME_FORMAT", "MOVE_EXPIRY_RECHECK_MS", "BUILDING_CLASS_MAP", "MAP_DATA_LOCK"}
 
@@ -358,6 +358,36 @@ def check_legacy_writer_invalidates_default() -> None:
                     assert _locations(conn, table)["Local Place"] == ("NA", "NA")
             finally:
                 conn.close()
+
+
+def check_countdown_uses_feed_schedule() -> None:
+    ns = _namespace(DB_PATH=None)
+    methods = []
+    for class_name, method_name in (("SetDestinationDialog", "load_next_move_times"),
+                                    ("ShoppingListTool", "load_shop_move_time"),
+                                    ("PowersDialog", "_load_guild_move_time")):
+        cls = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == class_name)
+        methods.append(next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == method_name))
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), ns)
+    conn = _db()
+    conn.execute("UPDATE guilds SET next_update = ?", (MOVE,))
+    later = "2026-12-02 09:40:00"
+    conn.executemany("INSERT INTO settings VALUES (?, ?)",
+                     [("shops_move_deadline", later), ("guilds_move_deadline", later)])
+    ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+    dialog = SimpleNamespace(db_path=None, next_shop_update=None, next_guild_update=None)
+    def check(expected):
+        ns["load_next_move_times"](dialog)
+        assert dialog.next_shop_update == dialog.next_guild_update == expected
+        ns["load_shop_move_time"](dialog)
+        ns["_load_guild_move_time"](dialog)
+        assert dialog.next_shop_update == dialog.next_guild_update == expected
+    check(datetime.strptime(later, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc))
+    conn.execute("UPDATE settings SET setting_value = ''")
+    check(None)  # no schedule; stale row deadlines are not the feed schedule
+    conn.execute("DELETE FROM settings")
+    check(datetime.strptime(MOVE, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc))
+    conn.close()
 
 
 def check_timer_and_refresh() -> None:
@@ -724,6 +754,7 @@ def main() -> None:
     check_sync_keeps_local_only_deadline()
     check_retained_deadline_does_not_become_the_default()
     check_legacy_writer_invalidates_default()
+    check_countdown_uses_feed_schedule()
     check_timer_and_refresh()
     check_first_pass_with_nothing_to_clear()
     check_sync_takes_write_lock()

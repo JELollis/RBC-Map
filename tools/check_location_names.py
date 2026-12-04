@@ -149,6 +149,52 @@ def check_cleanup(ns: dict) -> None:
     )
 
 
+def check_startup_trigger_upgrade(ns: dict) -> None:
+    conn = _cleanup_db()
+    revision = "2026-01-02 00:00:00 UTC"
+    for table in ("banks", "taverns", "transits", "userbuildings", "placesofinterest"):
+        conn.execute(f"CREATE TRIGGER invalidate_building_revision_{table} AFTER DELETE ON {table} "
+                     "BEGIN DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'; END")
+    conn.execute("INSERT INTO settings VALUES ('locations_buildings_last_updated', ?)", (revision,))
+    conn.execute("INSERT INTO banks (Name, `Column`, Row) VALUES ('OmniBank', 'Cedar', '1st')")
+    conn.execute("INSERT INTO banks (Name, `Column`, Row) VALUES ('Local Bank', 'Ash', '2nd')")
+    conn.commit()
+    nodes = _module_nodes("ensure_building_revision_triggers", "initialize_database")
+    startup = dict(ns, sqlite3=sqlite3, DB_PATH=None,
+                   create_tables=lambda _: None, migrate_schema=lambda _: None,
+                   ensure_credential_namespace=lambda _: None, ensure_location_indexes=lambda _: None,
+                   ensure_mover_learned_at=lambda _: None, ensure_mover_schedule_triggers=lambda _: None,
+                   insert_initial_data=lambda _: None, seed_packaged_css_profiles=lambda _: None,
+                   expire_moved_locations=lambda *_: False, GUILD_NAMES=())
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MAIN), "exec"), startup)
+    startup["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+    assert startup["initialize_database"](None)
+    assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = 'locations_buildings_last_updated'").fetchone() == (revision,)
+    assert conn.execute("SELECT COUNT(*) FROM banks WHERE Name = 'OmniBank' AND `Column` = 'Cedar'").fetchone() == (1,)
+    assert conn.execute("SELECT COUNT(*) FROM banks WHERE Name = 'Local Bank'").fetchone() == (1,)
+    # Replaying the already applied snapshot after startup must keep the local bank.
+    from datetime import datetime, timezone
+    import threading
+    sync = load_location_name_helpers({"sqlite3": sqlite3, "logging": logging, "datetime": datetime,
+                                       "timezone": timezone, "MOVER_TABLES": ("shops", "guilds"),
+                                       "MAP_DATA_LOCK": threading.Lock(), "DB_PATH": None,
+                                       "BUILDING_CLASS_MAP": ns["BUILDING_CLASS_MAP"]})
+    load_server_timestamp_helpers(sync)
+    helpers = _module_nodes("_mover_default_deadline_sql", "expire_moved_locations", "ensure_building_revision_triggers")
+    exec(compile(ast.Module(body=[*helpers, _class_method("RBCCommunityMap", "update_database_with_json")],
+                            type_ignores=[]), str(MAIN), "exec"), sync)
+    sync["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+    window = SimpleNamespace(_move_expiry_refresh_owed=False, _map_data_generation=0)
+    sync["update_database_with_json"](window, {
+        "last_updated": revision,
+        "buildings": {"bank": {"kind": "bank", "name": "OmniBank", "column": "Cedar", "row": "1st"}},
+    })
+    assert conn.execute("SELECT COUNT(*) FROM banks WHERE Name = 'Local Bank'").fetchone() == (1,)
+    conn.execute("DELETE FROM banks")
+    assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = 'locations_buildings_last_updated'").fetchone() is None
+    conn.close()
+
+
 def _learner(ns: dict, conn: sqlite3.Connection) -> SimpleNamespace:
     methods = [_class_method("RBCCommunityMap", n) for n in
                ("_upsert_building", "_upsert_mover", "_building_display_name", "normalize_building_name")]
@@ -194,13 +240,13 @@ def check_learning(ns: dict) -> None:
     assert read('<span class="lair">deaths embrace\'s<br/>Shadow Keep</span>') == "deaths embrace's Shadow Keep"
     assert read('<span class="bank">$ BANK $</span>') == "OmniBank"
 
-    sync_ns = load_location_name_helpers({"logging": logging, "datetime": __import__("datetime").datetime,
+    sync_ns = load_location_name_helpers({"sqlite3": sqlite3, "logging": logging, "datetime": __import__("datetime").datetime,
                                           "timezone": __import__("datetime").timezone,
                                           "MOVER_TABLES": ("shops", "guilds"),
                                           "MAP_DATA_LOCK": __import__("threading").Lock(), "DB_PATH": None,
                                           "BUILDING_CLASS_MAP": ns["BUILDING_CLASS_MAP"]})
     load_server_timestamp_helpers(sync_ns)
-    expiry_helpers = {"_mover_default_deadline_sql", "expire_moved_locations"}
+    expiry_helpers = {"_mover_default_deadline_sql", "expire_moved_locations", "ensure_building_revision_triggers"}
     expiry_nodes = [node for node in TREE.body
                     if isinstance(node, ast.FunctionDef) and node.name in expiry_helpers]
     assert {node.name for node in expiry_nodes} == expiry_helpers
@@ -272,6 +318,7 @@ def main() -> int:
     ns = _namespace()
     check_real_names(ns)
     check_cleanup(ns)
+    check_startup_trigger_upgrade(ns)
     check_learning(_namespace())
     check_dropdown_order()
     print("location name checks passed")
