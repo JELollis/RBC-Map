@@ -122,6 +122,12 @@ def load_update_method():
     ]
     assert len(map_assignments) == 1, "expected one BUILDING_CLASS_MAP assignment"
     building_map = ast.literal_eval(map_assignments[0].value)
+    expiry_helpers = {"_mover_default_deadline_sql", "_mover_sighting_deadline_sql", "expire_moved_locations", "ensure_building_revision_triggers"}
+    expiry = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name in expiry_helpers
+    ]
+    assert {node.name for node in expiry} == expiry_helpers
     namespace = {
         "sqlite3": sqlite3,
         "datetime": datetime,
@@ -136,7 +142,7 @@ def load_update_method():
     }
     load_location_name_helpers(namespace)
     load_server_timestamp_helpers(namespace)
-    exec(compile(ast.Module(body=[methods[0]], type_ignores=[]), str(MAIN), "exec"), namespace)
+    exec(compile(ast.Module(body=[*expiry, methods[0]], type_ignores=[]), str(MAIN), "exec"), namespace)
     return namespace["update_database_with_json"], namespace
 
 
@@ -394,6 +400,8 @@ def shops_remain_available_without_coordinates(root: Path) -> None:
         seed_packaged_css_profiles=lambda _conn: None,
         GUILD_NAMES=(),
         ensure_mover_learned_at=lambda _conn: None,
+        ensure_mover_schedule_triggers=lambda _conn: None,
+        ensure_building_revision_triggers=lambda _conn: None,
         expire_moved_locations=lambda _conn, _now: False,
         merge_location_name_variants=lambda _conn: 0,
         utc_now_text=lambda: "2026-01-01 00:00:00",
@@ -624,25 +632,35 @@ def partial_mover_snapshot_preserves_missing_data(root: Path) -> None:
     make_database(db)
     old_timestamp = "2026-01-01 00:00:00 UTC"
     new_timestamp = "2026-01-02 00:00:00 UTC"
+    # A move time in the past is legitimately expired by the sync, so the
+    # fixture keeps its guild current to test only the omitted-section rule.
+    guild_move = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
     with sqlite3.connect(db) as conn:
         conn.execute("INSERT INTO settings VALUES ('locations_last_updated', ?)", (old_timestamp,))
+        conn.execute("INSERT INTO settings VALUES ('guilds_move_deadline', ?)", (guild_move,))
         conn.execute("INSERT INTO shops (Name, `Column`, Row) VALUES ('Known Shop', 'A', '1st')")
-        conn.execute("INSERT INTO guilds (Name, `Column`, Row, next_update) VALUES ('Known Guild', 'B', '2nd', '2026-01-03')")
+        conn.execute(
+            "INSERT INTO guilds (Name, `Column`, Row, next_update) VALUES ('Known Guild', 'B', '2nd', ?)",
+            (guild_move,),
+        )
 
-    def assert_saved_state(shop_location, guild_location, timestamp):
+    def assert_saved_state(shop_location, guild_location, timestamp, schedules):
         conn = sqlite3.connect(db)
         try:
             assert conn.execute("SELECT `Column`, Row FROM shops").fetchone() == shop_location
             assert conn.execute("SELECT `Column`, Row, next_update FROM guilds").fetchone() == guild_location
-            assert conn.execute("SELECT setting_value FROM settings").fetchone() == (timestamp,)
+            assert dict(conn.execute("SELECT setting_name, setting_value FROM settings")) == {
+                "locations_last_updated": timestamp, **schedules,
+            }
         finally:
             conn.close()
 
     FakeMap(db).update({"buildings": {}, "last_updated": new_timestamp})
-    assert_saved_state(("A", "1st"), ("B", "2nd", "2026-01-03"), old_timestamp)
+    assert_saved_state(("A", "1st"), ("B", "2nd", guild_move), old_timestamp, {"guilds_move_deadline": guild_move})
 
     FakeMap(db).update({"shops": {}, "last_updated": new_timestamp})
-    assert_saved_state(("NA", "NA"), ("B", "2nd", "2026-01-03"), old_timestamp)
+    partial_schedules = {"shops_move_deadline": "", "guilds_move_deadline": guild_move}
+    assert_saved_state(("NA", "NA"), ("B", "2nd", guild_move), old_timestamp, partial_schedules)
 
     try:
         FakeMap(db).update({"guilds": {}, "shops": {"Bad entry": []}, "last_updated": new_timestamp})
@@ -650,10 +668,11 @@ def partial_mover_snapshot_preserves_missing_data(root: Path) -> None:
         assert "shops" in str(exc)
     else:
         raise AssertionError("malformed mover entry was accepted")
-    assert_saved_state(("NA", "NA"), ("B", "2nd", "2026-01-03"), old_timestamp)
+    assert_saved_state(("NA", "NA"), ("B", "2nd", guild_move), old_timestamp, partial_schedules)
 
     FakeMap(db).update({"shops": {}, "guilds": {}, "last_updated": new_timestamp})
-    assert_saved_state(("NA", "NA"), ("NA", "NA", None), new_timestamp)
+    assert_saved_state(("NA", "NA"), ("NA", "NA", None), new_timestamp,
+                       {"shops_move_deadline": "", "guilds_move_deadline": ""})
 
 
 def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
@@ -673,9 +692,10 @@ def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
         assert conn.execute("SELECT Name FROM banks ORDER BY Name").fetchall() == [
             ("Local Bank",), ("Server Bank",),
         ]
-        assert conn.execute("SELECT * FROM settings").fetchall() == [
-            ("locations_buildings_last_updated", timestamp),
-        ]
+        assert dict(conn.execute("SELECT * FROM settings")) == {
+            "locations_buildings_last_updated": timestamp,
+            "shops_move_deadline": "",
+        }
 
     app.update({**partial, "guilds": {"Known Guild": {"column": "C", "row": "3rd"}}})
     with sqlite3.connect(db) as conn:
@@ -688,6 +708,8 @@ def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
         assert dict(conn.execute("SELECT * FROM settings")) == {
             "locations_buildings_last_updated": timestamp,
             "locations_last_updated": timestamp,
+            "shops_move_deadline": "",
+            "guilds_move_deadline": "",
         }
 
 
@@ -705,14 +727,364 @@ def rollback_writer_invalidates_buildings_revision(root: Path) -> None:
     # The older writer replaces the tables and updates the shared timestamp
     # without knowing about the separate buildings revision.
     with sqlite3.connect(db) as conn:
-        for table in BUILDING_TABLES:
-            conn.execute(f"DELETE FROM {table}")
+        for statement in (
+            "DELETE FROM banks",
+            "DELETE FROM taverns",
+            "DELETE FROM transits",
+            "DELETE FROM userbuildings",
+            "DELETE FROM placesofinterest",
+        ):
+            conn.execute(statement)
         conn.execute("INSERT INTO banks VALUES ('Rollback Bank', 'B', '2nd')")
         conn.execute("INSERT INTO settings VALUES ('locations_last_updated', '2026-01-01 00:00:00 UTC')")
 
     app.update(snapshot)
     assert_building_snapshot(db, ("Current Bank", "A", "1st"))
 
+
+def single_row_delete_keeps_buildings_revision(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    timestamp = "2026-01-02 00:00:00 UTC"
+    snapshot = {
+        "shops": {},
+        "last_updated": timestamp,
+        "buildings": {"bank": {"kind": "bank", "name": "Server Bank", "column": "A", "row": "1st"}},
+    }
+    app.update(snapshot)
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO banks VALUES ('Local Bank', 'B', '2nd')")
+
+    # Merging duplicate sightings deletes single rows outside the snapshot
+    # replacement. That alone must not invalidate the stored revision, or the
+    # next same-revision refresh would replace the tables and drop the bank
+    # learned in game since the first apply.
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO banks VALUES ('Duplicate Bank', 'B', '2nd')")
+        conn.execute("DELETE FROM banks WHERE Name = 'Duplicate Bank'")
+
+    app.update({
+        **snapshot,
+        "buildings": {"bank": {"kind": "bank", "name": "Other Bank", "column": "C", "row": "3rd"}},
+    })
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT Name FROM banks ORDER BY Name").fetchall() == [
+            ("Local Bank",), ("Server Bank",),
+        ]
+        assert dict(conn.execute("SELECT * FROM settings"))["locations_buildings_last_updated"] == timestamp
+
+    # Emptying a table is what a replacement, or an older writer, does, so it
+    # must still invalidate the revision and let the next apply through.
+    with sqlite3.connect(db) as conn:
+        conn.execute("DELETE FROM banks")
+    app.update(snapshot)
+    assert_building_snapshot(db, ("Server Bank", "A", "1st"))
+
+def untrusted_timestamp_keeps_local_sightings(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO shops (Name, `Column`, Row, next_update, last_scraped, learned_at) "
+            "VALUES ('Known Shop', 'C', '3rd', NULL, NULL, '2026-01-01 11:00:00')"
+        )
+
+    # The feed's timestamp cannot order the snapshot, so an in-game sighting
+    # must survive it instead of being cleared as older than a value that
+    # never passed.
+    app.update({
+        "shops": {"known": {"display": "Known Shop", "column": "NA", "row": "NA"}},
+        "last_updated": "9999-01-01 00:00:00 UTC",
+    })
+    with sqlite3.connect(db) as conn:
+        located = conn.execute(
+            "SELECT `Column`, Row FROM shops WHERE Name = 'Known Shop'"
+        ).fetchone()
+    assert located == ("C", "3rd"), located
+
+def trigger_upgrade_keeps_the_applied_revision(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    timestamp = "2026-01-02 00:00:00 UTC"
+    # A database from the previous build: the unconditional trigger, the
+    # revision it applied, and a building discovered since.
+    with sqlite3.connect(db) as conn:
+        for statement in (
+            "CREATE TRIGGER invalidate_building_revision_banks AFTER DELETE ON banks "
+            "BEGIN DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'; END",
+            "CREATE TRIGGER invalidate_building_revision_taverns AFTER DELETE ON taverns "
+            "BEGIN DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'; END",
+            "CREATE TRIGGER invalidate_building_revision_transits AFTER DELETE ON transits "
+            "BEGIN DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'; END",
+            "CREATE TRIGGER invalidate_building_revision_userbuildings AFTER DELETE ON userbuildings "
+            "BEGIN DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'; END",
+            "CREATE TRIGGER invalidate_building_revision_placesofinterest AFTER DELETE ON placesofinterest "
+            "BEGIN DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'; END",
+        ):
+            conn.execute(statement)
+        conn.execute(
+            "INSERT OR REPLACE INTO settings VALUES ('locations_buildings_last_updated', ?)",
+            (timestamp,),
+        )
+        conn.execute("INSERT INTO banks VALUES ('Applied Bank', 'A', '1st')")
+        conn.execute("INSERT INTO banks VALUES ('Local Bank', 'B', '2nd')")
+
+    # Migrating the trigger must not discard the revision: the same snapshot
+    # has already been applied, so it must not replace the tables.
+    app.update({
+        "shops": {},
+        "last_updated": timestamp,
+        "buildings": {"bank": {"kind": "bank", "name": "Server Bank", "column": "A", "row": "1st"}},
+    })
+    with sqlite3.connect(db) as conn:
+        names = conn.execute("SELECT Name FROM banks ORDER BY Name").fetchall()
+        definition = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' "
+            "AND name = 'invalidate_building_revision_banks'"
+        ).fetchone()[0]
+    assert names == [("Applied Bank",), ("Existing banks",), ("Local Bank",)], names
+    assert "NOT EXISTS" in definition, definition
+
+def interrupted_trigger_upgrade_preserves_revision(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    timestamp = "2026-01-02 00:00:00 UTC"
+    with sqlite3.connect(db) as conn:
+        for table in BUILDING_TABLES:
+            conn.execute(f"CREATE TRIGGER invalidate_building_revision_{table} AFTER DELETE ON {table} "
+                         "BEGIN DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'; END")
+        conn.execute("INSERT INTO settings VALUES ('locations_buildings_last_updated', ?)", (timestamp,))
+        conn.execute("INSERT INTO banks VALUES ('Local Bank', 'B', '2nd')")
+
+    # Kill the writer exactly when SQLite is about to recreate the first
+    # dropped trigger. Reopening the file exercises journal recovery.
+    probe = r"""
+import ast, os, sqlite3, sys
+source, db = sys.argv[1:]
+tree = ast.parse(open(source, encoding="utf-8").read())
+node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "ensure_building_revision_triggers")
+ns = {"sqlite3": sqlite3}
+exec(compile(ast.Module(body=[node], type_ignores=[]), source, "exec"), ns)
+conn = sqlite3.connect(db)
+def interrupt(action, arg1, arg2, dbname, source):
+    if action == sqlite3.SQLITE_CREATE_TRIGGER:
+        os._exit(73)
+    return sqlite3.SQLITE_OK
+conn.set_authorizer(interrupt)
+ns["ensure_building_revision_triggers"](conn)
+os._exit(74)
+"""
+    result = subprocess.run([sys.executable, "-c", probe, str(MAIN), str(db)], capture_output=True, text=True)
+    assert result.returncode == 73, (result.returncode, result.stderr)
+    with sqlite3.connect(db) as conn:
+        trigger = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'trigger' "
+                               "AND name = 'invalidate_building_revision_banks'").fetchone()
+        assert trigger and "NOT EXISTS" not in trigger[0], trigger
+        assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = 'locations_buildings_last_updated'").fetchone() == (timestamp,)
+
+    # Retry the upgrade through a normal sync with the same revision.
+    FakeMap(db).update({
+        "last_updated": timestamp,
+        "buildings": {"bank": {"kind": "bank", "name": "Server Bank", "column": "A", "row": "1st"}},
+    })
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT Name FROM banks WHERE Name = 'Local Bank'").fetchone() == ("Local Bank",)
+        assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = 'locations_buildings_last_updated'").fetchone() == (timestamp,)
+
+
+def trigger_upgrade_respects_outer_transaction(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    _, ns = load_update_method()
+    migrate = ns["ensure_building_revision_triggers"]
+    with sqlite3.connect(db) as conn:
+        for table in BUILDING_TABLES:
+            conn.execute(f"CREATE TRIGGER invalidate_building_revision_{table} AFTER DELETE ON {table} "
+                         "BEGIN DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'; END")
+        conn.execute("INSERT INTO settings VALUES ('locations_buildings_last_updated', 'known')")
+    with sqlite3.connect(db) as conn:
+        conn.execute("BEGIN")
+        conn.execute("INSERT INTO settings VALUES ('outer_write', 'pending')")
+        conn.set_authorizer(lambda action, *_: sqlite3.SQLITE_DENY
+                            if action == sqlite3.SQLITE_CREATE_TRIGGER else sqlite3.SQLITE_OK)
+        try:
+            migrate(conn)
+            raise AssertionError("trigger creation should have been denied")
+        except sqlite3.DatabaseError:
+            pass
+        finally:
+            conn.set_authorizer(None)
+        assert conn.in_transaction
+        assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = 'outer_write'").fetchone() == ("pending",)
+        assert "NOT EXISTS" not in conn.execute("SELECT sql FROM sqlite_master WHERE name = 'invalidate_building_revision_banks'").fetchone()[0]
+        conn.rollback()
+    with sqlite3.connect(db) as conn:
+        conn.execute("BEGIN")
+        conn.execute("INSERT INTO settings VALUES ('outer_write', 'pending')")
+        migrate(conn)
+        assert conn.in_transaction
+        assert "NOT EXISTS" in conn.execute("SELECT sql FROM sqlite_master WHERE name = 'invalidate_building_revision_banks'").fetchone()[0]
+        conn.rollback()
+        assert conn.execute("SELECT 1 FROM settings WHERE setting_name = 'outer_write'").fetchone() is None
+        assert "NOT EXISTS" not in conn.execute("SELECT sql FROM sqlite_master WHERE name = 'invalidate_building_revision_banks'").fetchone()[0]
+        assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = 'locations_buildings_last_updated'").fetchone() == ("known",)
+
+
+def existing_trigger_is_migrated(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    timestamp = "2026-01-02 00:00:00 UTC"
+    snapshot = {
+        "shops": {},
+        "last_updated": timestamp,
+        "buildings": {"bank": {"kind": "bank", "name": "Server Bank", "column": "A", "row": "1st"}},
+    }
+    # The previous build created this trigger with the unconditional body.
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "CREATE TRIGGER invalidate_building_revision_banks AFTER DELETE ON banks "
+            "BEGIN DELETE FROM settings "
+            "WHERE setting_name = 'locations_buildings_last_updated'; END"
+        )
+
+    app.update(snapshot)
+    with sqlite3.connect(db) as conn:
+        definition = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' "
+            "AND name = 'invalidate_building_revision_banks'"
+        ).fetchone()[0]
+        assert "NOT EXISTS" in definition, definition
+        conn.execute("INSERT INTO banks VALUES ('Local Bank', 'B', '2nd')")
+        conn.execute("INSERT INTO banks VALUES ('Duplicate Bank', 'B', '2nd')")
+        conn.execute("DELETE FROM banks WHERE Name = 'Duplicate Bank'")
+
+    app.update({
+        **snapshot,
+        "buildings": {"bank": {"kind": "bank", "name": "Other Bank", "column": "C", "row": "3rd"}},
+    })
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT Name FROM banks ORDER BY Name").fetchall() == [
+            ("Local Bank",), ("Server Bank",),
+        ]
+
+
+def missing_timestamp_still_keeps_local_sightings(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO shops (Name, `Column`, Row, next_update, last_scraped, learned_at) "
+            "VALUES ('Known Shop', 'C', '3rd', NULL, NULL, '2026-01-01 11:00:00')"
+        )
+
+    # No last_updated at all: the feed cannot be proven newer, so the sighting
+    # must survive instead of being cleared by the NA entry.
+    app.update({"shops": {"known": {"display": "Known Shop", "column": "NA", "row": "NA"}}})
+    with sqlite3.connect(db) as conn:
+        located = conn.execute(
+            "SELECT `Column`, Row FROM shops WHERE Name = 'Known Shop'"
+        ).fetchone()
+    assert located == ("C", "3rd"), located
+
+
+def untrusted_timestamp_keeps_the_known_deadline(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    # A sighting whose move time is still ahead of this clock, with no feed
+    # schedule to replace it.
+    deadline = (
+        datetime.now(timezone.utc) + timedelta(minutes=30)
+    ).strftime("%Y-%m-%d %H:%M:%S")
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO shops (Name, `Column`, Row, next_update, last_scraped, learned_at) "
+            "VALUES ('Known Shop', 'C', '3rd', ?, NULL, '2026-01-01 11:00:00')",
+            (deadline,),
+        )
+
+    # Restoring the coordinates must also restore the deadline it knows;
+    # otherwise the sighting can never expire.
+    app.update({"shops": {"known": {"display": "Known Shop", "column": "NA", "row": "NA"}}})
+    with sqlite3.connect(db) as conn:
+        kept = conn.execute(
+            "SELECT `Column`, Row, next_update FROM shops WHERE Name = 'Known Shop'"
+        ).fetchone()
+    assert kept == ("C", "3rd", deadline), kept
+
+
+def untrusted_snapshot_does_not_replace_the_known_deadline(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    deadline = (
+        datetime.now(timezone.utc) + timedelta(minutes=30)
+    ).strftime("%Y-%m-%d %H:%M:%S")
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO shops (Name, `Column`, Row, next_update, last_scraped, learned_at) "
+            "VALUES ('Known Shop', 'C', '3rd', ?, NULL, '2026-01-01 11:00:00')",
+            (deadline,),
+        )
+
+    # The snapshot cannot be ordered, so it is not authoritative about this
+    # sighting - neither its coordinates nor its schedule.
+    app.update({
+        "shops": {"known": {"display": "Known Shop", "column": "NA", "row": "NA"}},
+        "shops_next_update": "2099-01-01 00:00:00",
+    })
+    with sqlite3.connect(db) as conn:
+        kept = conn.execute(
+            "SELECT `Column`, Row, next_update FROM shops WHERE Name = 'Known Shop'"
+        ).fetchone()
+    assert kept == ("C", "3rd", deadline), kept
+
+
+def feed_only_row_is_not_restored(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    # No learned_at: this row came from an earlier feed, not an in-game sighting.
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO shops (Name, `Column`, Row) VALUES ('Feed Shop', 'C', '3rd')")
+
+    app.update({
+        "shops": {"feed": {"display": "Feed Shop", "column": "NA", "row": "NA"}},
+        "last_updated": "9999-01-01 00:00:00 UTC",
+    })
+    with sqlite3.connect(db) as conn:
+        located = conn.execute(
+            "SELECT `Column`, Row FROM shops WHERE Name = 'Feed Shop'"
+        ).fetchone()
+    assert located == ("NA", "NA"), located
+
+
+def stale_sighting_is_expired_before_retention(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO shops (Name, `Column`, Row, next_update, last_scraped, learned_at) "
+            "VALUES ('Stale Shop', 'C', '3rd', '2026-01-01 00:00:00', NULL, '2025-12-31 00:00:00')"
+        )
+
+    # The move time has passed, so the pre-move coordinates are stale even
+    # though the row carries a learned_at stamp.
+    app.update({
+        "shops": {"stale": {"display": "Stale Shop", "column": "NA", "row": "NA"}},
+        "last_updated": "9999-01-01 00:00:00 UTC",
+    })
+    with sqlite3.connect(db) as conn:
+        located = conn.execute(
+            "SELECT `Column`, Row FROM shops WHERE Name = 'Stale Shop'"
+        ).fetchone()
+    assert located == ("NA", "NA"), located
 
 def corrected_building_revision_recovers_from_future_timestamp(root: Path) -> None:
     db = root / "map.db"
@@ -908,6 +1280,17 @@ for case in (
     partial_mover_snapshot_preserves_missing_data,
     repeated_partial_snapshot_preserves_new_buildings,
     rollback_writer_invalidates_buildings_revision,
+    single_row_delete_keeps_buildings_revision,
+    untrusted_timestamp_keeps_local_sightings,
+    existing_trigger_is_migrated,
+    trigger_upgrade_keeps_the_applied_revision,
+    interrupted_trigger_upgrade_preserves_revision,
+    trigger_upgrade_respects_outer_transaction,
+    missing_timestamp_still_keeps_local_sightings,
+    untrusted_timestamp_keeps_the_known_deadline,
+    untrusted_snapshot_does_not_replace_the_known_deadline,
+    feed_only_row_is_not_restored,
+    stale_sighting_is_expired_before_retention,
     corrected_building_revision_recovers_from_future_timestamp,
     replayed_future_snapshot_keeps_local_discoveries,
     untrusted_revision_never_becomes_a_watermark,

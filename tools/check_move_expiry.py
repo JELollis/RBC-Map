@@ -19,7 +19,8 @@ from location_name_helpers import load_location_name_helpers, load_server_timest
 MAIN = main_path()
 TREE = ast.parse(MAIN.read_text(encoding="utf-8"))
 MODULE_FUNCTIONS = {
-    "utc_now_text", "ensure_mover_learned_at", "table_move_time", "expire_moved_locations", "next_move_time",
+    "utc_now_text", "ensure_mover_learned_at", "ensure_mover_schedule_triggers", "_mover_default_deadline_sql",
+    "_mover_sighting_deadline_sql", "expire_moved_locations", "next_move_time", "ensure_building_revision_triggers",
 }
 MODULE_CONSTANTS = {"MOVER_TABLES", "MOVE_TIME_FORMAT", "MOVE_EXPIRY_RECHECK_MS", "BUILDING_CLASS_MAP", "MAP_DATA_LOCK"}
 
@@ -109,6 +110,28 @@ def check_expiry() -> None:
     assert ns["next_move_time"](conn, "2026-12-07 00:00:00") is None
 
 
+def check_relearned_mover_expires_at_next_move() -> None:
+    ns = _namespace(utc_now_text=lambda: AFTER)
+    method = _class_method("_upsert_mover")
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(MAIN), "exec"), ns)
+    upsert = ns["_upsert_mover"].__func__
+    later = "2026-12-02 09:40:00"
+    for table, name in (("shops", "Feed Shop"), ("guilds", "Thieves Guild 1")):
+        with _db() as conn:
+            ns["ensure_mover_schedule_triggers"](conn)
+            conn.execute(f"UPDATE {table} SET next_update = ? WHERE Name = ?", (MOVE, name))
+            conn.execute("INSERT INTO settings VALUES (?, ?)", (f"{table}_move_deadline", later))
+            ns["expire_moved_locations"](conn, MOVE)
+            assert _locations(conn, table)[name] == ("NA", "NA")
+            assert upsert(conn.cursor(), table, name, "Ivy", "1st") == "updated"
+            ns["expire_moved_locations"](conn, "2026-12-02 09:39:59")
+            assert _locations(conn, table)[name] == ("Ivy", "1st")
+            ns["expire_moved_locations"](conn, later)
+            assert _locations(conn, table)[name] == ("NA", "NA"), table
+            assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = ?",
+                                (f"{table}_move_deadline",)).fetchone() == (later,)
+
+
 def check_learned_at_column() -> None:
     ns = _namespace()
     conn = sqlite3.connect(":memory:")
@@ -135,6 +158,16 @@ def check_sightings_are_stamped() -> None:
 
 def check_sync_keeps_newer_learned_locations() -> None:
     ns = _namespace(DB_PATH=None)
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            # The sync expires rows against its own clock; this fixture is
+            # built for 03:50, before the 03:40 move time is reached.
+            moment = datetime(2026, 12, 2, 3, 50, 0, tzinfo=timezone.utc)
+            return moment.astimezone(tz) if tz else moment.replace(tzinfo=None)
+
+    ns["datetime"] = _FrozenDatetime
     conn = _db()
     ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
     exec(compile(ast.Module(body=[_class_method("update_database_with_json")], type_ignores=[]), str(MAIN), "exec"), ns)
@@ -211,6 +244,330 @@ def check_sync_keeps_newer_learned_locations() -> None:
     assert shops["Same Second"] == ("Ivy", "1st"), "local sightings win second-precision ties"
     (kept_next,) = conn.execute("SELECT next_update FROM shops WHERE Name = 'Only Learned'").fetchone()
     assert kept_next == "2026-12-02 09:40:00", "kept rows expire at the new move time"
+
+
+def check_sync_keeps_local_only_deadline() -> None:
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(BEFORE).replace(tzinfo=tz)
+
+    ns = _namespace(DB_PATH=None, datetime=FrozenDatetime, utc_now_text=lambda: BEFORE)
+    methods = [_class_method("_upsert_mover"), _class_method("update_database_with_json")]
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), ns)
+    upsert = ns["_upsert_mover"].__func__
+    trusted = "2026-12-02 02:50:00 UTC"
+    later_move = "2026-12-02 09:40:00"
+    for timestamp, supplied, expected in (
+        (None, None, MOVE),
+        (trusted, None, MOVE),
+        (None, later_move, MOVE),
+        (trusted, later_move, later_move),
+    ):
+        conn = _db()
+        try:
+            # The feed row supplies the deadline that the local-only row
+            # inherits. Use the real sighting path, which leaves next_update null.
+            conn.execute("DELETE FROM shops WHERE Name <> 'Feed Shop'")
+            assert upsert(conn.cursor(), "shops", "New Shop", "Ivy", "1st") == "inserted"
+            conn.commit()
+            ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+            snapshot = {"shops": {"Feed Shop": {"column": "Cobalt", "row": "28th"}}}
+            if timestamp is not None:
+                snapshot["last_updated"] = timestamp
+            if supplied is not None:
+                snapshot["shops_next_update"] = supplied
+            window = SimpleNamespace(_move_expiry_refresh_owed=False, _map_data_generation=0)
+            ns["update_database_with_json"](window, snapshot)
+
+            kept = conn.execute(
+                "SELECT `Column`, Row, next_update FROM shops WHERE Name = 'New Shop'"
+            ).fetchone()
+            assert kept == ("Ivy", "1st", expected), (timestamp, supplied, kept)
+            if supplied is None:
+                assert upsert(conn.cursor(), "shops", "Unrelated Shop", "Anguish", "71st") == "inserted"
+            ns["expire_moved_locations"](conn, expected)
+            assert _locations(conn, "shops")["New Shop"] == ("NA", "NA")
+            if supplied is None:
+                assert _locations(conn, "shops")["Unrelated Shop"] == ("Anguish", "71st")
+        finally:
+            conn.close()
+
+
+def check_passed_deadline_is_not_retained() -> None:
+    """A sighting learned after its inherited move time must not keep that deadline.
+
+    Expiry keeps a row whose ``learned_at`` is later than its own deadline, so
+    restoring a deadline that has already passed would leave the sighting on the
+    map for good: nothing later than that deadline could ever clear it.
+    """
+    sync_clock = "2026-12-02 09:00:00"
+    later_move = "2026-12-02 09:40:00"
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(sync_clock).replace(tzinfo=tz)
+
+    ns = _namespace(DB_PATH=None, datetime=FrozenDatetime, utc_now_text=lambda: sync_clock)
+    methods = [_class_method("update_database_with_json")]
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), ns)
+    conn = _db()
+    try:
+        # The shop was found at 04:00, after the 03:40 move, so the only
+        # deadline it could inherit has already passed when the sync runs.
+        conn.execute("DELETE FROM shops WHERE Name <> 'Feed Shop'")
+        conn.execute("UPDATE shops SET next_update = ? WHERE Name = 'Feed Shop'", (MOVE,))
+        conn.execute(
+            "INSERT INTO shops (Name, `Column`, Row, next_update, learned_at) "
+            "VALUES ('Late Shop', 'Ivy', '1st', NULL, ?)",
+            (AFTER,),
+        )
+        conn.execute("INSERT OR REPLACE INTO settings VALUES ('shops_move_deadline', ?)", (MOVE,))
+        conn.commit()
+        ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+        window = SimpleNamespace(_move_expiry_refresh_owed=False, _map_data_generation=0)
+        ns["update_database_with_json"](window, {
+            "shops": {"Feed Shop": {"column": "Vexation", "row": "16th"}},
+            "shops_next_update": later_move,
+            "last_updated": "not a timestamp",
+        })
+
+        kept = conn.execute(
+            "SELECT `Column`, Row, next_update FROM shops WHERE Name = 'Late Shop'"
+        ).fetchone()
+        assert kept == ("Ivy", "1st", later_move), kept
+        assert ns["expire_moved_locations"](conn, "2026-12-02 09:41:00"), "the 09:40 move expires rows"
+        assert _locations(conn, "shops")["Late Shop"] == ("NA", "NA"), (
+            "a passed inherited deadline must not keep the sighting"
+        )
+    finally:
+        conn.close()
+
+
+def check_retained_deadline_does_not_become_the_default() -> None:
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(BEFORE).replace(tzinfo=tz)
+
+    ns = _namespace(DB_PATH=None, datetime=FrozenDatetime, utc_now_text=lambda: BEFORE)
+    methods = [_class_method("_upsert_mover"), _class_method("update_database_with_json")]
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), ns)
+    upsert = ns["_upsert_mover"].__func__
+    later_move = "2026-12-02 09:40:00"
+    conn = _db()
+    try:
+        conn.execute("DELETE FROM shops")
+        conn.execute(
+            "INSERT INTO shops (Name, `Column`, Row, next_update, learned_at) VALUES (?, ?, ?, ?, ?)",
+            ("Retained Shop", "Ivy", "1st", later_move, BEFORE),
+        )
+        conn.execute(
+            "INSERT INTO shops (Name, `Column`, Row, next_update, learned_at) VALUES (?, ?, ?, ?, ?)",
+            ("Re-observed Shop", "Ivy", "1st", later_move, BEFORE),
+        )
+        ns["ensure_mover_schedule_triggers"](conn)
+        conn.commit()
+        ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+        window = SimpleNamespace(_move_expiry_refresh_owed=False, _map_data_generation=0)
+        ns["update_database_with_json"](window, {
+            "shops": {"Feed Shop": {"column": "Cobalt", "row": "28th"}},
+            "shops_next_update": MOVE,
+        })
+        assert upsert(conn.cursor(), "shops", "New Shop", "Anguish", "71st") == "inserted"
+        ns["utc_now_text"] = lambda: "2026-12-02 03:20:00"
+        assert upsert(conn.cursor(), "shops", "Re-observed Shop", "Ivy", "1st") is None
+        assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = 'shops_move_deadline'").fetchone() == (MOVE,)
+        assert ns["expire_moved_locations"](conn, MOVE)
+        shops = _locations(conn, "shops")
+        assert shops["New Shop"] == ("NA", "NA"), "the feed deadline applies to new sightings"
+        assert shops["Re-observed Shop"] == ("NA", "NA"), "a fresh sighting takes the feed deadline"
+        assert shops["Retained Shop"] == ("Ivy", "1st"), "the retained deadline applies only to its own row"
+        assert ns["next_move_time"](conn, BEFORE) == MOVE, "arm the timer for the earlier feed deadline"
+        assert ns["next_move_time"](conn, MOVE) == later_move, "then arm the timer for the retained deadline"
+        assert ns["expire_moved_locations"](conn, later_move)
+        assert _locations(conn, "shops")["Retained Shop"] == ("NA", "NA")
+    finally:
+        conn.close()
+
+
+def check_reobserved_mover_keeps_known_deadline_without_feed_schedule() -> None:
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(BEFORE).replace(tzinfo=tz)
+
+    ns = _namespace(DB_PATH=None, datetime=FrozenDatetime, utc_now_text=lambda: "2026-12-02 03:20:00")
+    methods = [_class_method("_upsert_mover"), _class_method("update_database_with_json")]
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), ns)
+    upsert = ns["_upsert_mover"].__func__
+    for table, name in (("shops", "Feed Shop"), ("guilds", "Thieves Guild 1")):
+        conn = _db()
+        try:
+            conn.execute(f"UPDATE {table} SET next_update = ?, learned_at = ? WHERE Name = ?", (MOVE, BEFORE, name))
+            ns["ensure_mover_schedule_triggers"](conn)
+            conn.commit()
+            ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+            window = SimpleNamespace(_move_expiry_refresh_owed=False, _map_data_generation=0)
+            snapshot = {table: {name: {"column": "NA", "row": "NA"}}, "last_updated": "invalid"}
+            ns["update_database_with_json"](window, snapshot)
+            assert conn.execute(f"SELECT next_update FROM {table} WHERE Name = ?", (name,)).fetchone() == (MOVE,)
+            assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = ?",
+                                (f"{table}_move_deadline",)).fetchone() == ("",)
+            upsert(conn.cursor(), table, name, "Ivy", "1st")
+            assert conn.execute(f"SELECT next_update FROM {table} WHERE Name = ?", (name,)).fetchone() == (MOVE,)
+            assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = ?",
+                                (f"{table}_move_deadline",)).fetchone() == ("",)
+            ns["expire_moved_locations"](conn, MOVE)
+            assert _locations(conn, table)[name] == ("NA", "NA"), table
+        finally:
+            conn.close()
+
+
+def check_na_schedule_preserves_known_deadline() -> None:
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(BEFORE).replace(tzinfo=tz)
+
+    ns = _namespace(DB_PATH=None, datetime=FrozenDatetime, utc_now_text=lambda: "2026-12-02 03:20:00")
+    methods = [_class_method("_upsert_mover"), _class_method("update_database_with_json")]
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), ns)
+    upsert = ns["_upsert_mover"].__func__
+    for table, name in (("shops", "Feed Shop"), ("guilds", "Thieves Guild 1")):
+        for timestamp in ("invalid", BEFORE + " UTC"):
+            conn = _db()
+            try:
+                conn.execute(f"UPDATE {table} SET next_update = ?, learned_at = ? WHERE Name = ?", (MOVE, BEFORE, name))
+                ns["ensure_mover_schedule_triggers"](conn)
+                conn.commit()
+                ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+                window = SimpleNamespace(_move_expiry_refresh_owed=False, _map_data_generation=0)
+                ns["update_database_with_json"](window, {
+                    table: {name: {"column": "NA", "row": "NA"}},
+                    f"{table}_next_update": "NA", "last_updated": timestamp,
+                })
+                assert conn.execute(f"SELECT next_update FROM {table} WHERE Name = ?", (name,)).fetchone() == (MOVE,)
+                assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = ?",
+                                    (f"{table}_move_deadline",)).fetchone() == ("",)
+                upsert(conn.cursor(), table, name, "Ivy", "1st")
+                ns["expire_moved_locations"](conn, MOVE)
+                assert _locations(conn, table)[name] == ("NA", "NA"), (table, timestamp)
+            finally:
+                conn.close()
+
+        # A marker persisted by an earlier version must also preserve the deadline.
+        conn = _db()
+        try:
+            ns["ensure_mover_schedule_triggers"](conn)
+            conn.execute(f"UPDATE {table} SET next_update = ?, learned_at = ? WHERE Name = ?", (MOVE, BEFORE, name))
+            conn.execute("INSERT INTO settings VALUES (?, 'NA')", (f"{table}_move_deadline",))
+            upsert(conn.cursor(), table, name, "Ivy", "1st")
+            ns["expire_moved_locations"](conn, MOVE)
+            assert _locations(conn, table)[name] == ("NA", "NA"), table
+        finally:
+            conn.close()
+
+        # An old row carrying NA uses a valid feed schedule for expiry.
+        conn = _db()
+        try:
+            conn.execute(f"UPDATE {table} SET next_update = 'NA', learned_at = ? WHERE Name = ?", (BEFORE, name))
+            conn.execute("INSERT INTO settings VALUES (?, ?)", (f"{table}_move_deadline", MOVE))
+            ns["expire_moved_locations"](conn, MOVE)
+            assert _locations(conn, table)[name] == ("NA", "NA"), table
+        finally:
+            conn.close()
+
+    # Markers are not scheduled moves and cannot arm a timer.
+    conn = _db()
+    try:
+        conn.execute("UPDATE shops SET next_update = 'NA'")
+        conn.execute("UPDATE guilds SET next_update = 'NA'")
+        conn.executemany("INSERT INTO settings VALUES (?, 'NA')", [("shops_move_deadline",), ("guilds_move_deadline",)])
+        assert ns["next_move_time"](conn, BEFORE) is None
+    finally:
+        conn.close()
+
+
+def check_legacy_writer_invalidates_default() -> None:
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(BEFORE).replace(tzinfo=tz)
+
+    ns = _namespace(DB_PATH=None, datetime=FrozenDatetime, utc_now_text=lambda: BEFORE)
+    methods = [_class_method("_upsert_mover"), _class_method("update_database_with_json")]
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), ns)
+    upsert = ns["_upsert_mover"].__func__
+    later = "2026-12-02 09:40:00"
+    for table in ("shops", "guilds"):
+        for old_default, legacy_deadline in ((MOVE, later), (later, MOVE), (MOVE, None)):
+            conn = _db()
+            try:
+                conn.execute("UPDATE guilds SET next_update = NULL WHERE Name LIKE 'Peacekeepers Mission%'")
+                ns["ensure_mover_schedule_triggers"](conn)
+                ns["ensure_mover_schedule_triggers"](conn)  # reopening is safe
+                conn.commit()
+                ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+                window = SimpleNamespace(_move_expiry_refresh_owed=False, _map_data_generation=0)
+                ns["update_database_with_json"](window, {
+                    table: {"Feed Place": {"column": "Cobalt", "row": "28th"}},
+                    f"{table}_next_update": old_default,
+                })
+                assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = ?",
+                                    (f"{table}_move_deadline",)).fetchone() == (old_default,)
+                # A legacy refresh resets all non-mission rows, then inserts feed rows.
+                where = " WHERE Name NOT LIKE 'Peacekeepers Mission%'" if table == "guilds" else ""
+                conn.execute(f"UPDATE {table} SET `Column` = 'NA', Row = 'NA', next_update = ?, "
+                             f"last_scraped = ?{where}", (legacy_deadline, BEFORE))
+                assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = ?",
+                                    (f"{table}_move_deadline",)).fetchone() is None
+                # Also cover a legacy insert when there were no rows to reset.
+                conn.execute("INSERT INTO settings VALUES (?, ?)", (f"{table}_move_deadline", old_default))
+                conn.execute(f"INSERT OR REPLACE INTO {table} (Name, `Column`, Row, next_update, last_scraped) "
+                             "VALUES ('Feed Place', 'Cobalt', '28th', ?, ?)", (legacy_deadline, BEFORE))
+                assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = ?",
+                                    (f"{table}_move_deadline",)).fetchone() is None
+                upsert(conn.cursor(), table, "Local Place", "Ivy", "1st")
+                ns["expire_moved_locations"](conn, MOVE)
+                expected = ("NA", "NA") if legacy_deadline == MOVE else ("Ivy", "1st")
+                assert _locations(conn, table)["Local Place"] == expected, (table, legacy_deadline)
+                if legacy_deadline == later:
+                    ns["expire_moved_locations"](conn, later)
+                    assert _locations(conn, table)["Local Place"] == ("NA", "NA")
+            finally:
+                conn.close()
+
+
+def check_countdown_uses_feed_schedule() -> None:
+    ns = _namespace(DB_PATH=None)
+    methods = []
+    for class_name, method_name in (("SetDestinationDialog", "load_next_move_times"),
+                                    ("ShoppingListTool", "load_shop_move_time"),
+                                    ("PowersDialog", "_load_guild_move_time")):
+        cls = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == class_name)
+        methods.append(next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == method_name))
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), ns)
+    conn = _db()
+    conn.execute("UPDATE guilds SET next_update = ?", (MOVE,))
+    later = "2026-12-02 09:40:00"
+    conn.executemany("INSERT INTO settings VALUES (?, ?)",
+                     [("shops_move_deadline", later), ("guilds_move_deadline", later)])
+    ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+    dialog = SimpleNamespace(db_path=None, next_shop_update=None, next_guild_update=None)
+    def check(expected):
+        ns["load_next_move_times"](dialog)
+        assert dialog.next_shop_update == dialog.next_guild_update == expected
+        ns["load_shop_move_time"](dialog)
+        ns["_load_guild_move_time"](dialog)
+        assert dialog.next_shop_update == dialog.next_guild_update == expected
+    check(datetime.strptime(later, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc))
+    conn.execute("UPDATE settings SET setting_value = ''")
+    check(None)  # no schedule; stale row deadlines are not the feed schedule
+    conn.execute("DELETE FROM settings")
+    check(datetime.strptime(MOVE, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc))
+    conn.close()
 
 
 def check_timer_and_refresh() -> None:
@@ -573,7 +930,15 @@ def main() -> None:
     check_expiry()
     check_learned_at_column()
     check_sightings_are_stamped()
+    check_relearned_mover_expires_at_next_move()
     check_sync_keeps_newer_learned_locations()
+    check_sync_keeps_local_only_deadline()
+    check_passed_deadline_is_not_retained()
+    check_retained_deadline_does_not_become_the_default()
+    check_reobserved_mover_keeps_known_deadline_without_feed_schedule()
+    check_na_schedule_preserves_known_deadline()
+    check_legacy_writer_invalidates_default()
+    check_countdown_uses_feed_schedule()
     check_timer_and_refresh()
     check_first_pass_with_nothing_to_clear()
     check_sync_takes_write_lock()
