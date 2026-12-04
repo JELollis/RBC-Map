@@ -1240,3 +1240,11 @@ were never released separately; their changes ship here as 1.0.5.
   the database.
 - The Log Viewer only opens and deletes files inside the log folder; a crafted
   list entry can no longer read or delete files elsewhere.
+- The PDF, Word and EPUB help no longer contain dead links. Splitting the
+  guide into one topic per section had turned 35 cross-section references into
+  links to a page that is never generated, so they did nothing when clicked;
+  the exports are rebuilt and those references are now plain text there,
+  because a section no longer has a page of its own to link to. The compiled
+  CHM keeps its links. A new `tools/check_help_bundle.py` check now runs in
+  CI and verifies the help sources, the `.hhp`/`.hhc` topic lists and the
+  four exported files.

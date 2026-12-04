@@ -35,6 +35,11 @@ jobs:
         run: python -m compileall -q *.py tools
       - name: Check Unicode tokens
         run: python tools/check_unicode.py
+      - name: Check the help sources and exports
+        id: help_bundle
+        continue-on-error: true
+        timeout-minutes: 5
+        run: python tools/check_help_bundle.py
       - name: Load the main module as at startup
         run: python tools/check_module_import.py
       - name: Run startup and responsive-layout checks
@@ -77,3 +82,11 @@ jobs:
         run: |
           test -d images
           test -f requirements.txt
+      # A broken help export is a documentation failure, and the steps above
+      # are what show whether code regressed with it. Keep the help check from
+      # hiding those results, but still fail the job when it fails.
+      - name: Fail when the help bundle check failed
+        if: steps.help_bundle.outcome != 'success'
+        run: |
+          echo "::error::tools/check_help_bundle.py did not pass; see its step above."
+          exit 1
