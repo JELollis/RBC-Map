@@ -750,6 +750,37 @@ def older_mover_snapshot_is_ignored(root: Path) -> None:
     finally:
         conn.close()
 
+    # A snapshot with no usable timestamp can't be ordered against an applied
+    # revision, so it can't reset the movers either.
+    for undated in (None, "not a timestamp"):
+        feed = {
+            "shops": {"s": {"display": "Fresh Shop", "column": "Z", "row": "9th"}},
+            "guilds": {"g": {"display": "Fresh Guild", "column": "Z", "row": "9th"}},
+            "buildings": buildings,
+        }
+        if undated is not None:
+            feed["last_updated"] = undated
+        FakeMap(db).update(feed)
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Fresh Shop'").fetchone() == ("E",)
+        assert conn.execute("SELECT `Column` FROM guilds WHERE Name = 'Fresh Guild'").fetchone() == ("D",)
+    finally:
+        conn.close()
+
+    # With no applied revision yet, an undated snapshot still fills the tables.
+    fresh = root / "fresh.db"
+    make_database(fresh)
+    FakeMap(fresh).update({
+        "shops": {"s": {"display": "First Shop", "column": "B", "row": "2nd"}},
+        "guilds": {}, "buildings": buildings,
+    })
+    conn = sqlite3.connect(fresh)
+    try:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'First Shop'").fetchone() == ("B",)
+    finally:
+        conn.close()
+
 
 def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
     db = root / "map.db"
