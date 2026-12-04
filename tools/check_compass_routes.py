@@ -160,6 +160,13 @@ def routes_start_from_the_character_not_the_viewport():
     assert after == before, "moving the minimap view must not change the route"
     assert before[0][2][0] == app.character_square
 
+    # The info frame and the minimap's route lines measure from the same square.
+    tree = ast.parse(MAIN.read_text(encoding="utf-8"))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "RBCCommunityMap")
+    for name in ("update_info_frame", "draw_minimap"):
+        source = ast.unparse(next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == name))
+        assert "self._route_start()" in source and "self.column_start + self.zoom_level // 2" not in source, name
+
     # Before any page has placed the character, the viewport centre is used.
     fresh = SimpleNamespace(column_start=5, row_start=6, zoom_level=3)
     assert namespace["_route_start"](fresh) == (6, 7)

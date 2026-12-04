@@ -158,9 +158,10 @@ one; the release notes explain how to continue.
 Apart from loading the RavenBlack game website and downloading public map data
 from the community update service, the program does not transfer information to
 other networked systems unless you enable **Contribute Discovered Locations**.
-That feature is opt-in and described below. Selecting the bundled **Fern** theme
-is the one other exception: it requests fonts and images from third-party
-servers whether or not location reporting is on (see
+That feature is opt-in and described below. Themes are the other exception:
+selecting the bundled **Fern** theme, or a custom stylesheet that loads
+resources from other sites (for example with `@import` or `url()`), requests
+them from those servers whether or not location reporting is on (see
 [Data and privacy](#data-and-privacy)).
 
 ## Data and privacy
@@ -169,7 +170,9 @@ Character information, session metadata, and application preferences are stored 
 
 The bundled **Fern** theme is available but not active by default. Selecting it
 loads fonts from Google Fonts (`fonts.googleapis.com`) and tile images from
-`fernlove.bond`; the Default theme makes no such requests.
+`fernlove.bond`; the Default theme makes no such requests. A custom stylesheet
+that uses `@import` or `url()` with another site's address makes requests to
+that site too.
 
 On Linux, the keyring needs an available, unlocked Secret Service collection. If it does not respond, the app stops waiting and retries the backend only after a restart. If you cannot use a keyring, launch with `RBC_MAP_CREDENTIAL_STORAGE=sqlite python main_1.0.6.py` to use a separate `RBC-Map-SQLite` profile. Add your characters again in that profile. Its SQLite database stores saved passwords and session cookies in plaintext. Launch without the environment variable to return to the original keyring-backed profile. See the [Linux installation guide](docs/help/Linux_Installation.html) for package requirements and workarounds.
 
