@@ -100,6 +100,7 @@ def _window(namespace: dict):
     window._seen_buildings = set()
     window._flush_reports = Mock()
     window.refresh_map_data_from_db = Mock()
+    window._owe_map_reload = Mock()
     return window
 
 
@@ -314,10 +315,44 @@ def check_learning_wiring() -> None:
         source = ast.unparse(_class_methods(zoom)[0])
         assert "learn=False" in source, f"{zoom} must not learn locations"
 
-    process = ast.unparse(_class_methods("process_html")[0])
-    gate = process.index("if not learn")
-    for learner in ("learn_buildings_from_html", "learn_locations_from_barman_tips", "learn_guild_from_arrival"):
-        assert process.index(learner) > gate, f"{learner} must run only when learning is allowed"
+    check_process_html_learning_gate()
+
+
+LEARNERS = ("learn_buildings_from_html", "learn_locations_from_barman_tips", "learn_guild_from_arrival")
+
+
+def check_process_html_learning_gate() -> None:
+    """Run the real process_html: learn=False calls no learner, learn=True calls all three."""
+    ns = {"logging": logging}
+    exec(compile(ast.Module(body=_class_methods("process_html"), type_ignores=[]), str(MAIN), "exec"), ns)
+
+    def window():
+        w = SimpleNamespace(extract_coordinates_from_html=Mock(return_value=(None, None)),
+                            extract_coins_from_html=Mock())
+        for name in LEARNERS:
+            setattr(w, name, Mock())
+        return w
+
+    page = "<p>page</p>"
+    history = window()
+    ns["process_html"](history, page, learn=False, character_id=1)
+    for name in LEARNERS:
+        getattr(history, name).assert_not_called()
+    history.extract_coins_from_html.assert_not_called()
+
+    fresh = window()
+    ns["process_html"](fresh, page, learn=True, character_id=1)
+    for name in LEARNERS:
+        getattr(fresh, name).assert_called_once_with(page)
+    fresh.extract_coins_from_html.assert_called_once_with(page, character_id=1)
+
+    # A failing learner or coin parse doesn't stop the others.
+    failing = window()
+    failing.extract_coins_from_html.side_effect = RuntimeError("coins")
+    failing.learn_buildings_from_html.side_effect = RuntimeError("buildings")
+    ns["process_html"](failing, page, learn=True)
+    failing.learn_locations_from_barman_tips.assert_called_once_with(page)
+    failing.learn_guild_from_arrival.assert_called_once_with(page)
 
 
 def check_missions_not_moved_by_tips() -> None:
@@ -358,11 +393,21 @@ def check_theft_message_and_coin_isolation() -> None:
     ns["extract_coins_from_html"](window, "<p>Alice stole 5 coins from you.</p><p>You have 93 coins.</p>")
     assert conn.execute("SELECT pocket FROM coins").fetchone() == (93,), "no double count"
 
+    # Coins belong to the character the page was loaded for: after a switch,
+    # an earlier character's page writes nothing to the new one.
+    conn.execute("INSERT INTO coins VALUES (2, 40, 0)")
+    ns["extract_coins_from_html"](window, "<p>You have 500 coins.</p>", character_id=2)
+    assert conn.execute("SELECT character_id, pocket FROM coins ORDER BY character_id").fetchall() == [(1, 93), (2, 40)], (
+        "a page requested for character 2 can't credit character 1"
+    )
+    ns["extract_coins_from_html"](window, "<p>You have 90 coins.</p>", character_id=1)
+    assert conn.execute("SELECT pocket FROM coins WHERE character_id = 1").fetchone() == (90,)
+
 
     # process_html: only fresh pages update coins (Back/Forward pages are old,
     # zoom re-reads were already counted), in an error boundary of their own.
     process = ast.unparse(_class_methods("process_html")[0])
-    coins = process.index("self.extract_coins_from_html(html)")
+    coins = process.index("self.extract_coins_from_html(html, character_id=character_id)")
     gate = process.rfind("if learn:", 0, coins)
     assert gate != -1 and process.rfind("try:", gate, coins) != -1, "coins parse only for fresh pages, guarded"
     assert process.index("except", coins) < process.index("learn_buildings_from_html"), (
@@ -399,6 +444,34 @@ def check_hidden_guild_arrival() -> None:
         "<p>You have come upon a hidden guild!<BR /><B>Travellers Guild 1</B></p>"
     )
     assert _locations(conn, "guilds") == before
+
+    # A failed map reload after the commit is owed and retried.
+    conn.execute("UPDATE guilds SET `Column` = 'NA', Row = 'NA' WHERE Name = 'Allurists Guild 1'")
+    window._seen_buildings.clear()
+    window.refresh_map_data_from_db = Mock(return_value=False)
+    window.learn_guild_from_arrival(html)
+    window._owe_map_reload.assert_called_once()
+
+
+def check_hidden_guild_arrival_zoom_independent() -> None:
+    """At the northern city limit the arrival square is the same at every zoom."""
+    row = lambda y: "".join(
+        f'<td><input name="x" value="{x}"><input name="y" value="{y}"></td>' for x in (109, 111)
+    )
+    html = (
+        "<p>You have come upon a hidden guild!<BR /><B>Allurists Guild 1</B></p><table>"
+        '<tr><td class="cityblock"></td><td class="cityblock"></td><td class="cityblock"></td></tr>'
+        f"<tr>{row(0)}</tr><tr>{row(1)}</tr></table>"
+    )
+    learned = {}
+    for zoom in (3, 5, 7):
+        conn = _db()
+        window = _window(_namespace(conn))
+        window.zoom_level = zoom
+        window.learn_guild_from_arrival(html)
+        learned[zoom] = _locations(conn, "guilds")["Allurists Guild 1"]
+    assert learned[3] != ("NA", "NA") and learned[3][0] == "Cobalt", learned
+    assert learned[5] == learned[3] and learned[7] == learned[3], ("the same page gives one square", learned)
 
 
 def check_failed_opt_out_survives_restart() -> None:
@@ -579,6 +652,7 @@ def main() -> None:
     check_missions_not_moved_by_tips()
     check_theft_message_and_coin_isolation()
     check_hidden_guild_arrival()
+    check_hidden_guild_arrival_zoom_independent()
     check_reporting_consent()
     print("barman-tip, guild-arrival and reporting-consent checks passed")
 

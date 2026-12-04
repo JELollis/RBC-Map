@@ -1283,3 +1283,21 @@ were never released separately; their changes ship here as 1.0.5.
 - A shop or guild found in game after its move time no longer keeps that
   passed move time through a refresh, so it expires with the feed's next
   schedule instead of staying on the map.
+- A shop or guild refresh that is older than the data already stored (for
+  example a slow startup update finishing after a manual Update Data) no
+  longer resets locations to the older data.
+- The freshness timestamp now advances only when the update also carried a
+  usable building list, so a later update at the same timestamp still
+  refreshes stale buildings.
+- A feed spelling of a shop or guild that differs from the stored name (and
+  isn't a listed real name) now updates the stored row, so the location and
+  the shop's inventory stay under one name.
+- If redrawing the map after a discovery fails, the redraw is retried within
+  a minute instead of waiting for a manual update.
+- A manual Direct/Transit choice now applies only to the character and
+  destination it was made for, and compass routes start from your character
+  even after moving the minimap view with the map controls.
+- Coin balances from a page are no longer written to a different character
+  when you switch characters while the page is loading.
+- Arriving on a hidden guild at the northern city limits is now learned at
+  every minimap zoom, not only at zoom 3.
