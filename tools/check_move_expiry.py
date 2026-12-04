@@ -979,6 +979,15 @@ def check_discovery_reload_debt() -> None:
     assert window._move_expiry_refresh_owed is True, "the reload is owed until one succeeds"
     window._schedule_move_expiry.assert_called_once_with(None, retry=True)
 
+    # A running timer (due within a minute) is left alone: restarting it as a
+    # one-minute retry would push back a move expiry that is due sooner.
+    timer = Mock(isActive=Mock(return_value=True))
+    window = SimpleNamespace(_move_expiry_refresh_owed=False, _schedule_move_expiry=Mock(),
+                             _move_expiry_timer=timer)
+    ns["_owe_map_reload"](window)
+    assert window._move_expiry_refresh_owed is True
+    window._schedule_move_expiry.assert_not_called()
+
 
 def main() -> None:
     check_expiry()

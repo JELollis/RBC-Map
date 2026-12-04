@@ -4091,6 +4091,11 @@ class RBCCommunityMap(QMainWindow):
         logging.warning("Map reload after a discovery failed; retrying shortly")
         with MAP_DATA_LOCK:
             self._move_expiry_refresh_owed = True
+        # A running expiry timer fires within MOVE_EXPIRY_RECHECK_MS anyway and
+        # its pass settles the debt; restarting it would push back a sooner move.
+        timer = getattr(self, "_move_expiry_timer", None)
+        if timer is not None and timer.isActive():
+            return
         self._schedule_move_expiry(None, retry=True)
 
     def _reload_owed_map(self) -> bool:
