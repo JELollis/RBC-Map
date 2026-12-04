@@ -434,8 +434,10 @@ def shop_viewer_displays_unknown_coordinates_as_blank(_root: Path) -> None:
     render, namespace = load_function("add_table_tab")
     namespace.update(QTableWidget=QTableWidget, QTableWidgetItem=QTableWidgetItem)
     tabs = QTabWidget()
+    # The viewer only needs its secret-column map here; shops has none.
+    viewer = SimpleNamespace(SECRET_COLUMNS={}, HIDDEN_VALUE="(hidden)")
     render(
-        None, tabs, "shops", ["Name", "Column", "Row"],
+        viewer, tabs, "shops", ["Name", "Column", "Row"],
         [("Discount Magic", "NA", "NA"), ("Known Shop", "B", "2nd")],
     )
     table = tabs.widget(0)

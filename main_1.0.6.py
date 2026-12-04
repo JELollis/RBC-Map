@@ -155,6 +155,7 @@ from importlib import metadata as importlib_metadata
 from pathlib import Path
 from threading import Event, Lock, RLock, Thread
 from typing import TYPE_CHECKING, Tuple, Type, TypeVar, cast
+from urllib.parse import urlparse
 
 import PySide6.QtGui  # kept for dynamic access
 from PySide6 import QtCore
@@ -206,6 +207,8 @@ VERSION_NUMBER = "1.0.6"
 
 # Default timeout (seconds) for outbound HTTP calls made on the UI thread.
 HTTP_REQUEST_TIMEOUT = 10
+# Largest minimap texture (CSS background image) the app will download.
+MINIMAP_TEXTURE_MAX_BYTES = 4 * 1024 * 1024
 
 # Endpoints for the bot-driven location update flow.
 # Preferred path is the tokenless /refresh endpoint; the token URLs below are
@@ -1586,6 +1589,30 @@ def setup_logging(
         )
         return False
 
+
+def redact_url_query(text: str) -> str:
+    """Return ``text`` with everything after the first ``?`` replaced."""
+    return text.split("?", 1)[0] + "?[redacted]" if "?" in text else text
+
+
+class UrlQueryRedactingFilter(logging.Filter):
+    """Keep URL query strings out of urllib3's DEBUG request lines.
+
+    urllib3 logs each request's path and query at DEBUG. A theme's texture
+    URL, or the legacy update token URL, can carry a token there, so the
+    query is redacted before the record reaches the log file (CWE-532).
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                redact_url_query(arg) if isinstance(arg, str) else arg
+                for arg in record.args
+            )
+        return True
+
+
+logging.getLogger("urllib3.connectionpool").addFilter(UrlQueryRedactingFilter())
 
 # Initialize logging at startup
 if not setup_logging(log_level=get_logging_level_from_db()):
@@ -4279,6 +4306,72 @@ class RBCCommunityMap(QMainWindow):
             self.destination_label.setStyleSheet(f"background-color:{direct}; color:white; font-weight:bold; padding:5px; border:2px solid black; font-size:12px;")
             self.transit_destination_label.setStyleSheet(f"background-color:{transit_route}; color:white; font-weight:bold; padding:5px; border:2px solid black; font-size:12px;")
 
+    @staticmethod
+    def _download_minimap_texture(image_url: str) -> bytes | None:
+        """Fetch a CSS background image for the minimap, or None.
+
+        The URL comes from a theme, which may be a loaded .css file, so only
+        https images are fetched and the body is capped at
+        MINIMAP_TEXTURE_MAX_BYTES; the read runs on the UI thread (CWE-400).
+        Log lines leave the URL out: a theme URL may carry a token.
+        """
+        try:
+            scheme = urlparse(image_url).scheme.lower()
+        except ValueError:
+            # e.g. "https://[bad/x.png"; skip the texture, keep applying the theme.
+            logging.debug("Minimap texture skipped: malformed URL")
+            return None
+        if scheme != "https":
+            logging.debug("Minimap texture skipped: not https")
+            return None
+
+        def refuse_redirect(response, *_args, **_kwargs):
+            # Response hooks run before requests handles a redirect, which
+            # would read the whole redirect body, even with allow_redirects
+            # off, before the cap below applies. A redirect could also drop
+            # to http.
+            if response.is_redirect:
+                response.close()
+                raise requests.RequestException("redirect refused")
+            return response
+
+        try:
+            with requests.get(
+                image_url,
+                timeout=5,
+                stream=True,
+                allow_redirects=False,
+                hooks={"response": refuse_redirect},
+            ) as response:
+                if not response.ok or response.is_redirect:
+                    return None
+                content_type = response.headers.get("Content-Type", "")
+                if content_type and not content_type.lower().startswith("image/"):
+                    logging.debug("Minimap texture skipped: not an image")
+                    return None
+                declared = response.headers.get("Content-Length", "")
+                # A digit string can still fail int() (e.g. too many digits);
+                # then fall back to the streamed-byte cap below.
+                try:
+                    declared_bytes = int(declared) if declared.isascii() and declared.isdigit() else None
+                except ValueError:
+                    declared_bytes = None
+                if declared_bytes is not None and declared_bytes > MINIMAP_TEXTURE_MAX_BYTES:
+                    logging.debug("Minimap texture skipped: too large")
+                    return None
+                chunks, total = [], 0
+                for chunk in response.iter_content(chunk_size=65536):
+                    total += len(chunk)
+                    if total > MINIMAP_TEXTURE_MAX_BYTES:
+                        logging.debug("Minimap texture skipped: too large")
+                        return None
+                    chunks.append(chunk)
+                return b"".join(chunks)
+        except (requests.RequestException, OSError) as exc:
+            # The exception text can include the URL; log only its type.
+            logging.debug("Minimap texture unavailable: %s", type(exc).__name__)
+            return None
+
     def _update_minimap_texture(self, key: str, image_url: str | None, textures: bool) -> None:
         """Keep the minimap texture cache in step with the active CSS.
 
@@ -4291,13 +4384,11 @@ class RBCCommunityMap(QMainWindow):
             self.minimap_texture_urls[key] = image_url
             if not image_url:
                 return
-            try:
-                response = requests.get(image_url, timeout=5)
+            content = self._download_minimap_texture(image_url)
+            if content is not None:
                 pixmap = PySide6.QtGui.QPixmap()
-                if response.ok and pixmap.loadFromData(response.content):
+                if pixmap.loadFromData(content):
                     self.minimap_texture_pixmaps[key] = pixmap
-            except (requests.RequestException, OSError) as exc:
-                logging.debug("Minimap texture unavailable for %s: %s", key, exc)
             return
         if image_url != self.minimap_texture_urls.get(key):
             self.minimap_texture_pixmaps.pop(key, None)
@@ -8483,9 +8574,12 @@ class RBCCommunityMap(QMainWindow):
                     if not isinstance(entry, dict):
                         continue
                     kind = entry.get("kind")
-                    name = (entry.get("name") or "").strip()
-                    col = (entry.get("column") or "").strip()
-                    row = (entry.get("row") or "").strip()
+                    # A non-string field (e.g. a numeric column) is not a street
+                    # label: skip only this entry, not the whole merge (CWE-20).
+                    fields = [entry.get(key) for key in ("name", "column", "row")]
+                    if not all(isinstance(value, str) for value in fields):
+                        continue
+                    name, col, row = (value.strip() for value in fields)
                     if kind not in BUILDING_CLASS_MAP or not name or not col or not row:
                         continue
                     # Movers come via locations.json; skip if any slip in here.
@@ -9193,6 +9287,14 @@ class DatabaseViewer(QDialog):
         ]
     }
 
+    # Columns that can hold a password or session cookie in plaintext (SQLite
+    # credential storage, or a legacy row whose keyring migration failed).
+    SECRET_COLUMNS = {
+        "characters": frozenset({"password"}),
+        "cookies": frozenset({"value"}),
+    }
+    HIDDEN_VALUE = "•••••• (hidden)"
+
     def __init__(self, db_connection, parent=None, color_mappings: dict | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("SQLite Database Viewer")
@@ -9259,8 +9361,12 @@ class DatabaseViewer(QDialog):
         table_widget.setColumnCount(len(column_names))
         table_widget.setHorizontalHeaderLabels(column_names)
 
+        hidden_columns = self.SECRET_COLUMNS.get(table_name, frozenset())
         for row_idx, row_data in enumerate(data):
             for col_idx, value in enumerate(row_data):
+                if column_names[col_idx] in hidden_columns and value not in (None, ""):
+                    # Never show stored passwords or cookie values on screen (CWE-200).
+                    value = self.HIDDEN_VALUE
                 if table_name == "shops" and column_names[col_idx] in {"Column", "Row"} and value == "NA":
                     value = ""
                 table_widget.setItem(row_idx, col_idx, QTableWidgetItem(str(value or "")))
