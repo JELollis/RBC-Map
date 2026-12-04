@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Filename: main_1.0.5
+# Filename: main_1.0.6
 
 """
 ======================
@@ -22,18 +22,18 @@ limitations under the License.
 
 
 =================================
-RBC City Map Application (v1.0.5)
+RBC City Map Application (v1.0.6)
 =================================
 
 This application provides an interactive mapping and character management tool
 for the browser-based vampire RPG **Vampires! The Dark Alleyway**, set in the
 fictional RavenBlack City.
 
-Version 1.0.5 continues the 1.0.0 launch-time API sync and hardens update
-failure reporting and building-payload handling.
-While still packaged as a single file, it redacts credentials from logs, adds
-request timeouts to the manual data update, fixes two latent bugs, and
-consolidates the location-update flow into a single shared code path.
+Version 1.0.6 moves the optional reporter credit into the dialog where you
+agree to share discovered locations: it is its own checkbox, so agreeing to
+share never turns it on, and people who already share are asked once more so
+they see the new option. A credit opt-out is stored before sharing turns on,
+so it survives a restart even when the settings database cannot be written.
 
 Map Coordinate Convention:
 --------------------------
@@ -65,6 +65,18 @@ Key Features:
 - **Damage Calculator**: Plan combat attacks and calculate required weapon damage.
 - **Shopping List Tool**: Calculate item costs and charisma-discounted totals.
 - **Power Reference Dialog**: Browse powers and set guild destinations for training.
+
+Updated in v1.0.6:
+-------------------
+- Reporter credit is chosen in the reporting consent dialog, and nothing is
+  credited unless that box is ticked.
+- The sharing terms are version 3, so existing sharers are asked once more.
+- A credit opt-out is written before sharing turns on and cannot be undone by
+  a save that was already in flight; if it cannot be stored anywhere, sharing
+  stays off with a warning.
+- Fixed: a rename that failed while the dialog was open no longer resumes
+  sharing with the older name, and unchecked credit no longer stores the
+  suggested character.
 
 Updated in v1.0.5:
 -------------------
@@ -143,6 +155,7 @@ from importlib import metadata as importlib_metadata
 from pathlib import Path
 from threading import Event, Lock, RLock, Thread
 from typing import TYPE_CHECKING, Tuple, Type, TypeVar, cast
+from urllib.parse import urlparse
 
 import PySide6.QtGui  # kept for dynamic access
 from PySide6 import QtCore
@@ -190,10 +203,12 @@ REQUIRED_DIRECTORIES = [
     SESSIONS_DIR,
 ]
 
-VERSION_NUMBER = "1.0.5"
+VERSION_NUMBER = "1.0.6"
 
 # Default timeout (seconds) for outbound HTTP calls made on the UI thread.
 HTTP_REQUEST_TIMEOUT = 10
+# Largest minimap texture (CSS background image) the app will download.
+MINIMAP_TEXTURE_MAX_BYTES = 4 * 1024 * 1024
 
 # Endpoints for the bot-driven location update flow.
 # Preferred path is the tokenless /refresh endpoint; the token URLs below are
@@ -208,6 +223,296 @@ UPDATE_COMMUNITY_URL = "https://lollis-home.ddns.net/api/community_buildings.jso
 # Complete regular-building backup used when the accumulating community file
 # is empty or temporarily unavailable (first-run bootstrap).
 UPDATE_SEED_URL = "https://lollis-home.ddns.net/api/buildings_seed.json"
+
+# The database keeps the full city-limit names as lookup aliases, but the app
+# uses the canonical ID 1 abbreviations everywhere it displays a street.
+CITY_LIMIT_ALIASES = {
+    "Northern City Limits": "NCL",
+    "Western City Limits": "WCL",
+}
+
+
+def visible_street_names(streets: dict[str, int]) -> list[str]:
+    """Return streets in database ID order, hiding duplicate city-limit aliases."""
+    return [name for name in streets if name not in CITY_LIMIT_ALIASES]
+
+
+def canonical_street_label(name: str | None) -> str | None:
+    """Return the display/storage label for a street or city-limit alias."""
+    return CITY_LIMIT_ALIASES.get(name, name)
+
+
+_QUOTE_FOLDS = str.maketrans({
+    "‘": "'", "’": "'", "‛": "'", "`": "'", "´": "'",
+    "“": '"', "”": '"',
+})
+
+# Movers a barman tip can name, as (report kind, table).
+BARMAN_TIP_TABLES = (("shop", "shops"), ("guild", "guilds"))
+
+# Exact guild names as the game and the location feed spell them. Seeded so
+# guilds are recognised before the first data sync. Peacekeepers Missions are
+# fixed locations with their own fallback and are not seeded here.
+GUILD_NAMES = tuple(
+    f"{kind} Guild {number}"
+    for kind in ("Allurists", "Empaths", "Immolators", "Thieves", "Travellers")
+    for number in (1, 2, 3)
+)
+
+# Tables whose rows move on the bot's schedule (AUD-057).
+MOVER_TABLES = ("shops", "guilds")
+MOVE_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"  # UTC, as stored in next_update
+MOVE_EXPIRY_RECHECK_MS = 60_000  # longest wait between move-time checks
+# Guards the owed-reload flag and map-data generation together: the startup
+# sync updates them on a worker while the UI thread settles a reload.
+MAP_DATA_LOCK = Lock()
+
+
+def utc_now_text() -> str:
+    """Current UTC time in the stored move-time format (sorts chronologically)."""
+    return datetime.now(timezone.utc).strftime(MOVE_TIME_FORMAT)
+
+
+def ensure_mover_learned_at(conn: sqlite3.Connection) -> None:
+    """Add the learned_at column to existing shops/guilds tables."""
+    for table in MOVER_TABLES:
+        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if columns and "learned_at" not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN learned_at TIMESTAMP DEFAULT NULL")
+
+
+def table_move_time(conn: sqlite3.Connection, table: str) -> str | None:
+    """The table's move time from the last sync (every synced row shares it)."""
+    (move_at,) = conn.execute(f"SELECT MAX(next_update) FROM {table}").fetchone()
+    return str(move_at) if move_at else None
+
+
+def expire_moved_locations(conn: sqlite3.Connection, now: str) -> bool:
+    """Clear shop/guild locations once their move time has passed (AUD-057).
+
+    Every shop (or guild) moves at the time the bot reports, so after it any
+    location seen before then is stale. Each row is judged against its own
+    move time (``next_update``); a row found only in game has none and uses
+    the table's. Locations seen after the move (``learned_at``) are kept, and
+    Peacekeepers Missions never move.
+
+    Each table is cleared in one UPDATE, so a sync writing new rows (with a
+    later move time) at the same moment cannot have them cleared by a
+    deadline read earlier. Returns True if anything was cleared.
+    """
+    cleared = False
+    for table in MOVER_TABLES:
+        deadline = f"COALESCE(next_update, (SELECT MAX(next_update) FROM {table}))"
+        missions = " AND Name NOT LIKE 'Peacekeepers Mission%'" if table == "guilds" else ""
+        cur = conn.execute(
+            f"UPDATE {table} SET `Column` = 'NA', Row = 'NA' "
+            f"WHERE (`Column` <> 'NA' OR Row <> 'NA') AND {deadline} <= ? "
+            f"AND (learned_at IS NULL OR learned_at < {deadline}){missions}",
+            (now,),
+        )
+        cleared = cleared or cur.rowcount > 0
+    return cleared
+
+
+def next_move_time(conn: sqlite3.Connection, now: str) -> str | None:
+    """The soonest shop/guild move time still in the future, if known."""
+    upcoming = [m for m in (table_move_time(conn, t) for t in MOVER_TABLES) if m and m > now]
+    return min(upcoming) if upcoming else None
+
+
+# Standing on a guild: "You have come upon a hidden guild!<BR /><B>Allurists Guild 1</B>".
+HIDDEN_GUILD_RE = re.compile(
+    r"come upon a hidden guild!\s*(?:<br\s*/?>\s*)*<b>(?P<name>[^<]{1,80})</b>",
+    re.IGNORECASE,
+)
+
+
+def fold_quotes(text: str | None) -> str:
+    """Fold curly/backtick quotes to ASCII and collapse whitespace."""
+    return re.sub(r"\s+", " ", (text or "").translate(_QUOTE_FOLDS)).strip()
+
+
+def strip_quotes(text: str | None) -> str:
+    """Fold quotes, then drop apostrophes and double quotes entirely.
+
+    Catalog names drop apostrophes ("Hermans Scrolls") that the game prints
+    ("Herman's Scrolls"), so matching ignores them on both sides.
+    """
+    return re.sub(r"['\"]", "", fold_quotes(text))
+
+
+# Real location names (AUD-059). Each data source spells some locations its own
+# way (AViewInTheDark retypes quotes and calls pawn shops "Porn", the bot's
+# building seed dropped apostrophes), so every name is stored under its real
+# spelling and the map only teaches locations. Names not listed keep their
+# spelling. Keep in step with the scraper's CANONICAL_LOCATION_NAMES.
+LOCATION_REAL_NAMES: dict[str, tuple[str, ...]] = {
+    "shop": (
+        "Ace Pawn", "Checkers Pawn Shop", "Dark Desires", "Discount Magic",
+        "Discount Potions", "Discount Scrolls", "Herman's Scrolls", "Interesting Times",
+        "McPotions", "Paper and Scrolls", "Potable Potions", "Potion Distillery",
+        "Potionworks", "Reversi Pawn", "Scrollmania", "Scrolls 'n' Stuff", "Scrolls R Us",
+        "Scrollworks", "Silver Apothecary", "Sparks", "Spinners Pawn", "The Magic Box",
+        "The Potion Shoppe", "White Light", "Ye Olde Scrolles",
+    ),
+    "guild": (
+        "Allurists Guild", "Empaths Guild", "Immolators Guild", "Thieves Guild",
+        "Travellers Guild", "Peacekeepers Mission",
+    ),
+    "pub": ("Baker's Tavern", "Fiddler's Tavern", "Freeman's Tavern", "The Ferryman's Arms"),
+    "lair": ("D'dary Manor", "deaths embrace's Shadow Keep"),
+}
+# Whole-word misspellings fixed in any location name.
+LOCATION_NAME_WORD_ALIASES: tuple[tuple[str, str], ...] = (("Porn", "Pawn"),)
+# Tables and report kinds that share one list of real names.
+_LOCATION_NAME_KINDS = {
+    "shops": "shop", "guilds": "guild", "taverns": "pub", "tavern": "pub", "userbuildings": "lair",
+}
+
+
+def _apply_location_word_aliases(name: str) -> str:
+    for wrong, right in LOCATION_NAME_WORD_ALIASES:
+        name = re.sub(rf"\b{re.escape(wrong)}\b", right, name, flags=re.IGNORECASE)
+    return name
+
+
+def location_name_key(name: str | None) -> str:
+    """Spelling-insensitive key: quotes, case, spacing and punctuation ignored."""
+    return re.sub(r"[^0-9a-z]", "", _apply_location_word_aliases(fold_quotes(name)).casefold())
+
+
+_REAL_NAME_BY_KEY: dict[tuple[str, str], str] = {
+    (kind, location_name_key(real)): real
+    for kind, names in LOCATION_REAL_NAMES.items()
+    for real in names
+}
+
+
+def _split_guild_number(kind: str, name: str) -> tuple[str, str]:
+    if kind == "guild":
+        numbered = re.match(r"^(.*?)\s+(\d+)$", name)
+        if numbered:
+            return numbered.group(1), " " + numbered.group(2)
+    return name, ""
+
+
+def real_location_name(kind: str, name: str | None) -> str:
+    """Return the real spelling of ``name`` (a guild keeps its trailing number).
+
+    ``kind`` is a building kind ("shop", "pub", "lair", ...) or a table name.
+    """
+    value = re.sub(r"\s+", " ", (name or "").strip())
+    if not value:
+        return value
+    kind = _LOCATION_NAME_KINDS.get(kind, kind)
+    base, suffix = _split_guild_number(kind, value)
+    real = _REAL_NAME_BY_KEY.get((kind, location_name_key(base)))
+    return (real or _apply_location_word_aliases(base)) + suffix
+
+
+def is_listed_real_name(kind: str, name: str | None) -> bool:
+    """Whether ``name`` is exactly a real name from LOCATION_REAL_NAMES."""
+    kind = _LOCATION_NAME_KINDS.get(kind, kind)
+    base, _suffix = _split_guild_number(kind, (name or "").strip())
+    return _REAL_NAME_BY_KEY.get((kind, location_name_key(base))) == base
+
+
+def merge_location_name_variants(conn: "sqlite3.Connection") -> int:
+    """Store every location under its real name and merge spelling duplicates (AUD-059).
+
+    Shops/guilds with the same real name collapse into the row that knows a
+    location (then the newest sighting). Fixed buildings collapse per square.
+    The shop catalog follows the shop names. Returns the number of rows
+    removed or renamed.
+    """
+    cur = conn.cursor()
+    changed = 0
+    shop_names: dict[str, str] = {}  # spelling key -> the shop row's final name
+    for table, kind in (("shops", "shop"), ("guilds", "guild")):
+        groups: dict[str, list[tuple]] = {}
+        for row in cur.execute(f"SELECT ID, Name, `Column`, Row, learned_at, last_scraped FROM {table}"):
+            groups.setdefault(location_name_key(real_location_name(kind, row[1])), []).append(row)
+        for members in groups.values():
+            keeper = max(members, key=lambda r: (
+                str(r[2] or "NA").upper() != "NA" and str(r[3] or "NA").upper() != "NA",
+                str(r[4] or ""), str(r[5] or ""), r[0],
+            ))
+            name = next((real_location_name(kind, r[1]) for r in members
+                         if is_listed_real_name(kind, real_location_name(kind, r[1]))),
+                        real_location_name(kind, keeper[1]))
+            extra = [r[0] for r in members if r[0] != keeper[0]]
+            if extra:
+                cur.execute(f"DELETE FROM {table} WHERE ID IN ({', '.join('?' for _ in extra)})", extra)
+                changed += len(extra)
+            if keeper[1] != name:
+                cur.execute(f"UPDATE {table} SET Name = ? WHERE ID = ?", (name, keeper[0]))
+                changed += 1
+            if table == "shops":
+                shop_names[location_name_key(name)] = name
+    for table, kind in (("taverns", "pub"), ("userbuildings", "lair"), ("banks", "bank"),
+                        ("transits", "transit"), ("placesofinterest", "placeofinterest")):
+        groups = {}
+        for row in cur.execute(f"SELECT ID, Name, `Column`, Row FROM {table} ORDER BY ID"):
+            square = (canonical_street_label(row[2]), canonical_street_label(row[3]))
+            groups.setdefault((location_name_key(real_location_name(kind, row[1])), square), []).append(row)
+        for members in groups.values():
+            keeper = members[0]
+            name = next((real_location_name(kind, r[1]) for r in members
+                         if is_listed_real_name(kind, real_location_name(kind, r[1]))),
+                        real_location_name(kind, keeper[1]))
+            extra = [r[0] for r in members[1:]]
+            if extra:
+                cur.execute(f"DELETE FROM {table} WHERE ID IN ({', '.join('?' for _ in extra)})", extra)
+                changed += len(extra)
+            if keeper[1] != name:
+                cur.execute(f"UPDATE {table} SET Name = ? WHERE ID = ?", (name, keeper[0]))
+                changed += 1
+    # The catalog follows the shop rows, so the Damage Calculator's exact-name
+    # lookup still finds the inventory of a merged unlisted spelling.
+    for (shop_name,) in cur.execute("SELECT DISTINCT shop_name FROM shop_items WHERE shop_name IS NOT NULL").fetchall():
+        real = real_location_name("shop", shop_name)
+        real = shop_names.get(location_name_key(real), real)
+        if real != shop_name:
+            cur.execute("UPDATE shop_items SET shop_name = ? WHERE shop_name = ?", (real, shop_name))
+            changed += 1
+    return changed
+
+
+def barman_tip_pattern(name: str) -> re.Pattern:
+    """Match '<name>[,] [is] right by|next to <column> and <row>[ today].' in strip_quotes() text."""
+    return re.compile(
+        rf"(?<!\w){re.escape(strip_quotes(name))},? (?:is )?right (?:by|next to) "
+        r"(?P<col>[^.,]+?) and (?P<row>[^.,]+?)(?: today)?\.",
+        re.IGNORECASE,
+    )
+
+
+def street_aliases(name: str) -> list[str]:
+    """Return the canonical street label and any accepted database aliases."""
+    canonical = canonical_street_label(name)
+    return [
+        canonical,
+        *[alias for alias, target in CITY_LIMIT_ALIASES.items() if target == canonical],
+    ]
+
+
+def canonical_intersection_label(col: str, row: str) -> str:
+    """Format an intersection using canonical display names."""
+    return f"{canonical_street_label(col)} & {canonical_street_label(row)}"
+
+
+def canonical_street_names_by_coordinate(streets: dict[str, int]) -> dict[int, str]:
+    """Map each coordinate to its first (canonical) street name.
+
+    ``load_data`` reads streets in ID order, and the explicit alias preference
+    preserves ID 1 for the coordinate shared by each abbreviated/full pair.
+    """
+    names: dict[int, str] = {}
+    for name, coordinate in streets.items():
+        current = names.get(coordinate)
+        if current is None or (current in CITY_LIMIT_ALIASES and name not in CITY_LIMIT_ALIASES):
+            names[coordinate] = name
+    return names
 
 # After triggering a scrape we poll locations.json until its "last_updated"
 # field advances (i.e. the bot finished), instead of a fixed blind sleep.
@@ -225,9 +530,56 @@ REFRESH_POLL_INTERVAL_SECONDS = 1.5
 # report-back service.
 REPORT_LOCATION_URL = "https://lollis-home.ddns.net/api/report-location"
 
+# Version of REPORTING_CONSENT_TEXT a user agreed to (stored with the opt-in).
+# Bump it whenever the terms change, so existing opt-ins are asked again.
+# 1 = original prompt (said positions were never sent); 2 = positions sent;
+# 3 = optional reporter credit added to the prompt.
+REPORTING_TERMS_VERSION = 3
+
+# Shown at the first-run prompt and whenever reporting is turned on in Settings.
+# Keep in step with README "Data and privacy".
+REPORTING_CONSENT_TEXT = (
+    "While this is on, the app shares the shop, guild, and other building "
+    "locations you find with the map's update bot, so everyone's map stays "
+    "current between reveal cycles.\n\n"
+    "Each report contains only the building's kind, name, and streets, the "
+    "time it was seen (UTC), an anonymous ID for this installation, and the "
+    "app version. It never includes your coins or login details, and it "
+    "includes a character name only if you choose to credit your reports "
+    "below.\n\n"
+    "Because a building is reported where you find it, including a guild you "
+    "are standing on, a report can show roughly where your character was at "
+    "that time.\n\n"
+    "Nothing is sent unless you turn this on. You can turn it off anytime under "
+    "Settings → “Contribute Discovered Locations”."
+)
+
+# Optional reporter credit, chosen in the same dialog as the reporting opt-in
+# (first-run prompt and Settings → “Contribute Discovered Locations”). The
+# chosen name is sent as each report's ``credit`` and published with the
+# location. The API drops a credit longer than its 64-character field limit
+# (MAX_FIELD_LEN in the bot's wsgi_handler.py), so the dialog caps it there.
+REPORT_CREDIT_MAX_LEN = 64
+
+REPORT_CREDIT_EXPLANATION = (
+    "Optional: credit the locations you share to a character. Pick any "
+    "character, for example your main when a thrall collects tips in a bar, "
+    "or type a name. The name is published with each location in the shared "
+    "map data, so anyone can see that this character reported it, and "
+    "roughly where and when. To change it later, turn Contribute Discovered "
+    "Locations off and on again."
+)
+
 # Timeout (seconds) for the report POST. Kept short so a slow/down endpoint
 # never delays page processing.
 REPORT_TIMEOUT = 5
+
+
+def clean_report_credit(value: object) -> str:
+    """Return a credit name trimmed, single-spaced and within the API limit."""
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.split())[:REPORT_CREDIT_MAX_LEN]
 
 # -----------------------
 # Minimap colors from the in-game CSS
@@ -374,9 +726,36 @@ from PySide6.QtWidgets import (
 )
 
 from PySide6.QtWebChannel import QWebChannel
-from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEngineSettings
+from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtNetwork import QNetworkCookie
+
+
+# -----------------------
+# Web page navigation tracking
+# -----------------------
+
+class NavigationTrackingPage(QWebEnginePage):
+    """Web page that records how the latest main-frame document was reached.
+
+    Location learning must skip pages shown again from history (Back/Forward),
+    which can name a shop or guild location that has since moved, but must
+    still learn from reloads, links and form submissions.
+    """
+
+    def __init__(self, profile, parent=None):
+        super().__init__(profile, parent)
+        self.last_main_frame_navigation = None
+
+    def acceptNavigationRequest(self, url, navigation_type, is_main_frame):  # noqa: N802 (Qt override)
+        if is_main_frame:
+            self.last_main_frame_navigation = navigation_type
+        return super().acceptNavigationRequest(url, navigation_type, is_main_frame)
+
+
+def is_history_navigation(navigation_type) -> bool:
+    """True for a Back/Forward traversal to a previously shown page."""
+    return navigation_type == QWebEnginePage.NavigationType.NavigationTypeBackForward
 
 
 # -----------------------
@@ -766,8 +1145,12 @@ if TYPE_CHECKING:
 
         columns: dict[str, int]
         rows: dict[str, int]
+        guilds_coordinates: dict[str, tuple[int | None, int | None]]
 
         def apply_custom_css(self, css: str) -> None: ...
+        def calculate_ap_cost(self, start, end) -> int: ...
+        def set_map_destination(self, character_id: int, coords: tuple[int, int]) -> None: ...
+        def switch_css_profile(self, profile_name: str) -> None: ...
         def update_minimap(self) -> None: ...
 
 # -----------------------
@@ -1207,6 +1590,30 @@ def setup_logging(
         return False
 
 
+def redact_url_query(text: str) -> str:
+    """Return ``text`` with everything after the first ``?`` replaced."""
+    return text.split("?", 1)[0] + "?[redacted]" if "?" in text else text
+
+
+class UrlQueryRedactingFilter(logging.Filter):
+    """Keep URL query strings out of urllib3's DEBUG request lines.
+
+    urllib3 logs each request's path and query at DEBUG. A theme's texture
+    URL, or the legacy update token URL, can carry a token there, so the
+    query is redacted before the record reaches the log file (CWE-532).
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                redact_url_query(arg) if isinstance(arg, str) else arg
+                for arg in record.args
+            )
+        return True
+
+
+logging.getLogger("urllib3.connectionpool").addFilter(UrlQueryRedactingFilter())
+
 # Initialize logging at startup
 if not setup_logging(log_level=get_logging_level_from_db()):
     print(
@@ -1256,6 +1663,26 @@ def save_logging_level_to_db(level: int) -> bool:
 # -----------------------
 # SQLite Setup
 # -----------------------
+LOCATION_INDEX_TABLES = (
+    "banks",
+    "taverns",
+    "transits",
+    "userbuildings",
+    "placesofinterest",
+    "shops",
+    "guilds",
+)
+
+
+def ensure_location_indexes(conn: sqlite3.Connection) -> None:
+    """Ensure building lookup indexes exist on the current schema tables."""
+    for table in LOCATION_INDEX_TABLES:
+        conn.execute(
+            f'CREATE INDEX IF NOT EXISTS "idx_{table}_location" '
+            f'ON `{table}` (`Column`, Row)'
+        )
+
+
 def create_tables(conn: sqlite3.Connection) -> None:
     """Create database tables if they don’t exist."""
     cursor = conn.cursor()
@@ -1323,7 +1750,8 @@ def create_tables(conn: sqlite3.Connection) -> None:
             `Column` TEXT NOT NULL,
             Row TEXT NOT NULL,
             next_update TIMESTAMP DEFAULT NULL,
-            last_scraped TIMESTAMP DEFAULT NULL
+            last_scraped TIMESTAMP DEFAULT NULL,
+            learned_at TIMESTAMP DEFAULT NULL
         )""",
         """CREATE TABLE IF NOT EXISTS last_active_character (
             character_id INTEGER,
@@ -1375,7 +1803,8 @@ def create_tables(conn: sqlite3.Connection) -> None:
             `Column` TEXT NOT NULL,
             Row TEXT NOT NULL,
             next_update TIMESTAMP DEFAULT NULL,
-            last_scraped TIMESTAMP DEFAULT NULL
+            last_scraped TIMESTAMP DEFAULT NULL,
+            learned_at TIMESTAMP DEFAULT NULL
         )""",
         """CREATE TABLE IF NOT EXISTS taverns (
             ID INTEGER PRIMARY KEY,
@@ -1550,8 +1979,11 @@ def insert_initial_data(conn: sqlite3.Connection) -> None:
             ('101', 'Zinc', '198'),
             ('102', 'Zestless', '200')
         ]),
-        ("REPLACE INTO css_profiles (profile_name) VALUES (?)", [("Default",)]),
-        ("REPLACE INTO custom_css (profile_name, element, value) VALUES (?, ?, ?)", [
+        ("INSERT OR IGNORE INTO css_profiles (profile_name) VALUES (?)", [("Default",)]),
+        # Seeded only while Default has no rules (see the loop below): stored
+        # rules are read in insertion order, so re-inserting these on every
+        # launch would move them after, and overwrite, the user's own edits.
+        ("INSERT OR IGNORE INTO custom_css (profile_name, element, value) VALUES (?, ?, ?)", [
             ("Default", "BODY", "background-color:#000000;"),
             ("Default", "H1,DIV,BODY,P,A", "font-family:Verdana,Arial,sans-serif;"),
             ("Default", "BODY,H1", "text-align:center;"),
@@ -2006,6 +2438,10 @@ def insert_initial_data(conn: sqlite3.Connection) -> None:
         ])
     ]
     for query, data in initial_data:
+        if " INTO custom_css " in query and cursor.execute(
+            "SELECT 1 FROM custom_css WHERE profile_name = 'Default' LIMIT 1"
+        ).fetchone():
+            continue  # Keep the user's Default rules and their order.
         try:
             cursor.executemany(query, data)
             logging.debug(f"Inserted initial data into: {query.split('INTO ')[1].split(' ')[0]}")
@@ -2174,6 +2610,99 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
             conn.rollback()
             raise
 
+# -----------------------
+# CSS Profiles
+# -----------------------
+
+CSS_DIR = APP_DIR / "css"
+CSS_PROFILE_FILE_PREFIX = "css_profile_file:"
+CSS_SEEDED_PREFIX = "css_seeded:"
+# Bundled themes offered as available (not active) profiles. Each maps to a
+# bare filename inside CSS_DIR and is read from disk, so updates to the shipped
+# file reach users who have not edited the theme.
+PACKAGED_CSS_PROFILES = {"Fern": "fern.css"}
+
+
+def read_packaged_css(filename: object) -> str | None:
+    """Read a bundled theme from CSS_DIR, or return None (logged) if unusable."""
+    name = str(filename or "").strip()
+    if not name or name in {".", ".."} or "/" in name or "\\" in name or Path(name).name != name:
+        logging.warning("Ignoring CSS profile file %r: only bare filenames inside the css folder are allowed", name)
+        return None
+    try:
+        return (CSS_DIR / name).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        logging.warning("CSS profile file %s is unavailable (%s); falling back to stored rules", name, e)
+        return None
+
+
+def css_profile_file(conn: sqlite3.Connection, profile: str) -> str | None:
+    """Return the bundled filename a profile points to, if any."""
+    row = conn.execute(
+        "SELECT setting_value FROM settings WHERE setting_name = ?",
+        (CSS_PROFILE_FILE_PREFIX + profile,),
+    ).fetchone()
+    return str(row[0]) if row and row[0] else None
+
+
+def resolve_css_profile(conn: sqlite3.Connection, profile: str) -> str:
+    """Return a profile's CSS: its bundled file if mapped and readable, else its stored rules.
+
+    Stored rules are read in insertion order (``ORDER BY rowid``) so ``@import``
+    statements and later overrides keep their original position (AUD-056).
+
+    The bundled file is used only while the profile still exists and has no
+    stored rules. This build never stores rules for a mapped profile, so rules
+    beside a mapping were saved by an older build that did not know about the
+    mapping, and the user's edits win.
+    """
+    rules = conn.execute(
+        "SELECT element, value FROM custom_css WHERE profile_name = ? ORDER BY rowid",
+        (profile,),
+    ).fetchall()
+    filename = css_profile_file(conn, profile)
+    profile_exists = conn.execute(
+        "SELECT 1 FROM css_profiles WHERE profile_name = ?", (profile,)
+    ).fetchone()
+    if filename and profile_exists and not rules:
+        css = read_packaged_css(filename)
+        if css is not None:
+            return css
+    return "\n".join(f"{element} {{ {value} }}" for element, value in rules)
+
+
+def seed_packaged_css_profiles(conn: sqlite3.Connection) -> None:
+    """Offer bundled themes once each, without activating or overwriting anything.
+
+    An existing profile with the same name is left alone, and a seeded theme the
+    user later deletes is not recreated.
+    """
+    # Older builds left the active setting on a deleted profile. Repair that
+    # first, so a bundled theme seeded under the same name never becomes active
+    # (and starts loading its external fonts/images) without the user choosing it.
+    conn.execute(
+        """
+        UPDATE settings SET setting_value = 'Default'
+        WHERE setting_name = 'css_profile'
+          AND setting_value NOT IN (SELECT profile_name FROM css_profiles)
+        """
+    )
+    for profile, filename in PACKAGED_CSS_PROFILES.items():
+        marker = CSS_SEEDED_PREFIX + profile
+        if conn.execute("SELECT 1 FROM settings WHERE setting_name = ?", (marker,)).fetchone():
+            continue
+        if not (CSS_DIR / filename).is_file():
+            continue  # Try again on a later launch if the file ships then.
+        exists = conn.execute("SELECT 1 FROM css_profiles WHERE profile_name = ?", (profile,)).fetchone()
+        if not exists:
+            conn.execute("INSERT INTO css_profiles (profile_name) VALUES (?)", (profile,))
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (setting_name, setting_value) VALUES (?, ?)",
+                (CSS_PROFILE_FILE_PREFIX + profile, filename),
+            )
+        conn.execute("INSERT OR REPLACE INTO settings (setting_name, setting_value) VALUES (?, '1')", (marker,))
+
+
 def initialize_database(db_path: str = DB_PATH) -> bool:
     """
     Initialize the SQLite database with the required schema and data.
@@ -2190,7 +2719,12 @@ def initialize_database(db_path: str = DB_PATH) -> bool:
             create_tables(conn)                       # Fist create missing tables
             ensure_credential_namespace(conn)
             migrate_schema(conn)                      # Then migrate schema
+            # Location indexes must be created after migration: rebuilding
+            # shops/guilds drops any indexes created beforehand.
+            ensure_location_indexes(conn)
+            ensure_mover_learned_at(conn)
             insert_initial_data(conn)                 # THEN populate defaults
+            seed_packaged_css_profiles(conn)
             conn.execute(
                 """
                 INSERT OR IGNORE INTO shops (Name, `Column`, Row)
@@ -2199,6 +2733,20 @@ def initialize_database(db_path: str = DB_PATH) -> bool:
                 WHERE shop_name IS NOT NULL AND TRIM(shop_name) <> ''
                 """
             )
+            # Guild names are otherwise only known after the first data sync;
+            # the guild learners need them before that (AUD-058/072).
+            conn.executemany(
+                "INSERT OR IGNORE INTO guilds (Name, `Column`, Row) VALUES (?, 'NA', 'NA')",
+                [(name,) for name in GUILD_NAMES],
+            )
+            if expire_moved_locations(conn, utc_now_text()):
+                logging.info("Cleared shop/guild locations past their move time")
+            # Older seeds and bot data stored some names in other spellings.
+            # After expiry, so a spelling whose move time passed is already
+            # cleared and the merge keeps a row that is still valid.
+            merged = merge_location_name_variants(conn)
+            if merged:
+                logging.info("Gave %d location row(s) their real names (AUD-059)", merged)
             logging.info(f"Database initialized successfully at {db_path}")
             return True
     except sqlite3.Error as e:
@@ -2216,11 +2764,11 @@ _secure_data_permissions()
 # Load Data from Database
 # -----------------------
 
-def load_data() -> tuple:
+def load_data(load_session: bool = True) -> tuple:
     """
     Load map-related data from the SQLite database.
 
-    Also loads:
+    When ``load_session`` is true, also loads:
     - keybind configuration
     - active CSS profile
     - last active character
@@ -2234,10 +2782,10 @@ def load_data() -> tuple:
             # Coordinate Mappings
             # -----------------------
 
-            cursor.execute("SELECT Name, Coordinate FROM columns")
+            cursor.execute("SELECT Name, Coordinate FROM columns ORDER BY ID")
             columns = {name: coord for name, coord in cursor.fetchall()}
 
-            cursor.execute("SELECT Name, Coordinate FROM rows")
+            cursor.execute("SELECT Name, Coordinate FROM rows ORDER BY ID")
             rows = {name: coord for name, coord in cursor.fetchall()}
 
             def to_coords(col_name: str, row_name: str) -> tuple[int | None, int | None]:
@@ -2257,7 +2805,12 @@ def load_data() -> tuple:
             banks_coordinates: dict[str, tuple[str, str]] = {}
             cursor.execute("SELECT Column, Row FROM banks")
             for col_name, row_name in cursor.fetchall():
-                banks_coordinates[f"{col_name} & {row_name}"] = (col_name, row_name)
+                canonical_col = canonical_street_label(col_name)
+                canonical_row = canonical_street_label(row_name)
+                banks_coordinates[canonical_intersection_label(col_name, row_name)] = (
+                    canonical_col,
+                    canonical_row,
+                )
 
             # -----------------------
             # Coordinate-Based Entities
@@ -2357,46 +2910,46 @@ def load_data() -> tuple:
             row = cursor.fetchone()
             current_css_profile = row[0] if row else "Default"
 
-            # -----------------------
-            # Last Active Character
-            # -----------------------
-
             selected_character = None
             last_destination = None
 
-            cursor.execute(
-                "SELECT character_id FROM last_active_character LIMIT 1"
-            )
-            row = cursor.fetchone()
-
-            if row:
-                character_id = row[0]
+            if load_session:
+                # -----------------------
+                # Last Active Character
+                # -----------------------
                 cursor.execute(
-                    "SELECT id, name, password FROM characters WHERE id = ?",
-                    (character_id,),
+                    "SELECT character_id FROM last_active_character LIMIT 1"
                 )
-                char = cursor.fetchone()
+                row = cursor.fetchone()
 
-                if char:
-                    selected_character = {
-                        "id": char[0],
-                        "name": char[1],
-                        "password": load_character_secret(conn, char[0], char[2]),
-                    }
-
+                if row:
+                    character_id = row[0]
                     cursor.execute(
-                        """
-                        SELECT col, row
-                        FROM destinations
-                        WHERE character_id = ?
-                        ORDER BY timestamp DESC
-                        LIMIT 1
-                        """,
+                        "SELECT id, name, password FROM characters WHERE id = ?",
                         (character_id,),
                     )
-                    dest = cursor.fetchone()
-                    if dest:
-                        last_destination = (dest[0], dest[1])
+                    char = cursor.fetchone()
+
+                    if char:
+                        selected_character = {
+                            "id": char[0],
+                            "name": char[1],
+                            "password": load_character_secret(conn, char[0], char[2]),
+                        }
+
+                        cursor.execute(
+                            """
+                            SELECT col, row
+                            FROM destinations
+                            WHERE character_id = ?
+                            ORDER BY id DESC
+                            LIMIT 1
+                            """,
+                            (character_id,),
+                        )
+                        dest = cursor.fetchone()
+                        if dest:
+                            last_destination = (dest[0], dest[1])
 
             logging.debug("Database data loaded successfully")
 
@@ -2749,21 +3302,57 @@ def _fetch_locations_json(timeout: int) -> dict:
         raise ValueError("Invalid JSON received from locations endpoint") from exc
 
 
+# How far ahead of this machine's clock a server timestamp may be and still
+# count as valid, so ordinary clock skew doesn't reject a fresh snapshot.
+SERVER_TIMESTAMP_SKEW = timedelta(minutes=5)
+# Prefix for a building replay marker whose timestamp was untrusted when
+# applied; the prefix keeps it from ever parsing as a revision.
+UNTRUSTED_REVISION_PREFIX = "untrusted:"
+_SERVER_TIMESTAMP_SHAPE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC", re.ASCII)
+
+
+def _parse_server_timestamp(value, now: datetime | None = None) -> datetime | None:
+    """Parse the bot's ``last_updated`` value, or return ``None`` if unusable.
+
+    The bot writes ``"%Y-%m-%d %H:%M:%S UTC"``. Anything else, and any value
+    further in the future than ``SERVER_TIMESTAMP_SKEW``, is rejected so a bad
+    server clock can't be stored as a watermark that blocks later snapshots.
+    """
+    # strptime accepts unpadded fields ("2026-1-2 0:0:0 UTC"), which would
+    # break the fixed-width ordering, so require the exact shape first.
+    if not isinstance(value, str) or not _SERVER_TIMESTAMP_SHAPE.fullmatch(value):
+        return None
+    try:
+        parsed = datetime.strptime(value, "%Y-%m-%d %H:%M:%S UTC")
+    except ValueError:
+        return None
+    if now is None:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+    if parsed > now + SERVER_TIMESTAMP_SKEW:
+        return None
+    return parsed
+
+
 def _timestamp_advanced(latest_ts, baseline_ts) -> bool:
     """True only if ``latest_ts`` is present and strictly newer than baseline.
 
-    The bot writes ``last_updated`` as a fixed-width ``"%Y-%m-%d %H:%M:%S UTC"``
-    string, which sorts chronologically, so a lexicographic compare is a time
-    compare. A missing/blank ``latest_ts`` is never treated as fresh, and an
+    A missing/blank ``latest_ts`` is never treated as fresh, and an
     equal-or-older timestamp (e.g. a stale cached generation) does not count as
-    progress — only a genuinely newer value does. If there is no baseline (no
-    prior timestamp to advance past), any present timestamp counts.
+    progress — only a genuinely newer value does. If there is no usable
+    baseline (none stored, or an invalid/future value stored by an older
+    build), any different timestamp counts, so a bad stored value can't
+    suppress a corrected snapshot. A present but invalid ``latest_ts`` that
+    differs from the baseline can't prove the data is unchanged, so it counts
+    as advanced too; an identical value never does, so a triggered scrape
+    keeps polling while the server still reports the pre-trigger value.
     """
-    if not latest_ts:
+    if not latest_ts or latest_ts == baseline_ts:
         return False
-    if not baseline_ts:
+    latest = _parse_server_timestamp(latest_ts)
+    baseline = _parse_server_timestamp(baseline_ts)
+    if latest is None or baseline is None:
         return True
-    return latest_ts > baseline_ts
+    return latest > baseline
 
 
 def _fetch_location_update_v2(
@@ -2933,6 +3522,7 @@ class StartupUpdateWorker(QObject):
     def run(self) -> None:
         """Fetch location data and write it to the DB, emitting result signals."""
         self.started.emit()
+        thread = QThread.currentThread()
 
         try:
             data = fetch_location_update(
@@ -2942,6 +3532,9 @@ class StartupUpdateWorker(QObject):
                 known_timestamp=self.app.get_locations_last_updated(),
             )
 
+            if thread.isInterruptionRequested():
+                self.finished.emit(False, "Startup update canceled")
+                return
             if data is None:
                 logging.info("[Startup] Local data already current; no update needed")
                 msg = "Data already up to date"
@@ -2953,10 +3546,11 @@ class StartupUpdateWorker(QObject):
             # Pull crowdsourced non-mover buildings regardless of the locations
             # cooldown (independent data set). Network + DB only here; the UI
             # redraw happens in _on_startup_update_finished on the main thread.
-            try:
-                self.app.fetch_and_merge_community_buildings(timeout=self.REQUEST_TIMEOUT)
-            except Exception as exc:
-                logging.warning("[Startup] Community buildings merge failed: %s", exc)
+            if not thread.isInterruptionRequested():
+                try:
+                    self.app.fetch_and_merge_community_buildings(timeout=self.REQUEST_TIMEOUT)
+                except Exception as exc:
+                    logging.warning("[Startup] Community buildings merge failed: %s", exc)
 
             self.finished.emit(True, msg)
 
@@ -2974,68 +3568,6 @@ class StartupUpdateWorker(QObject):
             )
             self.finished.emit(False, "Startup update failed")
 
-# ---------------------------------------------------------------------
-# QtNetwork-based Startup Update (PLACEHOLDER / NOT ACTIVE)
-# ---------------------------------------------------------------------
-#
-# This is an alternative implementation of StartupUpdateWorker using
-# QNetworkAccessManager instead of `requests`.
-#
-# Intended for:
-# - Future testing
-# - Event-loop-friendly networking
-# - Better integration with Qt threading and shutdown
-#
-# NOT ACTIVE:
-# - This code is intentionally commented out
-# - No signals are connected
-# - No behavior is changed by its presence
-#
-# ---------------------------------------------------------------------
-#
-# from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
-# from PySide6.QtCore import QUrl, QByteArray
-#
-#
-# class StartupUpdateWorkerQt(QObject):
-#     started = Signal()
-#     finished = Signal(bool, str)
-#
-#     def __init__(self, app_ref):
-#         super().__init__()
-#         self.app = app_ref
-#         self.manager = QNetworkAccessManager(self)
-#
-#     def run(self):
-#         """
-#         Conceptual flow:
-#         1. Request token via QNetworkRequest
-#         2. Trigger bot update
-#         3. Poll or delay using QTimer (NOT time.sleep)
-#         4. Fetch locations.json
-#         5. Parse JSON and update database
-#
-#         All steps would be driven by signals:
-#         - finished(QNetworkReply*)
-#         - errorOccurred(...)
-#         """
-#         self.started.emit()
-#
-#         # Example (token request):
-#         # request = QNetworkRequest(QUrl("https://lollis-home.ddns.net/api/request-token.py"))
-#         # reply = self.manager.get(request)
-#         # reply.finished.connect(lambda: self._handle_token_reply(reply))
-#
-#     # def _handle_token_reply(self, reply):
-#     #     if reply.error():
-#     #         self.finished.emit(False, "Startup update failed (network error)")
-#     #         return
-#     #
-#     #     token = bytes(reply.readAll()).decode("utf-8").strip()
-#     #     # Continue chain...
-#
-# ---------------------------------------------------------------------
-
 # -----------------------
 # RBC Community Map Main Class
 # -----------------------
@@ -3044,6 +3576,10 @@ class RBCCommunityMap(QMainWindow):
     """
     Main application class for the RBC Community Map.
     """
+
+    # (saved, wanted_enabled), emitted by the credit-save thread (see
+    # _start_report_credit_save) and handled on the Qt thread.
+    report_credit_saved = Signal(bool, bool, int)  # saved, wanted on, save number
 
     def __init__(self, splash=None):
         super().__init__()
@@ -3066,6 +3602,7 @@ class RBCCommunityMap(QMainWindow):
         self.selected_route_label = None
         self.selected_route_description = None
         self.selected_route_path = None
+        self.manual_route_selection = False
 
         # Character / navigation state
         self.character_x = None
@@ -3079,11 +3616,37 @@ class RBCCommunityMap(QMainWindow):
 
         # Self-learning building cache
         self._seen_buildings: set[tuple[str, str, str]] = set()
+        # True while a map reload after a move-time clear or a sync is still owed.
+        self._move_expiry_refresh_owed = False
+        # Bumped by each sync around its commit; a reload that overlapped one
+        # may have read the old rows, so it leaves the reload owed.
+        self._map_data_generation = 0
 
         # Crowdsourced reporting prefs (populated by _init_reporting_prefs()).
         self.location_reporting_enabled = True
         self.client_id = None
-        self.report_credit = "Anonymous"
+        # (enabled, name), always replaced as one tuple so the report thread
+        # never sees the flag from one save and the name from another.
+        self.report_credit_choice: tuple[bool, str] = (False, "")
+        # Held by a report send from its credit check through its POST, and by
+        # a credit save while it replaces the choice: once a save returns, no
+        # later POST carries the old choice (CWE-367).
+        self._report_send_lock = threading.Lock()
+        # Serializes credit saves, which run off the Qt thread.
+        self._credit_save_lock = threading.Lock()
+        self._credit_db_lock = threading.Lock()  # short: only the settings row write
+        self._credit_save_thread = None
+        self._credit_save_seq = 0  # last credit save the user asked for
+        self._credit_applied_seq = 0  # last credit save that finished
+        self._credit_saved_seq = 0  # last credit save that reached the database
+        self._credit_committed_seq = 0  # last worker save whose database commit finished
+        self._credit_pending_choice = (False, "")  # what that last Save asked for
+        # Guards the save sequence together with the opt-out marker, so an
+        # older save can't remove a marker a newer opt-out just wrote.
+        self._credit_marker_lock = threading.Lock()
+        # True from an opt-out Save until a later opt-in is saved: live reports
+        # stay uncredited even if that opt-out's own save was skipped or failed.
+        self._credit_opt_out_held = False
         self._reporting_pref_was_unset = False
 
         # -----------------------
@@ -3099,7 +3662,9 @@ class RBCCommunityMap(QMainWindow):
         self._init_ui_components()
         self._finalize_setup()
 
-        # Kick off background map update AFTER UI is shown
+        # Clear anything that moved while the app was closed and arm the timer
+        # for the next move, then fetch fresh locations in the background.
+        self.expire_moved_locations_now()
         self._start_startup_update()
 
     # -----------------------
@@ -3230,7 +3795,7 @@ class RBCCommunityMap(QMainWindow):
         """
         self.load_location_reporting_setting()
         self.client_id = self._get_or_create_client_id()
-        self.report_credit = self._load_report_credit()
+        self.report_credit_choice = self._load_report_credit()
 
     @splash_message(lambda self: self.splash, "Building interface")
     def _init_ui_components(self) -> None:
@@ -3264,6 +3829,7 @@ class RBCCommunityMap(QMainWindow):
         Start the background startup data update worker.
         """
         try:
+            self._close_after_startup_update = False
             self.startup_worker = StartupUpdateWorker(self)
             self.startup_thread = QThread(self)
 
@@ -3273,6 +3839,7 @@ class RBCCommunityMap(QMainWindow):
 
             self.startup_worker.finished.connect(self.startup_thread.quit)
             self.startup_worker.finished.connect(self.startup_worker.deleteLater)
+            self.startup_thread.finished.connect(self._on_startup_thread_finished)
             self.startup_thread.finished.connect(self.startup_thread.deleteLater)
 
             self.startup_thread.start()
@@ -3280,6 +3847,26 @@ class RBCCommunityMap(QMainWindow):
 
         except Exception as e:
             logging.error(f"Failed to start startup update worker: {e}")
+
+    def closeEvent(self, event) -> None:
+        # The last window must stay open until its worker has finished. Leaving
+        # the Qt event loop sooner can destroy a running child QThread.
+        thread = getattr(self, "startup_thread", None)
+        if thread is not None and thread.isRunning():
+            event.ignore()
+            if not self._close_after_startup_update:
+                self._close_after_startup_update = True
+                thread.requestInterruption()
+                self._set_status("Closing after the startup update stops…")
+            return
+        super().closeEvent(event)
+
+    @pyqtSlot()
+    def _on_startup_thread_finished(self) -> None:
+        self.startup_thread = None
+        self.startup_worker = None
+        if self._close_after_startup_update:
+            self.close()
 
     def resizeEvent(self, event) -> None:
         """Keep the navigation panel usable as the window is resized."""
@@ -3310,15 +3897,104 @@ class RBCCommunityMap(QMainWindow):
         if hasattr(self, "_navigation_resize_timer"):
             self._navigation_resize_timer.start(75)
 
+    def expire_moved_locations_now(self) -> None:
+        """Clear locations past their move time, then time the next expiry."""
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                # Take the write lock before reading the clock: if a sync holds
+                # the database across a move time, the check must use the time
+                # after the wait, not before it.
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                now = utc_now_text()
+                cleared = expire_moved_locations(conn, now)
+                conn.commit()
+                upcoming = next_move_time(conn, now)
+        except sqlite3.Error as e:
+            # e.g. the database stayed locked. The clear may already have been
+            # committed, so the map reload is owed too; try again shortly
+            # rather than leaving the single-shot timer unarmed.
+            logging.warning(f"Move-time expiry skipped; retrying shortly: {e}")
+            self._move_expiry_refresh_owed = True
+            self._schedule_move_expiry(None, retry=True)
+            return
+        if cleared:
+            logging.info("Shops/guilds moved; cleared their old locations")
+        # Reload the map after a clear, or if an earlier reload failed, so the
+        # in-memory map (used by Power Reference) never keeps cleared spots.
+        # The reload stays owed until one actually succeeds.
+        if cleared or getattr(self, "_move_expiry_refresh_owed", False):
+            if not self._reload_owed_map():
+                logging.warning("Map still shows cleared locations; retrying the reload shortly")
+        self._schedule_move_expiry(upcoming, retry=getattr(self, "_move_expiry_refresh_owed", False))
+
+    def _reload_owed_map(self) -> bool:
+        """Reload the in-memory map; settle the owed reload only if it is current.
+
+        A sync on the startup worker may commit while this reads. It bumps
+        ``_map_data_generation`` before and after its commit, so a reload that
+        overlapped it (and may hold the old rows) leaves the reload owed for the
+        next pass. Returns whether the reload itself succeeded.
+        """
+        generation = getattr(self, "_map_data_generation", 0)
+        try:
+            reloaded = self.refresh_map_data_from_db() is not False
+        except Exception as e:
+            logging.warning(f"Map reload failed: {e}")
+            reloaded = False
+        # Compare and settle in one step, so a sync that commits and re-marks the
+        # reload in between can't have its newer debt erased.
+        with MAP_DATA_LOCK:
+            self._move_expiry_refresh_owed = not (
+                reloaded and getattr(self, "_map_data_generation", 0) == generation
+            )
+        return reloaded
+
+    def _schedule_move_expiry(self, upcoming: str | None, retry: bool = False) -> None:
+        """Fire expire_moved_locations_now just after the next move time.
+
+        ``retry`` re-checks after MOVE_EXPIRY_RECHECK_MS even without a known
+        move time, after a database error or a failed map reload.
+        """
+        timer = getattr(self, "_move_expiry_timer", None)
+        if timer is None:
+            timer = self._move_expiry_timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self.expire_moved_locations_now)
+        timer.stop()
+        delay_ms = None
+        if upcoming:
+            try:
+                move_at = datetime.strptime(upcoming, MOVE_TIME_FORMAT).replace(tzinfo=timezone.utc)
+                delay_ms = int((move_at - datetime.now(timezone.utc)).total_seconds() * 1000) + 1000
+            except ValueError:
+                logging.warning("Unreadable move time %r; expiry timer not set", upcoming)
+        if delay_ms is None and not retry:
+            return
+        # Qt timers count awake time only (a sleeping laptop pauses them), so
+        # re-check the wall clock at least every minute rather than waiting the
+        # whole interval; each check re-arms the timer. A retry waits at most a
+        # minute, or less if a move is due sooner.
+        wait = MOVE_EXPIRY_RECHECK_MS if delay_ms is None else min(delay_ms, MOVE_EXPIRY_RECHECK_MS)
+        timer.start(max(1000, wait))
+
     def _on_startup_update_finished(self, ok: bool, msg: str):
+        if getattr(self, "_close_after_startup_update", False):
+            return
         # Refresh any UI that depends on DB state (no heavy work here)
         try:
             if hasattr(self, "refresh_all_dropdowns"):
                 self.refresh_all_dropdowns()
+        except Exception as e:
+            # A dropdown failure must not skip the map reload or the expiry re-arm.
+            logging.warning(f"Post-startup dropdown refresh error: {e}")
+        try:
             # Reload building/coordinate mappings so freshly written locations and
             # crowdsourced buildings appear without a restart (runs on UI thread).
             if ok:
-                self.refresh_map_data_from_db()
+                self._reload_owed_map()  # stays owed (and is retried) unless current
+            # The sync may carry a new move time; re-arm the expiry timer.
+            self.expire_moved_locations_now()
         except Exception as e:
             logging.warning(f"Post-startup refresh error: {e}")
         self._set_status(("✅ " if ok else "❌ ") + msg)
@@ -3339,8 +4015,7 @@ class RBCCommunityMap(QMainWindow):
                 cursor.execute("SELECT setting_value FROM settings WHERE setting_name = 'css_profile'")
                 result = cursor.fetchone()
                 profile = result[0] if result else "Default"
-                cursor.execute("SELECT element, value FROM custom_css WHERE profile_name = ?", (profile,))
-                return "\n".join(f"{elem} {{ {val} }}" for elem, val in cursor.fetchall())
+                return resolve_css_profile(conn, profile)
         except sqlite3.Error as e:
             logging.error(f"Failed to load CSS: {e}")
             return ""
@@ -3618,13 +4293,18 @@ class RBCCommunityMap(QMainWindow):
                 found = match.group(1).strip()
         return found
 
-    def apply_minimap_colors_from_css(self) -> None:
+    def apply_minimap_colors_from_css(self, textures: bool = True) -> None:
         """Set the minimap's building/map colors from the active CSS.
 
         For each mapped element (see CSS_MINIMAP_SELECTORS) the color is taken
         from the currently active custom CSS if it declares one, otherwise from
         the RBC default palette (DEFAULT_MINIMAP_COLORS). Elements with no
         game-CSS equivalent (guild, alley, ...) keep their theme value.
+
+        ``textures=False`` recomputes colors only and keeps the already-loaded
+        texture pixmaps, so callers that refresh map data (rather than change
+        the theme) do not re-download remote background images on the UI
+        thread.
         """
         try:
             css = self.load_current_css() or ""
@@ -3639,7 +4319,12 @@ class RBCCommunityMap(QMainWindow):
         self.minimap_background_color = PySide6.QtGui.QColor(background or "#000000")
         self.minimap_text_colors = {}
         self.minimap_border_colors = {}
-        self.minimap_texture_pixmaps = {}
+        if textures:
+            self.minimap_texture_pixmaps = {}
+            self.minimap_texture_urls = {}
+        else:
+            self.minimap_texture_pixmaps = getattr(self, "minimap_texture_pixmaps", {})
+            self.minimap_texture_urls = getattr(self, "minimap_texture_urls", {})
         try:
             with sqlite3.connect(DB_PATH) as conn:
                 row = conn.execute(
@@ -3666,14 +4351,7 @@ class RBCCommunityMap(QMainWindow):
                 self.minimap_text_colors[key] = PySide6.QtGui.QColor(text or "white")
                 self.minimap_border_colors[key] = PySide6.QtGui.QColor(border or "white")
                 image_url = self._css_background_image(css, selector)
-                if image_url:
-                    try:
-                        response = requests.get(image_url, timeout=5)
-                        pixmap = PySide6.QtGui.QPixmap()
-                        if response.ok and pixmap.loadFromData(response.content):
-                            self.minimap_texture_pixmaps[key] = pixmap
-                    except (requests.RequestException, OSError) as exc:
-                        logging.debug("Minimap texture unavailable for %s: %s", key, exc)
+                self._update_minimap_texture(key, image_url, textures)
         self.minimap_route_colors = {
             "tavern": PySide6.QtGui.QColor(self.color_mappings["tavern"]),
             "bank": PySide6.QtGui.QColor(self.color_mappings["bank"]),
@@ -3692,6 +4370,94 @@ class RBCCommunityMap(QMainWindow):
             self.tavern_label.setStyleSheet(f"background-color:{self.minimap_route_colors['tavern'].name()}; color:white; font-weight:bold; padding:5px; border:2px solid black; font-size:12px;")
             self.destination_label.setStyleSheet(f"background-color:{direct}; color:white; font-weight:bold; padding:5px; border:2px solid black; font-size:12px;")
             self.transit_destination_label.setStyleSheet(f"background-color:{transit_route}; color:white; font-weight:bold; padding:5px; border:2px solid black; font-size:12px;")
+
+    @staticmethod
+    def _download_minimap_texture(image_url: str) -> bytes | None:
+        """Fetch a CSS background image for the minimap, or None.
+
+        The URL comes from a theme, which may be a loaded .css file, so only
+        https images are fetched and the body is capped at
+        MINIMAP_TEXTURE_MAX_BYTES; the read runs on the UI thread (CWE-400).
+        Log lines leave the URL out: a theme URL may carry a token.
+        """
+        try:
+            scheme = urlparse(image_url).scheme.lower()
+        except ValueError:
+            # e.g. "https://[bad/x.png"; skip the texture, keep applying the theme.
+            logging.debug("Minimap texture skipped: malformed URL")
+            return None
+        if scheme != "https":
+            logging.debug("Minimap texture skipped: not https")
+            return None
+
+        def refuse_redirect(response, *_args, **_kwargs):
+            # Response hooks run before requests handles a redirect, which
+            # would read the whole redirect body, even with allow_redirects
+            # off, before the cap below applies. A redirect could also drop
+            # to http.
+            if response.is_redirect:
+                response.close()
+                raise requests.RequestException("redirect refused")
+            return response
+
+        try:
+            with requests.get(
+                image_url,
+                timeout=5,
+                stream=True,
+                allow_redirects=False,
+                hooks={"response": refuse_redirect},
+            ) as response:
+                if not response.ok or response.is_redirect:
+                    return None
+                content_type = response.headers.get("Content-Type", "")
+                if content_type and not content_type.lower().startswith("image/"):
+                    logging.debug("Minimap texture skipped: not an image")
+                    return None
+                declared = response.headers.get("Content-Length", "")
+                # A digit string can still fail int() (e.g. too many digits);
+                # then fall back to the streamed-byte cap below.
+                try:
+                    declared_bytes = int(declared) if declared.isascii() and declared.isdigit() else None
+                except ValueError:
+                    declared_bytes = None
+                if declared_bytes is not None and declared_bytes > MINIMAP_TEXTURE_MAX_BYTES:
+                    logging.debug("Minimap texture skipped: too large")
+                    return None
+                chunks, total = [], 0
+                for chunk in response.iter_content(chunk_size=65536):
+                    total += len(chunk)
+                    if total > MINIMAP_TEXTURE_MAX_BYTES:
+                        logging.debug("Minimap texture skipped: too large")
+                        return None
+                    chunks.append(chunk)
+                return b"".join(chunks)
+        except (requests.RequestException, OSError) as exc:
+            # The exception text can include the URL; log only its type.
+            logging.debug("Minimap texture unavailable: %s", type(exc).__name__)
+            return None
+
+    def _update_minimap_texture(self, key: str, image_url: str | None, textures: bool) -> None:
+        """Keep the minimap texture cache in step with the active CSS.
+
+        ``textures=True`` (a theme change) downloads the image. ``textures=False``
+        (a map-data refresh) reuses the cached pixmap while its URL is unchanged
+        and drops it when the theme changed without a reload, so stale art is
+        never paired with new colors and the UI thread never blocks on downloads.
+        """
+        if textures:
+            self.minimap_texture_urls[key] = image_url
+            if not image_url:
+                return
+            content = self._download_minimap_texture(image_url)
+            if content is not None:
+                pixmap = PySide6.QtGui.QPixmap()
+                if pixmap.loadFromData(content):
+                    self.minimap_texture_pixmaps[key] = pixmap
+            return
+        if image_url != self.minimap_texture_urls.get(key):
+            self.minimap_texture_pixmaps.pop(key, None)
+            self.minimap_texture_urls[key] = image_url
 
     @staticmethod
     def _complementary_color(color: PySide6.QtGui.QColor) -> PySide6.QtGui.QColor:
@@ -4067,6 +4833,9 @@ class RBCCommunityMap(QMainWindow):
 
         # Initialize the QWebEngineView before setting up the browser controls
         self.website_frame = QWebEngineView(self.web_profile)
+        # Track navigation types so pages shown again with Back/Forward are not
+        # learned from (see process_html).
+        self.website_frame.setPage(NavigationTrackingPage(self.web_profile, self.website_frame))
 
         # Disable GPU-related features
         self.website_frame.settings().setAttribute(QWebEngineSettings.WebAttribute.WebGLEnabled, False)
@@ -4283,11 +5052,12 @@ class RBCCommunityMap(QMainWindow):
         self.combo_columns.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.combo_columns.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.combo_columns.addItem("Select Column")  # Placeholder
-        self.combo_columns.addItems(list(columns.keys()))
+        column_names = visible_street_names(columns)
+        self.combo_columns.addItems(column_names)
         self.combo_columns.setCurrentIndex(0)
         self.combo_columns.model().item(0).setEnabled(False)  # Disable placeholder
 
-        column_completer = QCompleter(list(columns.keys()))
+        column_completer = QCompleter(column_names)
         column_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self.combo_columns.setCompleter(column_completer)
 
@@ -4301,11 +5071,12 @@ class RBCCommunityMap(QMainWindow):
         self.combo_rows.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.combo_rows.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.combo_rows.addItem("Select Row")
-        self.combo_rows.addItems(list(rows.keys()))
+        row_names = visible_street_names(rows)
+        self.combo_rows.addItems(row_names)
         self.combo_rows.setCurrentIndex(0)
         self.combo_rows.model().item(0).setEnabled(False)
 
-        row_completer = QCompleter(list(rows.keys()))
+        row_completer = QCompleter(row_names)
         row_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self.combo_rows.setCompleter(row_completer)
 
@@ -4503,7 +5274,7 @@ class RBCCommunityMap(QMainWindow):
             'Contribute Discovered Locations', self, checkable=True
         )
         self.reporting_action.setChecked(bool(self.location_reporting_enabled))
-        self.reporting_action.toggled.connect(self.toggle_location_reporting)
+        self.reporting_action.toggled.connect(self.on_reporting_action_toggled)
         settings_menu.addAction(self.reporting_action)
 
         zoom_in_action = PySide6.QtGui.QAction('Zoom In', self)
@@ -5181,12 +5952,16 @@ class RBCCommunityMap(QMainWindow):
                 self.selected_character = character
                 self.character_list.setCurrentRow(self.character_list.count() - 1)
                 self.save_last_active_character(character_id)
+                self.pending_character_id_for_map = character_id
                 self._queue_password_login(name)
+                self.destination = None
 
                 logging.debug(f"New character '{name}' added and selected. Logging out current user...")
 
                 # 🚪 Force logout and prepare for JS login
                 self.website_frame.setUrl(QUrl('https://quiz.ravenblack.net/blood.pl?action=logout'))
+                # Redraw after starting logout so a redraw failure cannot strand the old session.
+                self.update_minimap()
 
                 # The load-finished handler retries until the login form is ready.
 
@@ -5300,10 +6075,17 @@ class RBCCommunityMap(QMainWindow):
             logging.error("Selected character has no ID associated with it.")
             return
 
-        # Delete from database first
+        # Delete dependents first so no orphaned rows survive even on schemas
+        # where the foreign-key pragma is off (the declared ON DELETE CASCADE
+        # only applies when it is enabled).
         try:
             with sqlite3.connect(DB_PATH) as conn:
                 cursor = conn.cursor()
+                existing = {r[0] for r in cursor.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'")}
+                for table in ("coins", "destinations", "recent_destinations", "last_active_character"):
+                    if table in existing:
+                        cursor.execute(f"DELETE FROM {table} WHERE character_id = ?", (char_id,))
                 cursor.execute("DELETE FROM characters WHERE id = ?", (char_id,))
                 conn.commit()
                 logging.debug(f"Character ID {char_id} deleted from database.")
@@ -5399,13 +6181,32 @@ class RBCCommunityMap(QMainWindow):
             self.selected_character = None
             logging.warning("No characters available to set as default.")
 
+    def set_map_destination(self, character_id: int, coords: tuple[int, int]) -> None:
+        """Save a destination and refresh the route shown on the main map."""
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO destinations (character_id, col, row, timestamp)
+                VALUES (?, ?, ?, datetime('now'))
+                """,
+                (character_id, *coords),
+            )
+
+        self.selected_route_label = None
+        self.manual_route_selection = False
+        self.save_to_recent_destinations(character_id, *coords)
+        # Show the committed coordinates; a failed reread must not leave the old route.
+        self.destination = tuple(coords)
+        self.update_minimap()
+        logging.info("Set destination for character %s to %s", character_id, coords)
+
     def load_last_destination_for_character(self, character_id: int) -> None:
         """Load the last destination from the destinations table."""
         try:
             with sqlite3.connect(DB_PATH) as conn:
                 cursor = conn.cursor()
                 cursor.execute(
-                    "SELECT col, row FROM destinations WHERE character_id = ? ORDER BY timestamp DESC LIMIT 1",
+                    "SELECT col, row FROM destinations WHERE character_id = ? ORDER BY id DESC LIMIT 1",
                     (character_id,)
                 )
                 result = cursor.fetchone()
@@ -5438,25 +6239,21 @@ class RBCCommunityMap(QMainWindow):
         if css is None:
             try:
                 with sqlite3.connect(DB_PATH) as conn:
-                    cursor = conn.cursor()
-                    cursor.execute("SELECT element, value FROM custom_css WHERE profile_name = ?",
-                                   (self.current_css_profile,))
-                    css_rules = cursor.fetchall()
+                    css = resolve_css_profile(conn, self.current_css_profile)
             except sqlite3.Error as e:
                 logging.error(f"Failed to load CSS rules for profile '{self.current_css_profile}': {e}")
                 return
 
-            if not css_rules:
+            if not css:
                 logging.warning(f"No CSS rules found for profile '{self.current_css_profile}'")
                 return
 
-            css = "\n".join(f"{element} {{{value}}}" for element, value in css_rules)
-
-        # Inject the CSS into the web page
+        # Inject the CSS as a JSON string literal: backticks, ${...} and
+        # backslashes in a theme must not break or execute as page script.
         script = f"""
             var style = document.createElement('style');
             style.type = 'text/css';
-            style.innerHTML = `{css}`;
+            style.textContent = {json.dumps(css)};
             document.head.appendChild(style);
         """
         self.website_frame.page().runJavaScript(script)
@@ -5469,7 +6266,9 @@ class RBCCommunityMap(QMainWindow):
             return
 
         logging.info("Webpage loaded successfully.")
-        self.website_frame.page().toHtml(self.process_html)
+        navigation = getattr(self.website_frame.page(), "last_main_frame_navigation", None)
+        learn = not is_history_navigation(navigation)
+        self.website_frame.page().toHtml(lambda html: self.process_html(html, learn=learn))
         css = self.load_current_css()
         self.apply_custom_css(css)
 
@@ -5493,7 +6292,7 @@ class RBCCommunityMap(QMainWindow):
             self.update_minimap()
             self.pending_character_id_for_map = None
 
-    def process_html(self, html):
+    def process_html(self, html, learn: bool = True):
         """
         Process the HTML content of the webview to extract coordinates and coin information.
         """
@@ -5511,16 +6310,37 @@ class RBCCommunityMap(QMainWindow):
                 # Update compass display and route overlay state
                 self.refresh_compass_state()
 
-            # Update coin info
-            self.extract_coins_from_html(html)
+            # Update coin info. A coin-parsing failure must not skip the
+            # location learners below.
+            # Only fresh pages update coins. A Back/Forward page is old (even a
+            # balance shown on it is out of date), and a zoom re-read is the
+            # current page, already counted when it loaded.
+            if learn:
+                try:
+                    self.extract_coins_from_html(html)
+                except Exception as e:
+                    logging.warning(f"Coin update skipped: {e}")
             logging.debug("HTML processed successfully for coordinates and coin count.")
 
-            # --- NEW: passive building learner (non-blocking) ---
-            try:
-                self.learn_buildings_from_html(html)
-            except Exception as e:
-                # Never break the page flow if learning fails
-                logging.warning(f"Auto-learn skipped due to error: {e}")
+            # Passive location learners (non-blocking). Pages shown again with
+            # Back/Forward, and map-only re-reads such as zoom, are not learned
+            # from, so they cannot restore a location that has moved since.
+            if not learn:
+                logging.debug("Location learning skipped (history page or map-only re-read)")
+            else:
+                try:
+                    self.learn_buildings_from_html(html)
+                except Exception as e:
+                    # Never break the page flow if learning fails
+                    logging.warning(f"Auto-learn skipped due to error: {e}")
+                try:
+                    self.learn_locations_from_barman_tips(html)
+                except Exception as e:
+                    logging.warning(f"Barman tip learning skipped due to error: {e}")
+                try:
+                    self.learn_guild_from_arrival(html)
+                except Exception as e:
+                    logging.warning(f"Guild arrival learning skipped due to error: {e}")
 
         except Exception as e:
             logging.error(f"Unexpected error in process_html: {e}")
@@ -5528,18 +6348,16 @@ class RBCCommunityMap(QMainWindow):
     def refresh_compass_state(self):
         if not self.destination:
             self.ap_direction_label.setText("Compass: None")
+            self.selected_route_label = None
+            self.selected_route_description = None
+            self.selected_route_path = None
+            self.manual_route_selection = False
+            if hasattr(self, "compass_overlay") and self.compass_overlay.isVisible():
+                self.compass_overlay.close()
             return
 
         direct_route, transit_route = self.get_compass_routes()
-
-        # Determine selected route (manual or shortest)
-        if self.selected_route_label == "Direct Route":
-            selected = direct_route
-        elif self.selected_route_label == "Transit Route":
-            selected = transit_route
-        else:
-            selected = direct_route if direct_route[0] <= transit_route[0] else transit_route
-            self.selected_route_label = "Direct Route" if selected == direct_route else "Transit Route"
+        selected = self._select_compass_route(direct_route, transit_route)
 
         self.selected_route_path = selected[2]
         self.selected_route_description = selected[1]
@@ -5549,8 +6367,18 @@ class RBCCommunityMap(QMainWindow):
         if hasattr(self, "compass_overlay") and self.compass_overlay.isVisible():
             self.compass_overlay.refresh(direct_route, transit_route)
 
-        # ✅ Force minimap redraw with selected route
-        self.update_minimap()
+
+    def _select_compass_route(self, direct_route, transit_route):
+        """Choose a route while distinguishing manual and automatic choices."""
+        if self.manual_route_selection:
+            if self.selected_route_label == "Direct Route":
+                return direct_route
+            if self.selected_route_label == "Transit Route":
+                return transit_route
+
+        selected = direct_route if direct_route[0] <= transit_route[0] else transit_route
+        self.selected_route_label = "Direct Route" if selected == direct_route else "Transit Route"
+        return selected
 
     def extract_coordinates_from_html(self, html):
 
@@ -5737,7 +6565,11 @@ class RBCCommunityMap(QMainWindow):
         withdrawals, transit handling, and coins gained from hunting or stealing.
 
         Args:
-            html (str): The HTML content as a string.
+            html (str): The HTML content of a freshly loaded page (process_html
+                skips Back/Forward pages and zoom re-reads).
+
+        A pocket balance shown on the page is authoritative: when one is
+        present, event amounts on the same page are not applied on top of it.
 
         This method searches for bank balance, deposits, withdrawals, hunting, robbing, receiving,
         and transit coin actions in the HTML content, updating both bank and pocket coins in the
@@ -5754,29 +6586,27 @@ class RBCCommunityMap(QMainWindow):
                 logging.info(f"Bank coins found: {bank_coins}")
                 updates.append(("UPDATE coins SET bank = ? WHERE character_id = ?", (bank_coins, character_id)))
 
-            accounting_match = re.search(r"(\d+) coins in bank", html)
-            if bank_match:
-                bank_coins = int(bank_match.group(1))
-                logging.info(f"Bank coins found: {bank_coins}")
-                updates.append(("UPDATE coins SET bank = ? WHERE character_id = ?", (bank_coins, character_id)))
-
             pocket_match = re.search(r"You have (\d+) coins", html) or re.search(r"Money: (\d+) coins", html)
             if pocket_match:
                 pocket_coins = int(pocket_match.group(1))
                 logging.info(f"Pocket coins found: {pocket_coins}")
                 updates.append(("UPDATE coins SET pocket = ? WHERE character_id = ?", (pocket_coins, character_id)))
 
+            # Pocket changes from events on this page; applied at the end only if
+            # the page shows no pocket balance of its own.
+            pocket_events = []
+
             deposit_match = re.search(r"You deposit (\d+) coins.", html)
             if deposit_match:
                 deposit_coins = int(deposit_match.group(1))
                 logging.info(f"Deposit found: {deposit_coins} coins")
-                updates.append(("UPDATE coins SET pocket = pocket - ? WHERE character_id = ?", (deposit_coins, character_id)))
+                pocket_events.append(("UPDATE coins SET pocket = pocket - ? WHERE character_id = ?", (deposit_coins, character_id)))
 
             withdraw_match = re.search(r"You withdraw (\d+) coins.", html)
             if withdraw_match:
                 withdraw_coins = int(withdraw_match.group(1))
                 logging.info(f"Withdrawal found: {withdraw_coins} coins")
-                updates.append(("UPDATE coins SET pocket = pocket + ? WHERE character_id = ?", (withdraw_coins, character_id)))
+                pocket_events.append(("UPDATE coins SET pocket = pocket + ? WHERE character_id = ?", (withdraw_coins, character_id)))
 
             transit_match = re.search(r"It costs 5 coins to ride. You have (\d+).", html)
             if transit_match:
@@ -5795,18 +6625,24 @@ class RBCCommunityMap(QMainWindow):
                 'getting_robbed': r'(\w+) stole (\d+) coins from you'
             }
 
+            # In "<name> gave you N coins" and "<name> stole N coins from you"
+            # the first group is the vampire's name; the amount is group 2.
+            amount_group = {'given_coins': 2, 'getting_robbed': 2}
+            # Every event line counts: an idle player can be robbed (or given
+            # coins) several times before the next page, which lists each one.
             for action, pattern in actions.items():
-                match = re.search(pattern, html)
-                if match:
-                    coin_count = int(match.group(1 if action != 'given_coins' else 2))
+                for match in re.finditer(pattern, html):
+                    coin_count = int(match.group(amount_group.get(action, 1)))
                     if action == 'getting_robbed':
                         vamp_name = match.group(1)
-                        updates.append(("UPDATE coins SET pocket = pocket - ? WHERE character_id = ?", (coin_count, character_id)))
+                        pocket_events.append(("UPDATE coins SET pocket = pocket - ? WHERE character_id = ?", (coin_count, character_id)))
                         logging.info(f"Lost {coin_count} coins to {vamp_name}.")
                     else:
-                        updates.append(("UPDATE coins SET pocket = pocket + ? WHERE character_id = ?", (coin_count, character_id)))
+                        pocket_events.append(("UPDATE coins SET pocket = pocket + ? WHERE character_id = ?", (coin_count, character_id)))
                         logging.info(f"Gained {coin_count} coins from {action}.")
-                    break
+
+            if not (pocket_match or transit_match):
+                updates.extend(pocket_events)  # a shown balance already includes them
 
             for query, params in updates:
                 cursor.execute(query, params)
@@ -5849,8 +6685,8 @@ class RBCCommunityMap(QMainWindow):
             return
 
         # game coordinate -> street name (inverse of the columns/rows tables)
-        inv_cols = {v: k for k, v in (self.columns or {}).items()}
-        inv_rows = {v: k for k, v in (self.rows or {}).items()}
+        inv_cols = canonical_street_names_by_coordinate(self.columns or {})
+        inv_rows = canonical_street_names_by_coordinate(self.rows or {})
         if not inv_cols or not inv_rows:
             return
 
@@ -5883,19 +6719,31 @@ class RBCCommunityMap(QMainWindow):
             return
 
         pending_reports = []
+        queued_sigs = set()
+        map_data_changed = False
         try:
-            with sqlite3.connect(DB_PATH) as conn:
-                cur = conn.cursor()
-                for it in items:
-                    # Idempotent local add/update (re-adds a manually deleted row).
-                    self._upsert_building(cur, it["cls"], it["name"], it["col"], it["row"])
-                    # Report each building once per session so the shared files
-                    # gain anything they lack; the server dedups by location.
-                    sig = (it["cls"], it["name"], f"{it['col']}|{it['row']}")
-                    if sig not in self._seen_buildings:
-                        self._seen_buildings.add(sig)
-                        pending_reports.append(it)
-                conn.commit()
+            # Runs on every page load: close the connection explicitly instead
+            # of leaving it to garbage collection (``with conn`` only commits).
+            conn = sqlite3.connect(DB_PATH)
+            try:
+                with conn:
+                    cur = conn.cursor()
+                    for it in items:
+                        # Idempotent local add/update (re-adds a manually deleted row).
+                        if self._upsert_building(cur, it["cls"], it["name"], it["col"], it["row"]):
+                            map_data_changed = True
+                        # Report each building once per session so the shared files
+                        # gain anything they lack; the server dedups by location.
+                        # Signatures are marked only after the commit below
+                        # succeeds, so a rolled-back write is reported on the
+                        # next sighting instead of being suppressed for the
+                        # rest of the session.
+                        sig = (it["cls"], it["name"], f"{it['col']}|{it['row']}")
+                        if sig not in self._seen_buildings and sig not in queued_sigs:
+                            queued_sigs.add(sig)
+                            pending_reports.append(it)
+            finally:
+                conn.close()
             logging.debug(f"Auto-learned {len(items)} building(s) from page.")
         except Exception as e:
             logging.warning(f"Auto-learn DB step failed: {e}")
@@ -5903,7 +6751,19 @@ class RBCCommunityMap(QMainWindow):
 
         # Only share once the local write succeeded; batched + off-thread.
         if pending_reports:
+            self._mark_reported(pending_reports)
             self._flush_reports(pending_reports)
+
+        # The learner runs after the page parser has already loaded the current
+        # map dictionaries. Reload them now so a newly visited location appears
+        # on the minimap during this session, without requiring Update Data or a
+        # restart. Reporting is deliberately flushed first so a map-refresh
+        # failure cannot suppress a valid discovery report.
+        if map_data_changed:
+            try:
+                self.refresh_map_data_from_db()
+            except Exception as e:
+                logging.warning(f"Auto-learn map refresh skipped: {e}")
 
     def _building_game_coord(self, el) -> tuple[int | None, int | None]:
         """Return the RBC game (x, y) of the cell a building span sits in.
@@ -5942,7 +6802,12 @@ class RBCCommunityMap(QMainWindow):
         override = self._BUILDING_NAME_OVERRIDES.get(cls)
         if override:
             return override
-        raw = el.get_text(" ", strip=True) or (el.get("title") or "")
+        # Keep the page's own spacing: joining text pieces with a space turned
+        # a name split around an apostrophe into "D 'dary Manor" (AUD-059).
+        # Line breaks still separate words.
+        for br in el.find_all("br"):
+            br.replace_with(" ")
+        raw = re.sub(r"\s+", " ", el.get_text("")).strip() or (el.get("title") or "")
         if cls == "transit":
             raw = re.sub(r"\s+Station\s*$", "", raw, flags=re.IGNORECASE)
         return self.normalize_building_name(raw)
@@ -5996,6 +6861,9 @@ class RBCCommunityMap(QMainWindow):
         name_col = mapping["name_col"]
         if cls == "transit":
             name = re.sub(r"\s+Station\s*$", "", name, flags=re.IGNORECASE).strip()
+        name = real_location_name(cls, name)  # map/feed spellings resolve to the real name
+        col = canonical_street_label(col)
+        row = canonical_street_label(row)
 
         if table in ("banks", "taverns", "transits", "placesofinterest", "userbuildings"):
             if cls == "transit":
@@ -6003,27 +6871,60 @@ class RBCCommunityMap(QMainWindow):
                 # observations may have stored both "Calliope" and
                 # "Calliope Station"; retain one canonical row when a new
                 # observation arrives at that cell.
+                col_aliases = street_aliases(col)
+                row_aliases = street_aliases(row)
+                col_marks = ", ".join("?" for _ in col_aliases)
+                row_marks = ", ".join("?" for _ in row_aliases)
                 cur.execute(
-                    f"SELECT ID, {name_col} FROM {table} WHERE `Column`=? AND Row=? ORDER BY ID",
-                    (col, row),
+                    f"SELECT ID, {name_col}, `Column`, Row FROM {table} "
+                    f"WHERE `Column` IN ({col_marks}) AND Row IN ({row_marks}) ORDER BY ID",
+                    [*col_aliases, *row_aliases],
                 )
                 existing = cur.fetchall()
                 if existing:
                     matching = next((entry for entry in existing if entry[1] == name), None)
                     keep_id = matching[0] if matching else existing[0][0]
-                    if not matching or len(existing) > 1:
+                    if (
+                        not matching
+                        or len(existing) > 1
+                        or matching[2] != col
+                        or matching[3] != row
+                    ):
                         cur.execute(
-                            f"UPDATE {table} SET {name_col}=? WHERE ID=?",
-                            (name, keep_id),
+                            f"UPDATE {table} SET {name_col}=?, `Column`=?, Row=? WHERE ID=?",
+                            (name, col, row, keep_id),
                         )
-                        cur.execute(
-                            f"DELETE FROM {table} WHERE `Column`=? AND Row=? AND ID<>?",
-                            (col, row, keep_id),
-                        )
+                        duplicate_ids = [entry[0] for entry in existing if entry[0] != keep_id]
+                        if duplicate_ids:
+                            placeholders = ", ".join("?" for _ in duplicate_ids)
+                            cur.execute(
+                                f"DELETE FROM {table} WHERE ID IN ({placeholders})",
+                                duplicate_ids,
+                            )
                         return "updated"
                     return None
-            cur.execute(f"SELECT 1 FROM {table} WHERE `Column`=? AND Row=? AND {name_col}=?", (col, row, name))
-            if cur.fetchone():
+            # The same building on this square under another spelling is this
+            # building (AUD-059): fixed buildings never get a second row.
+            col_aliases = street_aliases(col)
+            row_aliases = street_aliases(row)
+            cur.execute(
+                f"SELECT ID, {name_col}, `Column`, Row FROM {table} "
+                f"WHERE `Column` IN ({', '.join('?' for _ in col_aliases)}) "
+                f"AND Row IN ({', '.join('?' for _ in row_aliases)}) ORDER BY ID",
+                [*col_aliases, *row_aliases],
+            )
+            key = location_name_key(name)
+            matching = next((entry for entry in cur.fetchall() if location_name_key(entry[1]) == key), None)
+            if matching:
+                if matching[2] != col or matching[3] != row:
+                    cur.execute(
+                        f"UPDATE {table} SET `Column`=?, Row=? WHERE ID=?",
+                        (col, row, matching[0]),
+                    )
+                    return "updated"
+                if matching[1] != name and is_listed_real_name(cls, name):
+                    # Only a real name replaces a stored spelling; nothing moved.
+                    cur.execute(f"UPDATE {table} SET {name_col}=? WHERE ID=?", (name, matching[0]))
                 return None
             cur.execute(
                 f"INSERT INTO {table} (`Column`, Row, {name_col}) VALUES (?, ?, ?)",
@@ -6033,21 +6934,211 @@ class RBCCommunityMap(QMainWindow):
             return "inserted"
 
         if table in ("shops", "guilds"):
-            singular = table[:-1]
-            cur.execute(f"SELECT `Column`, Row FROM {table} WHERE Name=?", (name,))
-            row0 = cur.fetchone()
-            if row0 is None:
-                cur.execute(f"INSERT INTO {table} (Name, `Column`, Row) VALUES (?, ?, ?)", (name, col, row))
-                logging.debug(f"Inserted {singular}: {name} @ {col} & {row}")
-                return "inserted"
-            existing_col, existing_row = row0
-            if (existing_col, existing_row) != (col, row):
-                cur.execute(f"UPDATE {table} SET `Column`=?, Row=? WHERE Name=?", (col, row, name))
-                logging.debug(f"Updated {singular} coords: {name} -> {col} & {row}")
-                return "updated"
-            return None
+            return self._upsert_mover(cur, table, name, col, row)
 
         return None
+
+    @staticmethod
+    def _upsert_mover(cur: sqlite3.Cursor, table: str, name: str, col: str, row: str) -> str | None:
+        """Insert or move a shop/guild keyed by name; return "inserted", "updated" or None.
+
+        Every sighting stamps ``learned_at`` so the location survives a sync
+        taken before it and expires at the next move time (AUD-057).
+        """
+        singular = table[:-1]
+        name = real_location_name(table, name)  # e.g. a hidden guild's or a tip's spelling
+        seen_at = utc_now_text()
+        cur.execute(f"SELECT `Column`, Row FROM {table} WHERE Name=?", (name,))
+        row0 = cur.fetchone()
+        if row0 is None:
+            cur.execute(
+                f"INSERT INTO {table} (Name, `Column`, Row, learned_at) VALUES (?, ?, ?, ?)",
+                (name, col, row, seen_at),
+            )
+            logging.debug(f"Inserted {singular}: {name} @ {col} & {row}")
+            return "inserted"
+        existing_col, existing_row = row0
+        cur.execute(
+            f"UPDATE {table} SET `Column`=?, Row=?, learned_at=? WHERE Name=?",
+            (col, row, seen_at, name),
+        )
+        if (existing_col, existing_row) != (col, row):
+            logging.debug(f"Updated {singular} coords: {name} -> {col} & {row}")
+            return "updated"
+        return None
+
+    def _known_mover_names(self, cur: sqlite3.Cursor) -> dict[tuple[str, str], list[tuple[str, str]]]:
+        """Known shop/guild names grouped by (kind, quote-free folded name).
+
+        Each group lists ``(table, name)`` in ID order. Guild names are seeded at
+        startup (``GUILD_NAMES``), so guilds are recognised before the first
+        data sync. Spellings that differ only by quotes share a group (see
+        AUD-059).
+        """
+        groups: dict[tuple[str, str], list[tuple[str, str]]] = {}
+        for kind, table in BARMAN_TIP_TABLES:
+            cur.execute(f"SELECT Name FROM {table} ORDER BY ID")
+            for (name,) in cur.fetchall():
+                if not name or name.startswith("Peacekeepers Mission"):
+                    continue  # missions are fixed locations, never moved by a tip
+                group = groups.setdefault((kind, strip_quotes(name).casefold()), [])
+                if all(existing != name for _table, existing in group):
+                    group.append((table, name))
+        return groups
+
+    @staticmethod
+    def _pick_known_name(candidates: list[tuple[str, str]], seen_text: str) -> tuple[str, str]:
+        """Prefer the spelling (quotes included) that appears in the page text."""
+        folded = fold_quotes(seen_text).casefold()
+        return next(
+            (c for c in candidates if fold_quotes(c[1]).casefold() in folded),
+            candidates[0],
+        )
+
+    def _apply_learned_mover(
+            self, cur: sqlite3.Cursor, kind: str, table: str, name: str, col: str, row: str,
+    ) -> tuple[bool, dict | None]:
+        """Store a learned shop/guild location; return (map changed, report or None).
+
+        The newest sighting wins, as with page-learned buildings. Pages shown
+        again with Back/Forward and map-only re-reads never get here (see
+        ``process_html``), so they cannot restore an older location, while a
+        shop that really moves back to an earlier spot is still followed.
+
+        The returned report is not marked as sent: the caller marks it with
+        ``_mark_reported`` only after the database commit succeeds, so a failed
+        write is reported on the next sighting.
+        """
+        sig = (kind, name, f"{col}|{row}")
+        changed = bool(self._upsert_mover(cur, table, name, col, row))
+        if sig in self._seen_buildings:
+            return changed, None
+        return changed, {"cls": kind, "name": name, "col": col, "row": row}
+
+    def _mark_reported(self, reports: list[dict]) -> None:
+        """Record committed discoveries so this session reports each one once."""
+        for r in reports:
+            self._seen_buildings.add((r["cls"], r["name"], f"{r['col']}|{r['row']}"))
+
+    def _release_reports(self, reports: list[dict]) -> None:
+        """Let failed or gated-off sends be retried on the next sighting.
+
+        ``_seen_buildings`` doubles as the in-flight set: a signature stays
+        while its POST is on the wire and after a successful send, but is
+        dropped when nothing was delivered so a later sighting reports it
+        again instead of being suppressed for the rest of the session.
+        """
+        for r in reports:
+            self._seen_buildings.discard((r["cls"], r["name"], f"{r['col']}|{r['row']}"))
+
+    def learn_guild_from_arrival(self, html: str) -> None:
+        """Learn a guild's location when standing on it (AUD-072).
+
+        Guilds are not drawn as building spans, so the span learner never sees
+        them. Standing on one shows "You have come upon a hidden guild!" and the
+        guild's name in bold. The guild is in the player's own cell, which maps
+        to streets the same way as any building in that cell
+        (``character_x/y + 1``). Only known guild names count. The position is
+        read from this same page, never from an earlier one.
+        """
+        match = HIDDEN_GUILD_RE.search(html or "")
+        if not match:
+            return
+        try:
+            x, y = self.extract_coordinates_from_html(html)
+        except Exception as e:
+            logging.debug(f"Hidden guild position unreadable: {e}")
+            return
+        if x is None or y is None:
+            return
+        seen = fold_quotes(BeautifulSoup(match["name"], "html.parser").get_text(" "))
+        col = canonical_street_names_by_coordinate(self.columns or {}).get(x + 1)
+        row = canonical_street_names_by_coordinate(self.rows or {}).get(y + 1)
+        if not seen or not col or not row:
+            return
+        col, row = canonical_street_label(col), canonical_street_label(row)
+
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                cur = conn.cursor()
+                candidates = self._known_mover_names(cur).get(("guild", strip_quotes(seen).casefold()))
+                if not candidates:
+                    logging.debug("Hidden guild %r is not a known guild; not learned", seen)
+                    return
+                table, name = self._pick_known_name(candidates, seen)
+                map_data_changed, report = self._apply_learned_mover(cur, "guild", table, name, col, row)
+                conn.commit()
+        except sqlite3.Error as e:
+            logging.warning(f"Guild arrival learning skipped: {e}")
+            return
+
+        if report:
+            self._mark_reported([report])
+            self._flush_reports([report])
+        if map_data_changed:
+            try:
+                self.refresh_map_data_from_db()
+            except Exception as e:
+                logging.warning(f"Guild arrival map refresh skipped: {e}")
+
+    def learn_locations_from_barman_tips(self, html: str) -> None:
+        """Learn shop/guild locations from a tavern barman's tip (AUD-058).
+
+        The barman only ever names a shop or guild and the intersection it sits
+        beside, for example "The closest shop to here is Checkers Pawn Shop,
+        right by Vexation and 16th." or "Travellers Guild 1 is right next to
+        Anguish and 71st today." The building sits in the cell south-east of
+        that intersection, which is exactly how buildings are stored, so the
+        street pair maps straight onto the row's Column/Row.
+
+        Only known shop/guild names are matched (quotes ignored, case folded),
+        and both streets must be known, so a misread tip cannot invent a
+        building or a street. Updates reuse the page learner's once-per-session
+        reporting.
+        """
+        text = fold_quotes(BeautifulSoup(html, "html.parser").get_text(" "))
+        lowered = text.casefold()
+        if "right by" not in lowered and "right next to" not in lowered:
+            return
+        match_text = strip_quotes(text)
+        columns = {canonical_street_label(name) for name in (self.columns or {})}
+        rows = {canonical_street_label(name) for name in (self.rows or {})}
+        if not columns or not rows:
+            return
+
+        pending_reports = []
+        map_data_changed = False
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                cur = conn.cursor()
+                for (kind, _key), candidates in self._known_mover_names(cur).items():
+                    match = barman_tip_pattern(candidates[0][1]).search(match_text)
+                    if not match:
+                        continue
+                    col = canonical_street_label(match["col"].strip())
+                    row = canonical_street_label(match["row"].strip())
+                    if col not in columns or row not in rows:
+                        logging.debug("Barman tip for %s names unknown streets %r/%r", candidates[0][1], col, row)
+                        continue
+                    table, name = self._pick_known_name(candidates, text)
+                    changed, report = self._apply_learned_mover(cur, kind, table, name, col, row)
+                    map_data_changed = map_data_changed or changed
+                    if report:
+                        pending_reports.append(report)
+                    logging.info("Barman tip: %s %s at %s & %s", kind, name, col, row)
+                conn.commit()
+        except sqlite3.Error as e:
+            logging.warning(f"Barman tip learning skipped: {e}")
+            return
+
+        if pending_reports:
+            self._mark_reported(pending_reports)
+            self._flush_reports(pending_reports)
+        if map_data_changed:
+            try:
+                self.refresh_map_data_from_db()
+            except Exception as e:
+                logging.warning(f"Barman tip map refresh skipped: {e}")
 
     def _report_discovered_location(self, cls: str, name: str, col: str, row: str) -> None:
         """Report a single discovered location (convenience wrapper)."""
@@ -6063,11 +7154,19 @@ class RBCCommunityMap(QMainWindow):
         raised) - the location will simply be re-sent the next time it is seen.
 
         Only building kind/name/coordinates and an anonymous ``client_id`` are
-        sent - never character, position, or coins.
+        sent - never position or coins. A character name goes out as
+        ``credit`` only while the user has opted in to reporter credit.
         """
-        if not reports or not self.location_reporting_enabled:
+        if not reports:
+            return
+        if not self.location_reporting_enabled:
+            # Nothing was sent, so these sightings stay reportable: a later
+            # eligible sighting (for example after reporting is turned on)
+            # must not find them suppressed for the rest of the session.
+            self._release_reports(reports)
             return
 
+        built_choice = self.report_credit_choice
         observed_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         payload = {
             "reports": [
@@ -6085,14 +7184,44 @@ class RBCCommunityMap(QMainWindow):
         }
 
         def _send() -> None:
-            try:
-                resp = requests.post(REPORT_LOCATION_URL, json=payload, timeout=REPORT_TIMEOUT)
-                logging.debug(
-                    "Reported %d location(s); server responded %s",
-                    len(payload["reports"]), resp.status_code,
-                )
-            except requests.RequestException as e:
-                logging.info("Location report skipped (will retry on next sighting): %s", e)
+            # Check the opt-ins again at send time, so turning reporting or
+            # credit off also covers a batch still queued. Credit goes out only
+            # if it was on, for the same name, both when the sightings were
+            # batched and now (one snapshot of the tuple, CWE-362). The lock
+            # covers the check and the POST, so a credit save waits for a
+            # request in flight and no request starts with a replaced choice
+            # (CWE-367).
+            with self._report_send_lock:
+                if not self.location_reporting_enabled:
+                    self._release_reports(reports)
+                    return
+                enabled, name = self.report_credit_choice
+                # While a credit save is pending (the user may just have
+                # opted out), reports go uncredited until it finishes.
+                settled = self._credit_save_seq == self._credit_applied_seq
+                held_off = self._credit_opt_out_held
+                credit = name if enabled and settled and not held_off and (enabled, name) == built_choice else ""
+                # A fresh body per send, so nothing shares the batched payload.
+                body = {"reports": [{**r, "credit": credit} if credit else dict(r)
+                                    for r in payload["reports"]]}
+                try:
+                    resp = requests.post(REPORT_LOCATION_URL, json=body, timeout=REPORT_TIMEOUT)
+                    resp.raise_for_status()
+                    logging.debug(
+                        "Reported %d location(s); server responded %s",
+                        len(payload["reports"]), resp.status_code,
+                    )
+                except requests.HTTPError as e:
+                    # A permanent rejection (4xx other than 429) can never
+                    # succeed on retry; keep the signatures seen so the
+                    # building is not re-POSTed on every page this session.
+                    status = e.response.status_code if e.response is not None else None
+                    if status is None or status >= 500 or status == 429:
+                        self._release_reports(reports)
+                    logging.info("Location report rejected (HTTP %s)", status)
+                except requests.RequestException as e:
+                    self._release_reports(reports)
+                    logging.info("Location report skipped (will retry on next sighting): %s", type(e).__name__)
 
         threading.Thread(target=_send, name="location-report", daemon=True).start()
 
@@ -6121,7 +7250,7 @@ class RBCCommunityMap(QMainWindow):
         )
 
         block_size = self.minimap_size // self.zoom_level
-        font_size = max(8, block_size // 4)  # Dynamically adjust font size, with a minimum of 5
+        font_size = max(8, block_size // 4)  # Dynamically adjust font size, with a minimum of 8
         border_size = 1  # Size of the border around each cell
 
         font = painter.font()
@@ -6132,28 +7261,6 @@ class RBCCommunityMap(QMainWindow):
 
         logging.debug(f"Drawing minimap with column_start={self.column_start}, row_start={self.row_start}, "f"zoom_level={self.zoom_level}, block_size={block_size}")
 
-        if self.selected_route_path and len(self.selected_route_path) >= 2:
-            color = PySide6.QtGui.QColor("green") if self.selected_route_label == "Direct Route" else PySide6.QtGui.QColor(170, 0, 170)
-            pen = PySide6.QtGui.QPen(color, 2)
-            painter.setPen(pen)
-
-            for i in range(len(self.selected_route_path) - 1):
-                x1, y1 = self.selected_route_path[i]
-                x2, y2 = self.selected_route_path[i + 1]
-
-                # Convert map coordinates to screen positions
-                col1 = x1 - self.column_start
-                row1 = y1 - self.row_start
-                col2 = x2 - self.column_start
-                row2 = y2 - self.row_start
-
-                tile_size = self.zoom_level  # size in pixels
-                cx1 = col1 * tile_size + tile_size // 2
-                cy1 = row1 * tile_size + tile_size // 2
-                cx2 = col2 * tile_size + tile_size // 2
-                cy2 = row2 * tile_size + tile_size // 2
-
-                painter.drawLine(cx1, cy1, cx2, cy2)
 
         icon_for_style = {
             "bank": "bank", "tavern": "tavern", "transit": "transit",
@@ -6253,6 +7360,8 @@ class RBCCommunityMap(QMainWindow):
                 )
 
         # Draw the grid
+        canonical_columns = canonical_street_names_by_coordinate(self.columns)
+        canonical_rows = canonical_street_names_by_coordinate(self.rows)
         for i in range(self.zoom_level):
             for j in range(self.zoom_level):
                 column_index = self.column_start + j
@@ -6266,8 +7375,8 @@ class RBCCommunityMap(QMainWindow):
                 painter.drawRect(x0, y0, block_size - border_size, block_size - border_size)
 
                 # Special location handling
-                column_name = next((name for name, coord in self.columns.items() if coord == column_index), None)
-                row_name = next((name for name, coord in self.rows.items() if coord == row_index), None)
+                column_name = canonical_columns.get(column_index)
+                row_name = canonical_rows.get(row_index)
 
                 # Draw cell background color to match in-game city grid
                 if column_index < 1 or column_index > 200 or row_index < 1 or row_index > 200:
@@ -6576,20 +7685,21 @@ class RBCCommunityMap(QMainWindow):
         """
         if not self.is_updating_minimap:
             self.is_updating_minimap = True
-
-            # 🔁 Ensure we always have an updated route label/path/description
-            if self.destination and (not self.selected_route_label or not self.selected_route_path):
+            try:
+                # Recalculate automatic routes as the player moves or learned
+                # locations change. Manual overlay selections remain sticky.
                 self.refresh_compass_state()
 
-            self.draw_minimap()
-            self.update_info_frame()
+                self.draw_minimap()
+                self.update_info_frame()
 
-            # Only refresh the overlay if it exists AND we're not mid-selection
-            if hasattr(self, 'compass_overlay') and self.compass_overlay.isVisible():
-                if not self.selected_route_path:  # ⬅ only re-show if no manual route is selected
-                    self.show_compass_overlay()
-
-            self.is_updating_minimap = False
+                # Only refresh the overlay if it exists AND we're not mid-selection
+                if hasattr(self, 'compass_overlay') and self.compass_overlay.isVisible():
+                    if not self.selected_route_path:  # ⬅ only re-show if no manual route is selected
+                        self.show_compass_overlay()
+            finally:
+                # A failed redraw must not block every later redraw.
+                self.is_updating_minimap = False
 
     def find_nearest_location(self, x, y, locations):
         """
@@ -6694,7 +7804,10 @@ class RBCCommunityMap(QMainWindow):
         """Retrieve the latest destination for the selected character."""
         with sqlite3.connect(DB_PATH) as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT col, row FROM destinations WHERE character_id = ? ORDER BY timestamp DESC LIMIT 1", (character_id,))
+            cursor.execute(
+                "SELECT col, row FROM destinations WHERE character_id = ? ORDER BY id DESC LIMIT 1",
+                (character_id,),
+            )
             result = cursor.fetchone()
             return (result[0], result[1]) if result else None
 
@@ -6732,7 +7845,8 @@ class RBCCommunityMap(QMainWindow):
             self.zoom_level -= 2
             self.zoom_level_changed = True
             self.save_zoom_level_to_database()
-            self.website_frame.page().toHtml(self.process_html)
+            # Map-only re-read of the open page: never learn locations from it.
+            self.website_frame.page().toHtml(lambda html: self.process_html(html, learn=False))
 
     def zoom_out(self):
         """
@@ -6742,7 +7856,8 @@ class RBCCommunityMap(QMainWindow):
             self.zoom_level += 2
             self.zoom_level_changed = True
             self.save_zoom_level_to_database()
-            self.website_frame.page().toHtml(self.process_html)
+            # Map-only re-read of the open page: never learn locations from it.
+            self.website_frame.page().toHtml(lambda html: self.process_html(html, learn=False))
 
     def save_zoom_level_to_database(self):
         """Save the current zoom level to the settings table in the database."""
@@ -7044,15 +8159,18 @@ class RBCCommunityMap(QMainWindow):
         """
         x, y = coords
 
-        # Try direct match
-        column_name = next((name for name, coord in self.columns.items() if coord == x), None)
-        row_name = next((name for name, coord in self.rows.items() if coord == y), None)
+        canonical_columns = canonical_street_names_by_coordinate(self.columns)
+        canonical_rows = canonical_street_names_by_coordinate(self.rows)
+
+        # Try direct match, preferring the canonical ID 1 city-limit names.
+        column_name = canonical_columns.get(x)
+        row_name = canonical_rows.get(y)
 
         # Fallback to offset-based match
         if not column_name:
-            column_name = next((name for name, coord in self.columns.items() if coord == x - 1), None)
+            column_name = canonical_columns.get(x - 1)
         if not row_name:
-            row_name = next((name for name, coord in self.rows.items() if coord == y - 1), None)
+            row_name = canonical_rows.get(y - 1)
 
         if column_name and row_name:
             return f"{column_name} & {row_name}"
@@ -7070,19 +8188,14 @@ class RBCCommunityMap(QMainWindow):
         """
         if not self.destination:
             self.ap_direction_label.setText("Compass: None")
+            self.selected_route_label = None
+            self.selected_route_description = None
             self.selected_route_path = None
+            self.manual_route_selection = False
             return
 
         direct_route, transit_route = self.get_compass_routes()
-
-        # Select route: previously chosen, or fallback to shortest
-        if self.selected_route_label == "Direct Route":
-            selected = direct_route
-        elif self.selected_route_label == "Transit Route":
-            selected = transit_route
-        else:
-            selected = direct_route if direct_route[0] <= transit_route[0] else transit_route
-            self.selected_route_label = "Direct Route" if selected == direct_route else "Transit Route"
+        selected = self._select_compass_route(direct_route, transit_route)
 
         self.selected_route_description = selected[1]
         self.selected_route_path = selected[2]
@@ -7288,6 +8401,7 @@ class RBCCommunityMap(QMainWindow):
         Stores and displays the selected route’s full directional breakdown and path.
         """
         self.selected_route_label = label
+        self.manual_route_selection = True
         ap_cost, direction_desc, path_coords = route_info
         self.selected_route_description = direction_desc
         self.selected_route_path = path_coords
@@ -7325,7 +8439,8 @@ class RBCCommunityMap(QMainWindow):
             # Crowdsourced non-mover buildings are independent of the locations
             # cooldown, so always pull them; then refresh the map in one pass.
             self.fetch_and_merge_community_buildings(timeout=5)
-            self.refresh_map_data_from_db()
+            self._reload_owed_map()  # stays owed (and is retried) unless current
+            self.expire_moved_locations_now()  # re-arm for the new move time
             return True
 
         except requests.exceptions.RequestException as e:
@@ -7343,32 +8458,72 @@ class RBCCommunityMap(QMainWindow):
         while preserving Peacekeeper's Missions.
         """
         try:
+            mover_sections = {}
+            for table in MOVER_TABLES:
+                if table not in data:
+                    continue
+                section = data[table]
+                if not isinstance(section, dict) or any(not isinstance(entry, dict) for entry in section.values()):
+                    raise ValueError(f"Invalid {table} section in locations snapshot")
+                mover_sections[table] = section
+
             with sqlite3.connect(DB_PATH) as conn:
                 cursor = conn.cursor()
+                # Take the write lock before reading in-game sightings, so a
+                # discovery saved by the UI thread can't land between that read
+                # and the reset below and be lost (AUD-057).
+                cursor.execute("BEGIN IMMEDIATE")
 
                 scrape_timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
                 guilds_next = data.get("guilds_next_update")
                 shops_next = data.get("shops_next_update")
                 server_last_updated = data.get("last_updated")
 
-                # Clear old locations except Peacekeepers
-                cursor.execute("""
-                    UPDATE guilds
-                    SET `Column` = 'NA', `Row` = 'NA', `next_update` = ?, `last_scraped` = ?
-                    WHERE Name NOT LIKE 'Peacekeepers Mission%'""",
-                               (guilds_next, scrape_timestamp)
-                               )
-                cursor.execute("""
-                    UPDATE shops
-                    SET `Column` = 'NA', `Row` = 'NA', `next_update` = ?, `last_scraped` = ?""",
-                               (shops_next, scrape_timestamp)
-                               )
+                # Locations learned in game after this snapshot was scraped are
+                # newer than it; re-apply them after the reset below (AUD-057).
+                learned_after_snapshot = {}
+                if server_last_updated:
+                    cutoff = str(server_last_updated)[:19]
+                    # Both clocks record whole seconds. Prefer a local sighting
+                    # on a tie so a later observation in that second survives.
+                    for table in mover_sections:
+                        learned_after_snapshot[table] = cursor.execute(
+                            f"SELECT Name, `Column`, Row, learned_at FROM {table} "
+                            "WHERE learned_at >= ? AND `Column` <> 'NA' AND Row <> 'NA'",
+                            (cutoff,),
+                        ).fetchall()
+
+                # A missing section says nothing about this dataset. An
+                # explicitly empty mapping still clears its old locations.
+                if "guilds" in mover_sections:
+                    cursor.execute("""
+                        UPDATE guilds
+                        SET `Column` = 'NA', `Row` = 'NA', `next_update` = ?, `last_scraped` = ?
+                        WHERE Name NOT LIKE 'Peacekeepers Mission%'""",
+                                   (guilds_next, scrape_timestamp))
+                if "shops" in mover_sections:
+                    cursor.execute("""
+                        UPDATE shops
+                        SET `Column` = 'NA', `Row` = 'NA', `next_update` = ?, `last_scraped` = ?""",
+                                   (shops_next, scrape_timestamp))
+
+                # Two feed spellings of one place resolve to the same real name
+                # (AUD-059); a later one without a location must not overwrite
+                # one with a location from the same snapshot.
+                located_in_feed: set[tuple[str, str]] = set()
+
+                def _feed_has_location(col, row) -> bool:
+                    return str(col or "NA").upper() != "NA" and str(row or "NA").upper() != "NA"
 
                 # Insert guilds
-                for key, entry in data.get("guilds", {}).items():
-                    name = entry.get("display", key)
+                for key, entry in mover_sections.get("guilds", {}).items():
+                    name = real_location_name("guild", entry.get("display", key))
                     col = entry.get("column", "NA")
                     row = entry.get("row", "NA")
+                    if not _feed_has_location(col, row) and ("guilds", name) in located_in_feed:
+                        continue
+                    if _feed_has_location(col, row):
+                        located_in_feed.add(("guilds", name))
                     cursor.execute("""
                         INSERT OR REPLACE INTO guilds (Name, `Column`, `Row`, `next_update`, `last_scraped`)
                         VALUES (?, ?, ?, ?, ?)""",
@@ -7376,15 +8531,35 @@ class RBCCommunityMap(QMainWindow):
                                    )
 
                 # Insert shops
-                for key, entry in data.get("shops", {}).items():
-                    name = entry.get("display", key)
+                for key, entry in mover_sections.get("shops", {}).items():
+                    name = real_location_name("shop", entry.get("display", key))
                     col = entry.get("column", "NA")
                     row = entry.get("row", "NA")
+                    if not _feed_has_location(col, row) and ("shops", name) in located_in_feed:
+                        continue
+                    if _feed_has_location(col, row):
+                        located_in_feed.add(("shops", name))
                     cursor.execute("""
                         INSERT OR REPLACE INTO shops (Name, `Column`, `Row`, `next_update`, `last_scraped`)
                         VALUES (?, ?, ?, ?, ?)""",
                                    (name, col, row, shops_next, scrape_timestamp)
                                    )
+
+                for table, rows in learned_after_snapshot.items():
+                    next_time = guilds_next if table == "guilds" else shops_next
+                    for name, col, row, learned_at in rows:
+                        cursor.execute(
+                            f"UPDATE {table} SET `Column` = ?, Row = ?, learned_at = ? WHERE Name = ?",
+                            (col, row, learned_at, name),
+                        )
+                        if cursor.rowcount == 0:
+                            cursor.execute(
+                                f"INSERT INTO {table} (Name, `Column`, Row, next_update, last_scraped, learned_at) "
+                                "VALUES (?, ?, ?, ?, ?, ?)",
+                                (name, col, row, next_time, scrape_timestamp, learned_at),
+                            )
+                    if rows:
+                        logging.info("Kept %d %s location(s) learned after the snapshot", len(rows), table)
 
                 # All building locations, including curated POIs, are
                 # server-owned in 0.14.0. Reconcile the complete snapshot.
@@ -7424,10 +8599,72 @@ class RBCCommunityMap(QMainWindow):
                 # snapshot if any server-owned entry is malformed, so a mixed
                 # valid/malformed response cannot erase known locations.
                 if valid_buildings and not malformed_buildings:
-                    for table in ("banks", "taverns", "transits", "userbuildings", "placesofinterest"):
-                        cursor.execute(f"DELETE FROM {table}")
-                    for kind, name, col, row in valid_buildings:
-                        self._upsert_building(cursor, kind, name, col, row)
+                    building_tables = ("banks", "taverns", "transits", "userbuildings", "placesofinterest")
+                    # Older versions replace these tables without updating the
+                    # marker. Persist invalidation in SQLite so it still runs
+                    # after a rollback to an older app using the same file.
+                    installed_triggers = {
+                        name for (name,) in cursor.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+                    }
+                    for table in building_tables:
+                        trigger = f"invalidate_building_revision_{table}"
+                        if trigger not in installed_triggers:
+                            cursor.execute(
+                                "DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
+                            )
+                            cursor.execute(f"""
+                                CREATE TRIGGER {trigger} AFTER DELETE ON {table}
+                                BEGIN
+                                    DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated';
+                                END
+                            """)
+                    # A partial mover feed may be fetched again at the same
+                    # revision. Replacing buildings twice would erase local
+                    # discoveries learned after the first replacement.
+                    def comparable_revision(value):
+                        # A bad server clock must not block corrected snapshots.
+                        return _parse_server_timestamp(
+                            value, datetime.strptime(scrape_timestamp, "%Y-%m-%d %H:%M:%S")
+                        )
+
+                    building_revision = comparable_revision(server_last_updated)
+                    stored_revision = cursor.execute(
+                        "SELECT setting_value FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
+                    ).fetchone()
+                    last_building_revision = comparable_revision(stored_revision[0]) if stored_revision else None
+                    # The exact revision already applied is a replay, even when
+                    # its timestamp is untrusted (e.g. ahead of this clock), so
+                    # it must not erase discoveries made since that apply.
+                    # An untrusted value is stored with a prefix so it can mark
+                    # a replay but never becomes an ordering revision later,
+                    # even once the clock catches up with it.
+                    replay_markers = (
+                        {server_last_updated, UNTRUSTED_REVISION_PREFIX + server_last_updated}
+                        if isinstance(server_last_updated, str) and server_last_updated else set()
+                    )
+                    replayed = stored_revision is not None and stored_revision[0] in replay_markers
+                    if not replayed and (
+                        building_revision is None or last_building_revision is None
+                        or building_revision > last_building_revision
+                    ):
+                        for table in building_tables:
+                            cursor.execute(f"DELETE FROM {table}")
+                        for kind, name, col, row in valid_buildings:
+                            self._upsert_building(cursor, kind, name, col, row)
+                        # Record the revision only if it was valid when
+                        # applied; otherwise record a prefixed replay marker
+                        # that can't block a different, corrected snapshot.
+                        if replay_markers:
+                            marker = (server_last_updated if building_revision is not None
+                                      else UNTRUSTED_REVISION_PREFIX + server_last_updated)
+                            cursor.execute(
+                                """
+                                INSERT INTO settings (setting_name, setting_value)
+                                VALUES ('locations_buildings_last_updated', ?)
+                                ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
+                                """,
+                                (marker,),
+                            )
                 elif server_buildings is not None:
                     logging.warning(
                         "Ignoring incomplete building snapshot; preserving local building data"
@@ -7436,7 +8673,11 @@ class RBCCommunityMap(QMainWindow):
                 # Record the server's own data timestamp so later /refresh
                 # "cooldown" responses can be compared against what we hold
                 # (see get_locations_last_updated / fetch_location_update).
-                if server_last_updated:
+                # Partial snapshots cannot advance the shared mover watermark,
+                # and neither can an invalid or future timestamp, which would
+                # make every later cooldown look "not newer" and block recovery.
+                if (_parse_server_timestamp(server_last_updated) is not None
+                        and len(mover_sections) == len(MOVER_TABLES)):
                     cursor.execute(
                         """
                         INSERT INTO settings (setting_name, setting_value)
@@ -7446,7 +8687,20 @@ class RBCCommunityMap(QMainWindow):
                         (server_last_updated,),
                     )
 
+                # The in-memory map is behind the database from the moment this
+                # commits until a reload succeeds. Mark the reload owed before
+                # committing (this runs on a worker at startup), so a guild save
+                # at any point after the commit reloads first; a failed commit
+                # only costs one extra reload. Bump the generation on both sides
+                # of the commit so a reload that overlapped it, and may have read
+                # the old rows, can't settle the debt (AUD-057).
+                with MAP_DATA_LOCK:
+                    self._move_expiry_refresh_owed = True
+                    self._map_data_generation = getattr(self, "_map_data_generation", 0) + 1
                 conn.commit()
+                with MAP_DATA_LOCK:
+                    self._map_data_generation += 1
+                    self._move_expiry_refresh_owed = True
                 logging.info(f"Database updated with {len(data.get('guilds', {}))} guilds and {len(data.get('shops', {}))} shops.")
 
         except Exception as e:
@@ -7489,9 +8743,12 @@ class RBCCommunityMap(QMainWindow):
                     if not isinstance(entry, dict):
                         continue
                     kind = entry.get("kind")
-                    name = (entry.get("name") or "").strip()
-                    col = (entry.get("column") or "").strip()
-                    row = (entry.get("row") or "").strip()
+                    # A non-string field (e.g. a numeric column) is not a street
+                    # label: skip only this entry, not the whole merge (CWE-20).
+                    fields = [entry.get(key) for key in ("name", "column", "row")]
+                    if not all(isinstance(value, str) for value in fields):
+                        continue
+                    name, col, row = (value.strip() for value in fields)
                     if kind not in BUILDING_CLASS_MAP or not name or not col or not row:
                         continue
                     # Movers come via locations.json; skip if any slip in here.
@@ -7508,13 +8765,16 @@ class RBCCommunityMap(QMainWindow):
             logging.info("Merged %d crowdsourced building(s) from community data", inserted)
         return inserted
 
-    def refresh_map_data_from_db(self) -> None:
+    def refresh_map_data_from_db(self) -> bool:
         """Reload building/coordinate mappings from the DB and redraw the map.
 
         Run on the UI thread after an update writes new rows (locations and/or
-        community buildings). Reuses :func:`load_data` but discards its session
-        fields (keybind/CSS/character/destination) so an in-session refresh does
-        not disturb the active character or destination.
+        community buildings). Reuses :func:`load_data` in map-only mode so an
+        in-session refresh does not read credentials or disturb the active
+        character or destination.
+
+        Returns False if the database could not be read, in which case the
+        in-memory map still holds its previous data.
         """
         try:
             (
@@ -7529,18 +8789,21 @@ class RBCCommunityMap(QMainWindow):
                 self.guilds_coordinates,
                 self.places_of_interest_coordinates,
                 _kb, _css, _sel, _dest,
-            ) = load_data()
+            ) = load_data(load_session=False)
             # load_data restores the DB palette; reapply the active game CSS
-            # overlay so a refresh cannot revert the minimap to defaults.
-            self.apply_minimap_colors_from_css()
+            # overlay so a refresh cannot revert the minimap to defaults. The
+            # theme is unchanged by a discovery, so skip re-downloading its
+            # background textures on the UI thread.
+            self.apply_minimap_colors_from_css(textures=False)
         except sqlite3.Error as e:
             logging.warning(f"Could not reload map data from DB: {e}")
-            return
+            return False
         try:
             if self.character_x is not None and self.character_y is not None:
                 self.update_minimap()
         except Exception as e:
             logging.debug(f"Minimap redraw after refresh skipped: {e}")
+        return True
 
     def get_locations_last_updated(self) -> str | None:
         """Return the server ``last_updated`` value stored at our last write.
@@ -7571,21 +8834,75 @@ class RBCCommunityMap(QMainWindow):
         preference row was absent (``self._reporting_pref_was_unset``) so the
         caller can decide to ask the user once on first run.
         """
+        self._reporting_terms_outdated = False
         try:
             with sqlite3.connect(DB_PATH) as conn:
-                row = conn.cursor().execute(
-                    "SELECT setting_value FROM settings WHERE setting_name = 'locations_reporting_enabled'"
-                ).fetchone()
-            if row is None or row[0] is None:
+                stored = dict(conn.cursor().execute(
+                    "SELECT setting_name, setting_value FROM settings WHERE setting_name IN "
+                    "('locations_reporting_enabled', 'locations_reporting_terms')"
+                ).fetchall())
+            enabled = stored.get("locations_reporting_enabled")
+            marker = self._reporting_off_marker()
+            if marker and os.path.exists(marker):
+                # An opt-out the database couldn't save (see toggle_location_reporting).
+                self._reporting_pref_was_unset = False
+                self.location_reporting_enabled = False
+            elif enabled is None:
                 self._reporting_pref_was_unset = True
-                self.location_reporting_enabled = True  # provisional until the user chooses
+                # Nothing is sent until the user opts in at the first-run prompt.
+                self.location_reporting_enabled = False
+            elif int(enabled) and int(stored.get("locations_reporting_terms") or 1) < REPORTING_TERMS_VERSION:
+                # Opted in under older terms: pause reporting and show the new
+                # terms once; it resumes only if the user agrees to them.
+                self._reporting_pref_was_unset = True
+                self._reporting_terms_outdated = True
+                self.location_reporting_enabled = False
             else:
                 self._reporting_pref_was_unset = False
-                self.location_reporting_enabled = bool(int(row[0]))
+                self.location_reporting_enabled = bool(int(enabled))
         except (sqlite3.Error, ValueError, TypeError) as e:
-            logging.warning(f"Could not read reporting preference; defaulting ON: {e}")
+            logging.warning(f"Could not read reporting preference; defaulting OFF: {e}")
             self._reporting_pref_was_unset = False
-            self.location_reporting_enabled = True
+            self.location_reporting_enabled = False
+
+    def on_reporting_action_toggled(self, checked: bool) -> None:
+        """Settings menu toggle: opting in requires agreeing to the privacy terms."""
+        if checked:
+            agreed, credit_enabled, credit_name = self._ask_reporting_consent(
+                "Contribute Discovered Locations", "Agree to share discovered locations?",
+                "I Agree", "Cancel", agree_is_default=False,
+            )
+            if not agreed:
+                # Not agreed: leave reporting off and un-tick the menu item.
+                self.reporting_action.blockSignals(True)
+                self.reporting_action.setChecked(False)
+                self.reporting_action.blockSignals(False)
+                return
+            # Credit first: a pending credit save keeps reports uncredited, so
+            # a dropped name is never sent while reporting turns on (the save
+            # warning below can run the event loop).
+            if not self._apply_consent_credit(credit_enabled, credit_name):
+                # The credit opt-out could not be stored anywhere, so sharing
+                # stays off instead of turning on with the old credit.
+                self.reporting_action.blockSignals(True)
+                self.reporting_action.setChecked(False)
+                self.reporting_action.blockSignals(False)
+                QMessageBox.warning(
+                    self, "Contribute Discovered Locations",
+                    "Location sharing was not turned on because the credit "
+                    "setting could not be saved. Nothing was shared; please "
+                    "try again.",
+                )
+                return
+            self.toggle_location_reporting(True)
+            return
+        self.toggle_location_reporting(False)
+
+    def _reporting_off_marker(self) -> str | None:
+        """Path of the file that records an opt-out the database didn't save."""
+        if not DB_PATH:
+            return None
+        return os.path.join(os.path.dirname(str(DB_PATH)), "reporting_off")
 
     def toggle_location_reporting(self, enabled: bool) -> None:
         """Enable/disable sharing discovered locations with the bot; persist it.
@@ -7593,22 +8910,61 @@ class RBCCommunityMap(QMainWindow):
         Mirrors :meth:`toggle_keybind_config`: update in-memory state and write
         the choice to the ``settings`` table so it survives restarts. Takes
         effect immediately (checked by the reporter before every send).
+
+        Turning it off must survive a restart even when the database write
+        fails (for example while the database is locked): the opt-out is then
+        recorded in a marker file beside the database, which keeps reporting
+        off at startup until the user turns it on again. If neither can be
+        saved, the user is told that it is off only until the app closes.
         """
         self.location_reporting_enabled = bool(enabled)
+        marker = self._reporting_off_marker()
         try:
             with sqlite3.connect(DB_PATH) as conn:
-                conn.cursor().execute(
-                    """
+                upsert = """
                     INSERT INTO settings (setting_name, setting_value)
-                    VALUES ('locations_reporting_enabled', ?)
+                    VALUES (?, ?)
                     ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
-                    """,
-                    (1 if enabled else 0,),
-                )
+                """
+                conn.execute(upsert, ("locations_reporting_enabled", 1 if enabled else 0))
+                if enabled:
+                    # Only reached after the user agreed to REPORTING_CONSENT_TEXT.
+                    conn.execute(upsert, ("locations_reporting_terms", REPORTING_TERMS_VERSION))
                 conn.commit()
             logging.info("Location reporting %s", "enabled" if enabled else "disabled")
         except sqlite3.Error as e:
             logging.error(f"Failed to save reporting preference: {e}")
+            if enabled:
+                # Any opt-out marker stays, so reporting is off again after a restart.
+                QMessageBox.warning(
+                    self, "Contribute Discovered Locations",
+                    "Location sharing is on for now, but the setting couldn't be saved, "
+                    "so it will be off again the next time the app starts.",
+                )
+                return
+            try:
+                if not marker:
+                    raise OSError("no data folder")
+                with open(marker, "w", encoding="utf-8") as f:
+                    f.write("Contribute Discovered Locations was turned off.\n")
+                logging.info("Saved the reporting opt-out to %s", marker)
+            except OSError as marker_error:
+                logging.error(f"Failed to record the reporting opt-out: {marker_error}")
+                QMessageBox.warning(
+                    self, "Contribute Discovered Locations",
+                    "Location sharing is off now, but the setting couldn't be saved, "
+                    "so it may turn back on the next time the app starts. Turn it off "
+                    "again under Settings after restarting.",
+                )
+            return
+        # Saved: the database holds the choice, so an old marker is no longer needed.
+        if marker:
+            try:
+                os.remove(marker)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                logging.warning(f"Could not remove the reporting opt-out marker: {e}")
 
     def prompt_first_run_reporting_choice(self) -> None:
         """Ask once whether to contribute discovered locations, and store it.
@@ -7618,23 +8974,22 @@ class RBCCommunityMap(QMainWindow):
         picks is persisted, so this never asks again. Closing the dialog
         defaults to the privacy-preserving choice (No / do not share).
         """
-        box = QMessageBox(self)
-        box.setWindowTitle("Contribute Discovered Locations?")
-        box.setIcon(QMessageBox.Icon.Question)
-        box.setText("Help keep the community map current?")
-        box.setInformativeText(
-            "As you explore, this app can share the guild, shop, and building "
-            "locations you walk past with the map's update bot, so everyone's "
-            "map stays current between reveal cycles.\n\n"
-            "Only building names and coordinates are ever sent — never your "
-            "character, position, or coins. You can change this anytime under "
-            "Settings → “Contribute Discovered Locations”."
+        if getattr(self, "_reporting_terms_outdated", False):
+            heading = "The location-sharing terms have changed. Keep sharing discovered locations?"
+        else:
+            heading = "Help keep the community map current?"
+        enabled, credit_enabled, credit_name = self._ask_reporting_consent(
+            "Contribute Discovered Locations?", heading, "Yes", "No", agree_is_default=True,
         )
-        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-        box.setDefaultButton(QMessageBox.StandardButton.Yes)
-        choice = box.exec()
-
-        enabled = choice == QMessageBox.StandardButton.Yes
+        if enabled and not self._apply_consent_credit(credit_enabled, credit_name):
+            # Same rule as the Settings toggle: sharing does not start when
+            # the credit opt-out could not be stored anywhere.
+            enabled = False
+            QMessageBox.warning(
+                self, "Contribute Discovered Locations",
+                "Location sharing was not turned on because the credit setting "
+                "could not be saved. Nothing was shared; please try again.",
+            )
         self.toggle_location_reporting(enabled)
         self._reporting_pref_was_unset = False
         # Sync the menu check without re-triggering the persist handler.
@@ -7643,18 +8998,409 @@ class RBCCommunityMap(QMainWindow):
             self.reporting_action.setChecked(enabled)
             self.reporting_action.blockSignals(False)
 
-    def _load_report_credit(self) -> str:
-        """Read the contribution credit name; default 'Anonymous' when unset."""
+    def _load_report_credit(self) -> tuple[bool, str]:
+        """Read the reporter-credit opt-in and name; off with no name when unset.
+
+        Credit is on only when the user turned it on and a name is stored.
+        """
         try:
             with sqlite3.connect(DB_PATH) as conn:
-                row = conn.cursor().execute(
-                    "SELECT setting_value FROM settings WHERE setting_name = 'report_credit'"
-                ).fetchone()
-            if row and row[0] and str(row[0]).strip():
-                return str(row[0]).strip()
+                stored = dict(conn.cursor().execute(
+                    "SELECT setting_name, setting_value FROM settings WHERE setting_name IN "
+                    "('report_credit_enabled', 'report_credit')"
+                ).fetchall())
+            name = clean_report_credit(stored.get("report_credit"))
+            enabled = str(stored.get("report_credit_enabled") or "0").strip() == "1"
+            marker = self._report_credit_off_marker()
+            if marker and os.path.exists(marker):
+                enabled = False  # an opt-out the database couldn't save
+            self._credit_read_failed = False
+            return bool(enabled and name), name
         except sqlite3.Error as e:
-            logging.warning(f"Could not read report credit; using Anonymous: {e}")
-        return "Anonymous"
+            logging.warning(f"Could not read report credit; reports stay uncredited: {e}")
+            # The off returned below is a fallback, not a stored choice, so
+            # agreeing to it has to save the opt-out (CodeRabbit on #71).
+            self._credit_read_failed = True
+        return False, ""
+
+    def _report_credit_off_marker(self) -> str | None:
+        """Path of the file that records a credit opt-out the database didn't save."""
+        if not DB_PATH:
+            return None
+        return os.path.join(os.path.dirname(str(DB_PATH)), "report_credit_off")
+
+    def _write_report_credit_off_marker(self) -> bool:
+        """Record a credit opt-out outside the database; return True on success."""
+        marker = self._report_credit_off_marker()
+        try:
+            if not marker:
+                raise OSError("no data folder")
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write("Reporter credit was turned off.\n")
+        except OSError as e:
+            logging.error(f"Failed to record the credit opt-out: {e}")
+            return False
+        return True
+
+    def _set_report_credit_choice(self, enabled: bool, name: str) -> None:
+        # Waits (at most REPORT_TIMEOUT) for a report already being sent, so
+        # when this returns no later request uses the old choice.
+        with self._report_send_lock:
+            self.report_credit_choice = (enabled, name)  # one atomic replacement
+
+    def save_report_credit(self, enabled: bool, name: str) -> bool:
+        """Persist the reporter-credit choice; return True when it was saved.
+
+        Turning credit on needs a name. The name is kept when credit is turned
+        off, so turning it back on offers the same character again.
+
+        Turning credit off always takes effect, even when the database write
+        fails: the opt-out then applies in memory and is recorded in a marker
+        file beside the database, which keeps credit off at startup until a
+        later save succeeds. A failed opt-in or rename changes nothing.
+        """
+        with self._credit_save_lock:
+            return self._save_report_credit_locked(enabled, name)
+
+    def _save_report_credit_locked(self, enabled: bool, name: str, seq: int | None = None) -> bool:
+        name = clean_report_credit(name)
+        enabled = bool(enabled and name)
+        marker = self._report_credit_off_marker()
+        try:
+            with self._credit_db_lock:
+                if enabled and seq is not None and seq != self._credit_save_seq:
+                    # A newer Save replaced this one after the worker's first
+                    # check, and that Save may already have written an opt-out
+                    # row: committing the old name here would undo it.
+                    return False
+                with sqlite3.connect(DB_PATH) as conn:
+                    upsert = """
+                        INSERT INTO settings (setting_name, setting_value)
+                        VALUES (?, ?)
+                        ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
+                    """
+                    conn.execute(upsert, ("report_credit_enabled", 1 if enabled else 0))
+                    conn.execute(upsert, ("report_credit", name))
+                    conn.commit()
+        except sqlite3.Error as e:
+            logging.error(f"Failed to save report credit: {e}")
+            if not enabled:
+                self._credit_opt_out_held = True
+                self._set_report_credit_choice(False, self.report_credit_choice[1])
+                self._write_report_credit_off_marker()
+            return False
+        self._credit_committed_seq = seq  # the database now holds this save
+        return self._finish_report_credit_save(enabled, name, seq)
+
+    def _finish_report_credit_save(self, enabled: bool, name: str, seq: int | None) -> bool:
+        """Apply a credit choice the database already holds; safe to repeat."""
+        marker = self._report_credit_off_marker()
+        self._set_report_credit_choice(enabled, name)
+        with self._credit_marker_lock:
+            # A newer Save may have recorded an opt-out meanwhile; only the
+            # latest save may clear the marker or the held opt-out.
+            if seq is None or seq == self._credit_save_seq:
+                self._credit_opt_out_held = False
+            if marker and (seq is None or seq == self._credit_save_seq):
+                try:
+                    os.remove(marker)
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    logging.warning(f"Could not remove the credit opt-out marker: {e}")
+        # The name stays out of the log: users attach logs to public issues.
+        logging.info("Report credit %s", "on" if enabled else "off")
+        return True
+
+    def _shown_report_credit(self) -> tuple[bool, str]:
+        """The credit choice the opt-in dialog starts from.
+
+        A save still waiting to apply is what the user last chose; otherwise
+        the settled choice, shown as off while an opt-out is held.
+        """
+        if self._credit_save_seq != self._credit_applied_seq:
+            return self._credit_pending_choice
+        enabled, name = self.report_credit_choice
+        if self._credit_opt_out_held:
+            enabled = False  # an opt-out no saved opt-in has reversed
+        return bool(enabled), name
+
+    def _ask_reporting_consent(self, title: str, heading: str, agree_text: str,
+                               decline_text: str, agree_is_default: bool) -> tuple[bool, bool, str]:
+        """Show the sharing terms with the optional reporter credit below them.
+
+        Returns ``(agreed, credit_enabled, credit_name)``. Closing the dialog
+        counts as not agreeing. Credit is its own checkbox: agreeing to share
+        never turns it on. The name box lists the saved characters and also
+        accepts a typed name, so a thrall's reports can credit a main that is
+        not saved in the app.
+        """
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        # Fit the screen both ways: the text scrolls only vertically.
+        screen = dialog.screen()
+        available_area = screen.availableGeometry() if screen else None
+        available = available_area.height() if available_area else 768
+        dialog_width = min(520, max(280, (available_area.width() if available_area else 1024) - 40))
+        dialog.setFixedWidth(dialog_width)
+        layout = QVBoxLayout(dialog)
+
+        # The text scrolls, so the controls below stay on screen with large
+        # fonts or a short screen.
+        text_box = QWidget()
+        text_layout = QVBoxLayout(text_box)
+        text_layout.setContentsMargins(0, 0, 0, 0)
+        heading_label = QLabel(heading)
+        heading_label.setWordWrap(True)
+        heading_label.setStyleSheet("font-weight: bold;")
+        text_layout.addWidget(heading_label)
+        terms = QLabel(REPORTING_CONSENT_TEXT)
+        terms.setWordWrap(True)
+        text_layout.addWidget(terms)
+        text_layout.addSpacing(8)  # the optional credit part starts here
+        explanation = QLabel(REPORT_CREDIT_EXPLANATION)
+        explanation.setWordWrap(True)
+        text_layout.addWidget(explanation)
+        text_scroll = QScrollArea()
+        text_scroll.setWidgetResizable(True)
+        text_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        text_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        text_scroll.setWidget(text_box)
+        layout.addWidget(text_scroll)
+
+        saved_enabled, saved_name = self._shown_report_credit()
+        # What the user is shown; a pending save may settle while the dialog
+        # is open, so an unchanged answer is judged against this, not later state.
+        self._consent_dialog_credit = (bool(saved_enabled), saved_name)
+        enabled_box = QCheckBox("Credit the locations I share to this character:")
+        enabled_box.setChecked(bool(saved_enabled))
+        layout.addWidget(enabled_box)
+
+        name_box = QComboBox()
+        name_box.setEditable(True)
+        name_box.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        name_box.lineEdit().setMaxLength(REPORT_CREDIT_MAX_LEN)
+        name_box.lineEdit().setPlaceholderText("Character name")
+        names = []
+        for character in getattr(self, "characters", None) or []:
+            name = clean_report_credit(character.get("name"))
+            if name and name not in names:
+                names.append(name)
+        name_box.addItems(names)
+        current = saved_name or (
+            clean_report_credit((getattr(self, "selected_character", None) or {}).get("name"))
+        )
+        name_box.setCurrentText(current or (names[0] if names else ""))
+        layout.addWidget(name_box)
+
+        # Qt sizes a window from its labels' unwrapped hints, which clips
+        # long wrapped text; reserve each label's wrapped height instead
+        # (leaving room for the scroll bar).
+        margins = layout.contentsMargins()
+        text_width = (dialog_width - margins.left() - margins.right()
+                      - dialog.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent))
+        for label in (heading_label, terms, explanation):
+            label.setMinimumHeight(label.heightForWidth(text_width))
+        # Show all the text when it fits; otherwise leave room on the screen
+        # for the credit controls, the buttons and the title bar.
+        controls = (enabled_box.sizeHint().height() + name_box.sizeHint().height()
+                    + QPushButton(agree_text).sizeHint().height() + 120)
+        text_scroll.setFixedHeight(max(80, min(text_box.sizeHint().height(), available - controls)))
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        agree_button = QPushButton(agree_text)
+        decline_button = QPushButton(decline_text)
+        buttons.addWidget(agree_button)
+        buttons.addWidget(decline_button)
+        layout.addLayout(buttons)
+
+        def update_state() -> None:
+            name_box.setEnabled(enabled_box.isChecked())
+            agree_button.setEnabled(
+                not enabled_box.isChecked() or bool(clean_report_credit(name_box.currentText()))
+            )
+
+        enabled_box.toggled.connect(update_state)
+        name_box.editTextChanged.connect(update_state)
+        agree_button.clicked.connect(dialog.accept)
+        decline_button.clicked.connect(dialog.reject)
+        (agree_button if agree_is_default else decline_button).setDefault(True)
+        update_state()
+
+        agreed = dialog.exec() == QDialog.DialogCode.Accepted
+        return agreed, enabled_box.isChecked(), name_box.currentText()
+
+    def _apply_consent_credit(self, enabled: bool, name: str) -> bool:
+        """Save the credit choice from the opt-in dialog; True when sharing may start.
+
+        False only when the user unchecked credit and the opt-out could be
+        stored neither in the marker file nor in the database: turning sharing
+        on then would credit reports with the old name after a restart
+        (CodeRabbit on #71).
+        """
+        clean_name = clean_report_credit(name)
+        wanted = (bool(enabled and clean_name), clean_name)
+        shown = getattr(self, "_consent_dialog_credit", None) or self._shown_report_credit()
+        self._consent_dialog_credit = None
+        marker = self._report_credit_off_marker()
+        # What is actually in effect now. A rename that failed while the dialog
+        # was open leaves the older name settled, so accepting the name the
+        # dialog showed must save it rather than resume sharing that credits
+        # the older name the user never saw (Codex on #71).
+        settled = self._shown_report_credit()
+        unchanged = wanted == shown
+        both_off = not wanted[0] and not shown[0]
+        # An opt-out held only in memory (neither the database nor the marker
+        # took it) is saved again even though the answer looks unchanged.
+        retry_unsaved_opt_out = (
+            not wanted[0] and self._credit_opt_out_held
+            and not (marker and os.path.exists(marker))
+        )
+        read_failed_off = not wanted[0] and getattr(self, "_credit_read_failed", False)
+        # With credit off the name box is only a prefill, so two offs match
+        # whatever each carries; saving then would store a name nobody chose
+        # and later dialogs would offer it (Devin on #71).
+        matches_settled = wanted == settled or (both_off and not settled[0])
+        if ((unchanged or both_off) and matches_settled
+                and not retry_unsaved_opt_out and not read_failed_off):
+            return True
+        self._start_report_credit_save(*wanted)
+        if not wanted[0] and not (marker and os.path.exists(marker)):
+            # The marker couldn't be written. Sharing is about to be saved as
+            # on, so store the opt-out now too: a crash before the worker's
+            # save must not restart with sharing on and the old credit on.
+            try:
+                stored = self._save_credit_off_now()
+            except Exception as e:
+                logging.error("Credit opt-out save failed: %s", type(e).__name__)
+                stored = False
+            if not stored:
+                # The opt-out exists nowhere durable. The caller keeps sharing
+                # off rather than start it with the credit the user just
+                # unchecked, which a restart would apply again.
+                return False
+        return True
+
+    def _save_credit_off_now(self) -> bool:
+        """Store only report_credit_enabled = 0; the worker saves the rest.
+
+        Takes the short settings-write lock, not the credit-save lock: a save
+        that already passed its sequence check re-checks it under this same
+        lock before it writes, so it cannot commit the enabled name after this
+        row and leave sharing on with the credit the user just turned off if
+        the app is killed before the newer worker runs (CodeRabbit on #71).
+        Holding it never waits for a report being sent. This path only runs
+        when the opt-out marker could not be written, so the database row is
+        the only durable record of the opt-out. Returns True when the row is
+        on disk, so the caller can keep sharing off rather than start it with
+        an opt-out that exists nowhere.
+        """
+        with self._credit_db_lock:
+            try:
+                with sqlite3.connect(DB_PATH) as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO settings (setting_name, setting_value)
+                        VALUES ('report_credit_enabled', 0)
+                        ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
+                        """
+                    )
+                    conn.commit()
+            except sqlite3.Error as e:
+                logging.error(f"Failed to save the credit opt-out: {e}")
+                return False
+        return True
+
+    def _start_report_credit_save(self, enabled: bool, name: str) -> None:
+        """Save the credit choice on a worker thread.
+
+        The save waits for any report already being sent (see
+        :meth:`_set_report_credit_choice`), which can take as long as that
+        request, so it must not run on the Qt thread. The result comes back
+        through :attr:`report_credit_saved`.
+
+        Saves apply in the order the user made them: each gets a sequence
+        number here, and a worker whose save was superseded skips it. An
+        opt-out is recorded in the marker file before the worker starts, so
+        it survives the app closing (or being killed) mid-save; the worker
+        thread is also non-daemon, so a normal exit waits for it.
+        """
+        clean_name = clean_report_credit(name)
+        self._credit_pending_choice = (bool(enabled and clean_name), clean_name)
+        with self._credit_marker_lock:
+            self._credit_save_seq += 1  # from here, reports go uncredited until it applies
+            seq = self._credit_save_seq
+            if not (enabled and clean_name):
+                self._credit_opt_out_held = True
+                self._write_report_credit_off_marker()
+        if not getattr(self, "_credit_save_connected", False):
+            self.report_credit_saved.connect(
+                self._on_report_credit_saved, Qt.ConnectionType.QueuedConnection
+            )
+            self._credit_save_connected = True
+
+        def _run() -> None:
+            with self._credit_save_lock:
+                if seq != self._credit_save_seq:
+                    # A later Save replaced this one. An opt-out is still
+                    # written unless a later save already reached the database,
+                    # so it holds even if that later save fails.
+                    if not (enabled and clean_name) and self._credit_saved_seq < seq:
+                        try:
+                            self._save_report_credit_locked(False, name, seq)
+                        except Exception as e:  # the marker written above still holds
+                            logging.error("Report credit save failed: %s", type(e).__name__)
+                    return
+                try:
+                    saved = self._save_report_credit_locked(enabled, name, seq)
+                except Exception as e:
+                    # Anything besides a database error (handled inside) must
+                    # still settle this save and warn the user; otherwise
+                    # reports stay uncredited for the session (AUD-073). Only
+                    # the type is logged so the credited name stays out.
+                    logging.error("Report credit save failed: %s", type(e).__name__)
+                    saved = False
+                    if self._credit_committed_seq == seq:
+                        # The database already holds this choice, so finish
+                        # applying it rather than warn that nothing changed.
+                        try:
+                            saved = self._finish_report_credit_save(
+                                bool(enabled and clean_name), clean_name, seq)
+                        except Exception as retry_error:
+                            logging.error("Report credit save failed: %s", type(retry_error).__name__)
+                self._credit_applied_seq = seq
+                if saved:
+                    self._credit_saved_seq = seq
+            self.report_credit_saved.emit(saved, bool(enabled), seq)
+
+        self._credit_save_thread = threading.Thread(target=_run, name="report-credit-save", daemon=False)
+        self._credit_save_thread.start()
+
+    def _on_report_credit_saved(self, saved: bool, wanted_enabled: bool, seq: int = 0) -> None:
+        """Qt thread: tell the user when a credit choice couldn't be saved."""
+        if saved or (seq and seq != self._credit_save_seq):
+            return  # saved, or a later Save replaced this one
+        if wanted_enabled and self._credit_opt_out_held:
+            marker = self._report_credit_off_marker()
+            message = "Could not save the credit setting, so credit stays off."
+            if not (marker and os.path.exists(marker)):
+                # The earlier opt-out never reached the database or the marker.
+                message += (
+                    " Turning credit off couldn't be recorded either, so it may "
+                    "turn back on after a restart; check the credit choice under "
+                    "Settings → Contribute Discovered Locations after restarting."
+                )
+        elif wanted_enabled:
+            message = "Could not save the credit setting, so it was not changed."
+        else:
+            message = (
+                "Credit is off now, but the setting couldn't be saved to the "
+                "database. It stays off after a restart unless that couldn't be "
+                "recorded either; check the credit choice under Settings → "
+                "Contribute Discovered Locations after restarting."
+            )
+        QMessageBox.warning(self, "Contribute Discovered Locations", message)
 
     def _get_or_create_client_id(self) -> str:
         """Return this install's anonymous reporting id, creating one if needed.
@@ -7709,6 +9455,14 @@ class DatabaseViewer(QDialog):
             "userbuildings", "shops", "guilds"
         ]
     }
+
+    # Columns that can hold a password or session cookie in plaintext (SQLite
+    # credential storage, or a legacy row whose keyring migration failed).
+    SECRET_COLUMNS = {
+        "characters": frozenset({"password"}),
+        "cookies": frozenset({"value"}),
+    }
+    HIDDEN_VALUE = "•••••• (hidden)"
 
     def __init__(self, db_connection, parent=None, color_mappings: dict | None = None) -> None:
         super().__init__(parent)
@@ -7776,8 +9530,12 @@ class DatabaseViewer(QDialog):
         table_widget.setColumnCount(len(column_names))
         table_widget.setHorizontalHeaderLabels(column_names)
 
+        hidden_columns = self.SECRET_COLUMNS.get(table_name, frozenset())
         for row_idx, row_data in enumerate(data):
             for col_idx, value in enumerate(row_data):
+                if column_names[col_idx] in hidden_columns and value not in (None, ""):
+                    # Never show stored passwords or cookie values on screen (CWE-200).
+                    value = self.HIDDEN_VALUE
                 if table_name == "shops" and column_names[col_idx] in {"Column", "Row"} and value == "NA":
                     value = ""
                 table_widget.setItem(row_idx, col_idx, QTableWidgetItem(str(value or "")))
@@ -8261,29 +10019,38 @@ class CSSCustomizationDialog(QDialog):
         try:
             with sqlite3.connect(DB_PATH) as conn:
                 cur = conn.cursor()
+                unchanged = css == (self._original_css or "").strip()
+                if unchanged and css_profile_file(conn, self.current_profile):
+                    # Applying a bundled theme as-is keeps it pointing at the
+                    # shipped file, so later app updates to that file apply.
+                    css = resolve_css_profile(conn, self.current_profile)
+                else:
+                    # An edited bundled theme becomes an ordinary stored profile.
+                    cur.execute(
+                        "DELETE FROM settings WHERE setting_name = ?",
+                        (CSS_PROFILE_FILE_PREFIX + self.current_profile,),
+                    )
+                    cur.execute(
+                        "DELETE FROM custom_css WHERE profile_name = ?",
+                        (self.current_profile,),
+                    )
 
-                # Clear existing rules
-                cur.execute(
-                    "DELETE FROM custom_css WHERE profile_name = ?",
-                    (self.current_profile,),
-                )
+                    rules = re.findall(
+                        r"([^{]+){([^}]+)}",
+                        css,
+                        re.DOTALL,
+                    )
 
-                rules = re.findall(
-                    r"([^{]+){([^}]+)}",
-                    css,
-                    re.DOTALL,
-                )
-
-                cur.executemany(
-                    """
-                    INSERT INTO custom_css (profile_name, element, value)
-                    VALUES (?, ?, ?)
-                    """,
-                    [
-                        (self.current_profile, sel.strip(), body.strip())
-                        for sel, body in rules
-                    ],
-                )
+                    cur.executemany(
+                        """
+                        INSERT INTO custom_css (profile_name, element, value)
+                        VALUES (?, ?, ?)
+                        """,
+                        [
+                            (self.current_profile, sel.strip(), body.strip())
+                            for sel, body in rules
+                        ],
+                    )
 
                 cur.execute(
                     """
@@ -8360,7 +10127,7 @@ class CSSCustomizationDialog(QDialog):
             with sqlite3.connect(DB_PATH) as conn:
                 cur = conn.cursor()
                 cur.execute("SELECT profile_name FROM css_profiles")
-                profiles = [r[0] for r in cur.fetchall()]
+                profiles = sorted((r[0] for r in cur.fetchall()), key=str.casefold)
             self.profile_dropdown.clear()
             self.profile_dropdown.addItems(profiles)
         except sqlite3.Error as e:
@@ -8406,9 +10173,31 @@ class CSSCustomizationDialog(QDialog):
                     "DELETE FROM custom_css WHERE profile_name = ?",
                     (profile,),
                 )
+                # Drop any bundled-file mapping. The seeded marker stays, so a
+                # deleted bundled theme is not recreated on the next launch.
+                cur.execute(
+                    "DELETE FROM settings WHERE setting_name = ?",
+                    (CSS_PROFILE_FILE_PREFIX + profile,),
+                )
+                # Deleting the active profile switches the app back to Default;
+                # otherwise every page load would ask for a profile that no
+                # longer exists and get no stylesheet.
+                cur.execute(
+                    "UPDATE settings SET setting_value = 'Default' "
+                    "WHERE setting_name = 'css_profile' AND setting_value = ?",
+                    (profile,),
+                )
+                was_active = cur.rowcount > 0
                 conn.commit()
             self._load_profiles()
             self.profile_dropdown.setCurrentText("Default")
+            if was_active and self.parent:
+                parent = cast("MainWindowType", self.parent)
+                # Same path as a profile switch: page CSS, minimap colors and
+                # the window palette all follow Default again.
+                parent.switch_css_profile("Default")
+                # Reload so the deleted theme's injected stylesheet is dropped.
+                parent.website_frame.reload()
         except sqlite3.Error as e:
             QMessageBox.critical(self, "Error", str(e))
 
@@ -8421,15 +10210,7 @@ class CSSCustomizationDialog(QDialog):
     def _load_css_from_db(self, profile: str) -> str:
         try:
             with sqlite3.connect(DB_PATH) as conn:
-                cur = conn.cursor()
-                cur.execute(
-                    "SELECT element, value FROM custom_css WHERE profile_name = ?",
-                    (profile,),
-                )
-                return "\n".join(
-                    f"{sel} {{ {val} }}"
-                    for sel, val in cur.fetchall()
-                )
+                return resolve_css_profile(conn, profile)
         except sqlite3.Error:
             return ""
 
@@ -8630,8 +10411,18 @@ class SetDestinationDialog(QDialog):
         self.populate_dropdown(self.bank_dropdown, bank_items, placeholder=self.DEST_PLACEHOLDER)
 
         # Columns/Rows
-        self.populate_dropdown(self.columns_dropdown, p.columns.keys(), placeholder=self.DEST_PLACEHOLDER)
-        self.populate_dropdown(self.rows_dropdown, p.rows.keys(), placeholder=self.DEST_PLACEHOLDER)
+        self.populate_dropdown(
+            self.columns_dropdown,
+            visible_street_names(p.columns),
+            placeholder=self.DEST_PLACEHOLDER,
+            sort_items=False,
+        )
+        self.populate_dropdown(
+            self.rows_dropdown,
+            visible_street_names(p.rows),
+            placeholder=self.DEST_PLACEHOLDER,
+            sort_items=False,
+        )
 
         # Direction
         self.populate_dropdown(self.directional_dropdown, ["On", "East", "South", "Southeast"], placeholder=self.DEST_PLACEHOLDER)
@@ -8674,10 +10465,21 @@ class SetDestinationDialog(QDialog):
             pass
         return items
 
-    def populate_dropdown(self, dropdown: QComboBox, items, placeholder: str) -> None:
+    def populate_dropdown(
+        self,
+        dropdown: QComboBox,
+        items,
+        placeholder: str,
+        *,
+        sort_items: bool = True,
+    ) -> None:
         dropdown.clear()
         dropdown.addItem(placeholder)
-        dropdown.addItems(sorted([str(item) for item in items]))
+        values = [str(item) for item in items]
+        # Alphabetical ignoring case, so lowercase names (a player's lair) and
+        # newly learned locations sort in place. Streets pass sort_items=False:
+        # ABC streets keep map order, numbered streets keep ID order.
+        dropdown.addItems(sorted(values, key=str.casefold) if sort_items else values)
 
     def populate_recent_destinations(self) -> None:
         """
@@ -8708,8 +10510,8 @@ class SetDestinationDialog(QDialog):
                     (character_id,),
                 )
 
-                inv_cols = {v: k for k, v in self.parent.columns.items()}
-                inv_rows = {v: k for k, v in self.parent.rows.items()}
+                inv_cols = canonical_street_names_by_coordinate(self.parent.columns)
+                inv_rows = canonical_street_names_by_coordinate(self.parent.rows)
 
                 for col, row in cursor.fetchall():
                     even_col = col - (col % 2)
@@ -8730,15 +10532,26 @@ class SetDestinationDialog(QDialog):
             logging.error(f"Failed to load recent destinations: {e}")
 
     def _get_building_name(self, cursor: sqlite3.Cursor, col: str, row: str) -> str | None:
+        col = canonical_street_label(col)
+        row = canonical_street_label(row)
         tables = ["banks", "guilds", "placesofinterest", "shops", "taverns", "transits", "userbuildings"]
+        col_aliases = street_aliases(col)
+        row_aliases = street_aliases(row)
+        col_marks = ", ".join("?" for _ in col_aliases)
+        row_marks = ", ".join("?" for _ in row_aliases)
         for table in tables:
             try:
                 cursor.execute(
-                    f"SELECT Name FROM `{table}` WHERE `Column` = ? AND `Row` = ?",
-                    (col, row),
+                    f"SELECT Name, `Column`, Row FROM `{table}` "
+                    f"WHERE `Column` IN ({col_marks}) AND Row IN ({row_marks})",
+                    [*col_aliases, *row_aliases],
                 )
-                if (res := cursor.fetchone()):
-                    return res[0]
+                for name, stored_col, stored_row in cursor.fetchall():
+                    if (
+                        canonical_street_label(stored_col) == col
+                        and canonical_street_label(stored_row) == row
+                    ):
+                        return name
             except sqlite3.Error:
                 continue
         return None
@@ -8773,8 +10586,6 @@ class SetDestinationDialog(QDialog):
             self.show_error_dialog("No Character", "Please select a character first.")
             return
 
-        self.parent.selected_route_label = None
-
         coords = self.get_selected_destination()
         if not coords:
             self.show_error_dialog("No Destination", "Please select a valid destination.")
@@ -8783,29 +10594,7 @@ class SetDestinationDialog(QDialog):
         character_id = self.parent.selected_character["id"]
 
         try:
-            with sqlite3.connect(DB_PATH) as conn:
-                cursor = conn.cursor()
-                cursor.execute(
-                    """
-                    INSERT OR REPLACE INTO destinations (character_id, col, row, timestamp)
-                    VALUES (?, ?, ?, datetime('now'))
-                    """,
-                    (character_id, coords[0], coords[1]),
-                )
-                conn.commit()
-
-            # Save to recent (parent implements)
-            if hasattr(self.parent, "save_to_recent_destinations"):
-                self.parent.save_to_recent_destinations(character_id, coords[0], coords[1])
-
-            # Reload destination (parent implements)
-            if hasattr(self.parent, "load_last_destination_for_character"):
-                self.parent.load_last_destination_for_character(character_id)
-            else:
-                self.parent.destination = coords
-
-            self.parent.update_minimap()
-            logging.info(f"Set destination for character {character_id} to {coords}")
+            self.parent.set_map_destination(character_id, coords)
             self.accept()
 
         except sqlite3.Error as e:
@@ -8927,10 +10716,13 @@ class SetDestinationDialog(QDialog):
 
             with sqlite3.connect(DB_PATH) as conn:
                 cursor = conn.cursor()
-                cursor.execute("SELECT Name, Coordinate FROM columns")
+                cursor.execute("SELECT Name, Coordinate FROM columns ORDER BY ID")
                 columns = {row[0]: row[1] for row in cursor.fetchall()}
-                cursor.execute("SELECT Name, Coordinate FROM rows")
+                cursor.execute("SELECT Name, Coordinate FROM rows ORDER BY ID")
                 rows = {row[0]: row[1] for row in cursor.fetchall()}
+
+                self.parent.columns = columns
+                self.parent.rows = rows
 
                 def to_coords(col_name: str, row_name: str) -> tuple[int, int]:
                     return (columns.get(col_name, 0) + 1, rows.get(row_name, 0) + 1)
@@ -9213,7 +11005,7 @@ class ShoppingListTool(QDialog):
             self.sqlite_cursor.execute(
                 "SELECT DISTINCT shop_name FROM shop_items"
             )
-            shops = [row[0] for row in self.sqlite_cursor.fetchall()]
+            shops = sorted((row[0] for row in self.sqlite_cursor.fetchall()), key=str.casefold)
             self.shop_combobox.addItems(shops)
         except sqlite3.Error as exc:
             logging.error("Failed to populate shop dropdown: %s", exc)
@@ -9611,7 +11403,7 @@ class DamageCalculator(QDialog):
                 if self._inventory_is_valid(inventory):
                     self.shops[shop] = inventory
 
-            self.shop_dropdown.addItems(sorted(self.shops.keys()))
+            self.shop_dropdown.addItems(sorted(self.shops.keys(), key=str.casefold))
 
             # Default to Discount Magic if present
             if "Discount Magic" in self.shops:
@@ -9961,59 +11753,36 @@ class PowersDialog(QDialog):
             self.set_destination_button.setEnabled(False)
             return
 
-        cursor = self.db_connection.cursor()
-        cursor.execute(
-            """
-            SELECT c.Coordinate, r.Coordinate
-            FROM guilds g
-            JOIN columns c ON g.Column = c.Name
-            JOIN rows r ON g.Row = r.Name
-            WHERE g.Name = ?
-            """,
-            (guild,),
-        )
-
-        if row := cursor.fetchone():
-            self._configure_destination_button(guild, row[0], row[1])
+        # Power descriptions use an apostrophe that the map's mission names omit.
+        if guild.startswith("Peacekeeper's Mission "):
+            guild = guild.replace("Peacekeeper's", "Peacekeepers", 1)
+        if coords := self.parent.guilds_coordinates.get(guild):
+            self._configure_destination_button(guild, *coords)
         else:
             self.set_destination_button.setEnabled(False)
 
     def _enable_nearest_peacekeeper_mission(self) -> None:
-        try:
-            cursor = self.db_connection.cursor()
-            cursor.execute(
-                """
-                SELECT c.Coordinate, r.Coordinate
-                FROM columns c
-                JOIN rows r
-                WHERE (c.Name = 'Emerald' AND r.Name IN ('67th', '33rd'))
-                   OR (c.Name = 'Unicorn' AND r.Name = '33rd')
-                """
-            )
-            missions = cursor.fetchall()
+        missions = {
+            name: (col, row)
+            for name, (col, row) in self.parent.guilds_coordinates.items()
+            if name.startswith("Peacekeepers Mission ") and col is not None and row is not None
+        }
+        if not missions:
+            # Keep Battle Cloak usable before the first guild feed refresh.
+            for number, (street, avenue) in enumerate(
+                (("Emerald", "67th"), ("Unicorn", "33rd"), ("Emerald", "33rd")), start=1
+            ):
+                col, row = self.parent.columns.get(street), self.parent.rows.get(avenue)
+                if col is not None and row is not None:
+                    missions[f"Peacekeepers Mission {number}"] = (col + 1, row + 1)
 
-            if missions:
-                closest = min(
-                    missions,
-                    key=lambda m: max(
-                        abs(m[0] - self.character_x),
-                        abs(m[1] - self.character_y),
-                    ),
-                )
-                self._configure_destination_button(
-                    "Peacekeeper's Mission",
-                    closest[0],
-                    closest[1],
-                )
-            else:
-                self.set_destination_button.setEnabled(False)
-
-        except sqlite3.Error as exc:
-            logging.error(
-                "Failed to find Peacekeeper's Mission: %s",
-                exc,
-            )
+        if not missions or self.character_x is None or self.character_y is None:
             self.set_destination_button.setEnabled(False)
+            return
+
+        current = (self.character_x + 1, self.character_y + 1)
+        name = min(missions, key=lambda mission: self.parent.calculate_ap_cost(current, missions[mission]))
+        self._configure_destination_button(name, *missions[name])
 
     def _configure_destination_button(
             self,
@@ -10042,7 +11811,35 @@ class PowersDialog(QDialog):
         col = self.set_destination_button.property("Column")
         row = self.set_destination_button.property("Row")
 
-        if not guild or not self.parent.selected_character:
+        # A guild can move (or its location expire) while this window is open.
+        # Use the map's current location; missions never move.
+        if guild and not str(guild).startswith("Peacekeepers Mission"):
+            # Apply any move whose time has passed (the timer may not have fired
+            # yet, e.g. right after resume) and any owed map reload, so an
+            # expired square is never saved.
+            self.parent.expire_moved_locations_now()
+            if getattr(self.parent, "_move_expiry_refresh_owed", False):
+                    QMessageBox.warning(
+                        self,
+                        "Location Refresh Pending",
+                        "Guild locations could not be refreshed. Try again shortly.",
+                    )
+                    return
+            current = self.parent.guilds_coordinates.get(guild)
+            if current is None:
+                QMessageBox.warning(
+                    self,
+                    "Location Unknown",
+                    f"{guild} has moved and its new location isn't known yet. "
+                    "Try Update Data or check the guild list later.",
+                )
+                return
+            if tuple(current) != (col, row):
+                self._configure_destination_button(guild, *current)
+                col = self.set_destination_button.property("Column")
+                row = self.set_destination_button.property("Row")
+
+        if not self.set_destination_button.isEnabled() or not guild or not self.parent.selected_character:
             QMessageBox.warning(
                 self,
                 "Error",
@@ -10053,20 +11850,7 @@ class PowersDialog(QDialog):
         character_id = self.parent.selected_character["id"]
 
         try:
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute(
-                    """
-                    INSERT OR REPLACE INTO destinations
-                    (character_id, col, row, timestamp)
-                    VALUES (?, ?, ?, datetime('now'))
-                    """,
-                    (character_id, col, row),
-                )
-                conn.commit()
-
-            self.parent.destination = (col, row)
-            self.parent.update_minimap()
+            self.parent.set_map_destination(character_id, (col, row))
 
             QMessageBox.information(
                 self,
@@ -10234,8 +12018,30 @@ class LogViewer(QDialog):
         if self.color_mappings:
             apply_theme_to_widget(self, self.color_mappings)
 
+    def _log_file_path(self, name: str) -> str | None:
+        """Resolve a log-list entry to a file inside the log directory.
+
+        Containment is checked on the resolved path, but the lexical path is
+        returned so deleting a listed symlink removes the link itself rather
+        than the file it points at.
+        """
+        filename = os.path.basename(name or "")
+        if not filename or filename in (".", ".."):
+            return None
+        root = os.path.realpath(self.log_directory)
+        resolved = os.path.realpath(os.path.join(root, filename))
+        try:
+            if os.path.commonpath((resolved, root)) != root:
+                return None
+        except ValueError:
+            return None
+        return os.path.join(self.log_directory, filename)
+
     def load_log(self, item: QListWidgetItem):
-        file_path = os.path.join(self.log_directory, item.text())
+        file_path = self._log_file_path(item.text())
+        if file_path is None:
+            QMessageBox.critical(self, "Error", "Invalid log file name.")
+            return
         try:
             with open(file_path, 'r', encoding='utf-8') as f:
                 self.current_log_lines = f.readlines()
@@ -10258,7 +12064,10 @@ class LogViewer(QDialog):
             return
 
         filename = selected_item.text()
-        file_path = os.path.join(self.log_directory, filename)
+        file_path = self._log_file_path(filename)
+        if file_path is None:
+            QMessageBox.critical(self, "Error", "Invalid log file name.")
+            return
 
         confirm = QMessageBox.warning(
             self, "WARNING!",
@@ -10361,7 +12170,7 @@ class DiscordServerDialog(QDialog):
             with sqlite3.connect(self.db_path) as conn:
                 cursor = conn.cursor()
                 cursor.execute(
-                    "SELECT name, invite_link FROM discord_servers ORDER BY name ASC"
+                    "SELECT name, invite_link FROM discord_servers ORDER BY name COLLATE NOCASE ASC"
                 )
                 servers = cursor.fetchall()
 

@@ -17,8 +17,15 @@ a { color:#8ecbff; }
 <h1>Linux installation and troubleshooting</h1>
 <p>RBC Community Map is tested on Linux Mint Cinnamon. The application uses PySide6 and Qt WebEngine for the embedded browser, and uses the desktop Secret Service through <code>keyring</code> for saved passwords and session cookies.</p>
 
+<h2>Packaged release</h2>
+<p>Each release on the <a href="https://github.com/JELollis/RBC-Map/releases">releases page</a> publishes packages for Debian/Ubuntu, Fedora and Arch that bundle Python and the Qt libraries, so no virtual environment is needed. Every download is a <code>.zip</code>; unzip it and install the package inside with your package manager so the remaining system libraries are resolved:</p>
+<pre><code>sudo apt install ./RBC-Map-&lt;version&gt;-amd64.deb
+sudo dnf install ./rbc-map-&lt;version&gt;-&lt;release&gt;.x86_64.rpm
+sudo pacman -U rbc-map-&lt;version&gt;-&lt;release&gt;-x86_64.pkg.tar.zst</code></pre>
+<p>Replace the placeholders with the release you downloaded; the Fedora and Arch file names also carry the distribution's own release tag. Unlock the desktop keyring before the first launch, as described under <strong>Keyring setup</strong> below. The source instructions on this page remain the alternative for other distributions and for development.</p>
+
 <h2>Install the system packages</h2>
-<p>Linux Mint 22.x and Ubuntu 24.04 do not provide the required PySide6 + Qt WebEngine modules as native packages. Install the runtime libraries below, then install the pinned Python wheels in a virtual environment:</p>
+<p>Linux Mint 22.x and Ubuntu 24.04 do not provide the required PySide6 + Qt WebEngine modules as native packages. Install the runtime libraries below, then install the Python packages from <code>requirements.txt</code> in a virtual environment:</p>
 <pre><code>sudo apt update
 sudo apt install -y python3 python3-pip python3-venv \
   ca-certificates libsqlite3-0 libssl3t64 libglib2.0-0t64 \
@@ -59,7 +66,7 @@ sudo apt install -y python3 python3-pip python3-venv \
 <pre><code>python3 -m venv ~/.venvs/rbc-map
 ~/.venvs/rbc-map/bin/python -m pip install --upgrade pip
 ~/.venvs/rbc-map/bin/python -m pip install -r requirements.txt
-~/.venvs/rbc-map/bin/python main_1.0.5.py</code></pre>
+~/.venvs/rbc-map/bin/python main_1.0.6.py</code></pre>
 <p>Using a virtual environment avoids conflicts with a distribution-managed Python. If the distribution blocks system-wide pip installation, do not remove that protection; use the virtual environment instead. <code>--break-system-packages</code> is appropriate only for a disposable test machine.</p>
 
 <h2>Package-name alternatives</h2>
@@ -76,7 +83,7 @@ sudo apt install -y python3 python3-pip python3-venv \
 <h2>Credential-store fallback</h2>
 <div class="warning"><strong>Warning:</strong> the SQLite profile stores saved passwords and session cookies in plaintext. Use it only when the OS credential store cannot be made available, and do not share or commit its data directory.</div>
 <pre><code>source ~/.venvs/rbc-map/bin/activate
-RBC_MAP_CREDENTIAL_STORAGE=sqlite python main_1.0.5.py</code></pre>
+RBC_MAP_CREDENTIAL_STORAGE=sqlite python main_1.0.6.py</code></pre>
 <p>This uses a separate <code>RBC-Map-SQLite</code> data directory. Add the characters again in that profile. Remove the environment variable to return to the normal keyring-backed profile.</p>
 
 <h2>Virtual machines and software rendering</h2>
@@ -84,7 +91,7 @@ RBC_MAP_CREDENTIAL_STORAGE=sqlite python main_1.0.5.py</code></pre>
 
 <h2>Quick verification</h2>
 <pre><code>~/.venvs/rbc-map/bin/python -c "import PySide6, keyring; print(PySide6.__version__); print(keyring.get_keyring())"
-~/.venvs/rbc-map/bin/python -m py_compile main_1.0.5.py
+~/.venvs/rbc-map/bin/python -m py_compile main_1.0.6.py
 ~/.venvs/rbc-map/bin/python tools/check_credential_store.py</code></pre>
 <p>Run the checks from a source checkout. A working Mint setup normally reports a chained keyring containing Secret Service/libsecret backends. The credential-store checker uses fakes and does not replace a live GUI sign-in test.</p>
 </body>

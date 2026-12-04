@@ -1,0 +1,587 @@
+"""Regression checks for clearing shop/guild locations at their move time (AUD-057)."""
+
+from __future__ import annotations
+
+import ast
+import logging
+import sqlite3
+import tempfile
+import threading
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from entry_point import main_path
+from location_name_helpers import load_location_name_helpers, load_server_timestamp_helpers
+
+
+MAIN = main_path()
+TREE = ast.parse(MAIN.read_text(encoding="utf-8"))
+MODULE_FUNCTIONS = {
+    "utc_now_text", "ensure_mover_learned_at", "table_move_time", "expire_moved_locations", "next_move_time",
+}
+MODULE_CONSTANTS = {"MOVER_TABLES", "MOVE_TIME_FORMAT", "MOVE_EXPIRY_RECHECK_MS", "BUILDING_CLASS_MAP", "MAP_DATA_LOCK"}
+
+MOVE = "2026-12-02 03:40:00"
+BEFORE = "2026-12-02 03:00:00"
+AFTER = "2026-12-02 04:00:00"
+
+
+def _namespace(**extra) -> dict:
+    nodes = [n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name in MODULE_FUNCTIONS]
+    nodes += [
+        n for n in TREE.body
+        if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) and n.targets[0].id in MODULE_CONSTANTS
+    ]
+    assert len(nodes) == len(MODULE_FUNCTIONS) + len(MODULE_CONSTANTS), "move-time helpers missing"
+    namespace = {"sqlite3": sqlite3, "datetime": datetime, "timezone": timezone, "logging": logging,
+                 "Lock": threading.Lock}
+    load_location_name_helpers(namespace)
+    load_server_timestamp_helpers(namespace)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MAIN), "exec"), namespace)
+    namespace.update(extra)  # test overrides (e.g. a fixed clock) win over the real helpers
+    return namespace
+
+
+def _class_method(name: str) -> ast.FunctionDef:
+    cls = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == "RBCCommunityMap")
+    return next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == name)
+
+
+def _db() -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(f"""
+        CREATE TABLE shops (ID INTEGER PRIMARY KEY, Name TEXT UNIQUE, `Column` TEXT, Row TEXT,
+                            next_update TEXT, last_scraped TEXT, learned_at TEXT);
+        CREATE TABLE guilds (ID INTEGER PRIMARY KEY, Name TEXT UNIQUE, `Column` TEXT, Row TEXT,
+                             next_update TEXT, last_scraped TEXT, learned_at TEXT);
+        CREATE TABLE settings (setting_name TEXT PRIMARY KEY, setting_value TEXT);
+        INSERT INTO shops (Name, `Column`, Row, next_update, learned_at) VALUES
+            ('Feed Shop', 'Vexation', '16th', '{MOVE}', NULL),
+            ('Seen Before Move', 'Umbrella', '27th', '{MOVE}', '{BEFORE}'),
+            ('Seen After Move', 'Anguish', '71st', '{MOVE}', '{AFTER}'),
+            ('Unknown Shop', 'NA', 'NA', '{MOVE}', NULL);
+        INSERT INTO guilds (Name, `Column`, Row, next_update, learned_at) VALUES
+            ('Thieves Guild 1', 'Vexation', '16th', '2026-12-06 00:00:00', NULL),
+            ('Peacekeepers Mission 1', 'Emerald', '67th', '2026-11-01 00:00:00', NULL);
+    """)
+    return conn
+
+
+def _locations(conn, table):
+    return {name: (col, row) for name, col, row in conn.execute(f"SELECT Name, `Column`, Row FROM {table}")}
+
+
+def check_expiry() -> None:
+    ns = _namespace()
+    conn = _db()
+    assert not ns["expire_moved_locations"](conn, "2026-12-02 03:39:59"), "nothing expires before the move time"
+    assert _locations(conn, "shops")["Feed Shop"] == ("Vexation", "16th")
+
+    assert ns["expire_moved_locations"](conn, AFTER)
+    shops = _locations(conn, "shops")
+    assert shops["Feed Shop"] == ("NA", "NA"), "feed locations from before the move are cleared"
+    assert shops["Seen Before Move"] == ("NA", "NA"), "locations seen before the move are cleared"
+    assert shops["Seen After Move"] == ("Anguish", "71st"), "locations seen after the move are kept"
+    guilds = _locations(conn, "guilds")
+    assert guilds["Thieves Guild 1"] == ("Vexation", "16th"), "guilds have their own, later move time"
+    assert guilds["Peacekeepers Mission 1"] == ("Emerald", "67th"), "missions never move"
+    assert not ns["expire_moved_locations"](conn, AFTER), "running again changes nothing"
+
+    assert ns["next_move_time"](conn, AFTER) == "2026-12-06 00:00:00", "the guild move is next"
+
+    # A sync writing at the same moment: its rows carry the new move time and
+    # must not be cleared by the old one (each row is judged on its own deadline).
+    conn.execute("UPDATE shops SET `Column` = 'Cobalt', Row = '28th', next_update = '2026-12-02 09:40:00', "
+                 "learned_at = NULL WHERE Name = 'Feed Shop'")
+    conn.execute("UPDATE shops SET `Column` = 'Cobalt', Row = '29th' WHERE Name = 'Seen Before Move'")
+    ns["expire_moved_locations"](conn, AFTER)
+    shops = _locations(conn, "shops")
+    assert shops["Feed Shop"] == ("Cobalt", "28th"), "a freshly synced row survives an expiry at the same time"
+    assert shops["Seen Before Move"] == ("NA", "NA"), "an old row is still cleared"
+
+    # A row found only in game (no move time of its own) uses the table's.
+    conn.execute("INSERT INTO shops (Name, `Column`, Row, learned_at) VALUES ('Found In Game', 'Ivy', '1st', ?)",
+                 (BEFORE,))
+    ns["expire_moved_locations"](conn, "2026-12-02 09:40:01")
+    assert _locations(conn, "shops")["Found In Game"] == ("NA", "NA")
+    assert ns["next_move_time"](conn, "2026-12-07 00:00:00") is None
+
+
+def check_learned_at_column() -> None:
+    ns = _namespace()
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE shops (Name TEXT, `Column` TEXT, Row TEXT, next_update TEXT)")
+    conn.execute("CREATE TABLE guilds (Name TEXT, `Column` TEXT, Row TEXT, next_update TEXT)")
+    ns["ensure_mover_learned_at"](conn)
+    ns["ensure_mover_learned_at"](conn)  # idempotent
+    for table in ("shops", "guilds"):
+        assert "learned_at" in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def check_sightings_are_stamped() -> None:
+    ns = _namespace(utc_now_text=lambda: AFTER)
+    exec(compile(ast.Module(body=[_class_method("_upsert_mover")], type_ignores=[]), str(MAIN), "exec"), ns)
+    upsert = ns["_upsert_mover"].__func__
+    conn = _db()
+    cur = conn.cursor()
+    assert upsert(cur, "shops", "Feed Shop", "Vexation", "16th") is None, "same spot: no move reported"
+    assert upsert(cur, "shops", "New Shop", "Anguish", "71st") == "inserted"
+    stamped = dict(conn.execute("SELECT Name, learned_at FROM shops"))
+    assert stamped["Feed Shop"] == AFTER, "confirming a location re-stamps it"
+    assert stamped["New Shop"] == AFTER
+
+
+def check_sync_keeps_newer_learned_locations() -> None:
+    ns = _namespace(DB_PATH=None)
+    conn = _db()
+    ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+    exec(compile(ast.Module(body=[_class_method("update_database_with_json")], type_ignores=[]), str(MAIN), "exec"), ns)
+    # A learned shop the feed doesn't list yet, seen after the snapshot.
+    conn.execute(
+        "INSERT INTO shops (Name, `Column`, Row, learned_at) VALUES ('Only Learned', 'Chagrin', '29th', ?)", (AFTER,)
+    )
+    conn.execute(
+        "INSERT INTO shops (Name, `Column`, Row, learned_at) "
+        "VALUES ('Same Second', 'Ivy', '1st', '2026-12-02 03:50:00')"
+    )
+    conn.commit()  # the app's sync always starts on a fresh connection
+    snapshot = {
+        "last_updated": "2026-12-02 03:50:00 UTC",
+        "shops_next_update": "2026-12-02 09:40:00",
+        "guilds_next_update": "2026-12-06 00:00:00",
+        "shops": {
+            "a": {"display": "Feed Shop", "column": "Cobalt", "row": "28th"},
+            "b": {"display": "Seen Before Move", "column": "Cobalt", "row": "29th"},
+            "c": {"display": "Seen After Move", "column": "Cobalt", "row": "30th"},
+            # The tie disagrees with the local sighting, which must still win.
+            "d": {"display": "Same Second", "column": "Cobalt", "row": "31st"},
+        },
+        "guilds": {},
+    }
+    window = SimpleNamespace(_move_expiry_refresh_owed=False, _map_data_generation=0)
+    ns["update_database_with_json"](window, snapshot)
+    assert window._move_expiry_refresh_owed is True, (
+        "a committed sync owes a map reload at once, so a save before the reload refreshes first"
+    )
+    assert window._map_data_generation == 2, "the sync bumps the generation before and after its commit"
+
+    # A UI reload that starts after the sync's first bump and reads the old rows
+    # just before the commit sees an unchanged generation and settles the debt;
+    # the sync must re-mark it after committing, or the map stays stale.
+    exec(compile(ast.Module(body=[_class_method("_reload_owed_map")], type_ignores=[]), str(MAIN), "exec"), ns)
+    racing = SimpleNamespace(_move_expiry_refresh_owed=False, _map_data_generation=0,
+                             refresh_map_data_from_db=Mock(return_value=True))
+    racing._reload_owed_map = lambda: ns["_reload_owed_map"](racing)
+
+    class CommitRace:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return self.inner.__exit__(*exc)
+
+        def commit(self):
+            # The sync must already owe the reload here, or a save in this window
+            # (which reloads only when owed, like expire_moved_locations_now) would
+            # use the old map once the commit lands.
+            assert racing._move_expiry_refresh_owed is True, "the reload is owed before the commit"
+            if racing._move_expiry_refresh_owed:  # the same guard as the real pass
+                racing._reload_owed_map()  # reads before the commit, after the first bump
+            assert racing._move_expiry_refresh_owed is False, "the racing reload saw no generation change"
+            self.inner.commit()
+
+    ns["sqlite3"] = SimpleNamespace(connect=lambda _: CommitRace(conn), Error=sqlite3.Error)
+    ns["update_database_with_json"](racing, snapshot)
+    racing.refresh_map_data_from_db.assert_called_once()
+    assert racing._move_expiry_refresh_owed is True, "a reload that read just before the commit leaves it owed"
+    ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+    shops = _locations(conn, "shops")
+    assert shops["Feed Shop"] == ("Cobalt", "28th"), "the feed wins where nothing newer was seen"
+    assert shops["Seen Before Move"] == ("Cobalt", "29th"), "a sighting older than the snapshot loses"
+    assert shops["Seen After Move"] == ("Anguish", "71st"), "a sighting newer than the snapshot is kept"
+    assert shops["Only Learned"] == ("Chagrin", "29th"), "a newer sighting the feed lacks is kept"
+    assert shops["Same Second"] == ("Ivy", "1st"), "local sightings win second-precision ties"
+    (kept_next,) = conn.execute("SELECT next_update FROM shops WHERE Name = 'Only Learned'").fetchone()
+    assert kept_next == "2026-12-02 09:40:00", "kept rows expire at the new move time"
+
+
+def check_timer_and_refresh() -> None:
+    ns = _namespace(DB_PATH=None)
+    conn = _db()
+    ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+    timers = []
+
+    class FakeTimer:
+        def __init__(self, _parent):
+            self.timeout = SimpleNamespace(connect=lambda fn: None)
+            self.started = None
+            timers.append(self)
+
+        def setSingleShot(self, _flag):
+            pass
+
+        def stop(self):
+            self.started = None
+
+        def start(self, ms):
+            self.started = ms
+
+    ns["QTimer"] = FakeTimer
+    ns["utc_now_text"] = lambda: AFTER
+    methods = [_class_method("expire_moved_locations_now"), _class_method("_schedule_move_expiry"),
+               _class_method("_reload_owed_map")]
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), ns)
+    window = SimpleNamespace(refresh_map_data_from_db=Mock())
+    window._reload_owed_map = lambda: ns["_reload_owed_map"](window)
+    window._schedule_move_expiry = lambda *a, **k: ns["_schedule_move_expiry"](window, *a, **k)
+    window.expire_moved_locations_now = lambda: ns["expire_moved_locations_now"](window)
+    ns["expire_moved_locations_now"](window)
+    window.refresh_map_data_from_db.assert_called_once()
+    assert timers and timers[0].started is not None, "the timer is armed for the next (guild) move"
+
+    soon = (datetime.now(timezone.utc) + timedelta(seconds=20)).strftime("%Y-%m-%d %H:%M:%S")
+    ns["_schedule_move_expiry"](window, soon)
+    assert 15_000 <= timers[0].started <= 22_000, timers[0].started
+    later = (datetime.now(timezone.utc) + timedelta(hours=5)).strftime("%Y-%m-%d %H:%M:%S")
+    ns["_schedule_move_expiry"](window, later)
+    assert timers[0].started == 60_000, "waits re-check the wall clock every minute (sleep-safe)"
+    ns["_schedule_move_expiry"](window, None)
+    assert timers[0].started is None
+
+    # A database error (e.g. a long lock) re-arms a retry instead of stopping.
+    ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.OperationalError("locked")), Error=sqlite3.Error)
+    ns["expire_moved_locations_now"](window)
+    assert timers[0].started == 60_000, "a failed expiry check retries in a minute"
+
+    assert window._move_expiry_refresh_owed is True, "after a DB error the clear may have committed"
+
+    # The real map reload swallows database errors; it must report the failure
+    # so the reload stays owed and is retried, even if nothing new is cleared.
+    conn2 = _db()
+    ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn2, Error=sqlite3.Error)
+    window._move_expiry_refresh_owed = False
+    reads = Mock(side_effect=[sqlite3.OperationalError("database is locked"), (None,) * 14])
+    refresh_ns = dict(ns, load_data=reads)
+    exec(compile(ast.Module(body=[_class_method("refresh_map_data_from_db")], type_ignores=[]), str(MAIN), "exec"),
+         refresh_ns)
+    window.apply_minimap_colors_from_css = Mock()
+    window.update_minimap = Mock()
+    window.character_x = window.character_y = None
+    window.refresh_map_data_from_db = lambda: refresh_ns["refresh_map_data_from_db"](window)
+    ns["expire_moved_locations_now"](window)  # clears; the real reload hits a locked DB
+    assert window._move_expiry_refresh_owed is True, "a failed reload stays owed"
+    assert timers[0].started <= 60_000
+    ns["expire_moved_locations_now"](window)  # nothing new to clear; the owed reload runs
+    assert reads.call_count == 2, "the owed reload is retried"
+    assert window._move_expiry_refresh_owed is False, "only a successful reload clears the debt"
+
+    # A sync that commits while the reload reads (startup worker) may leave the
+    # reload holding old rows: it must stay owed, and the next pass reloads.
+    def reload_overlapping_sync():
+        window._move_expiry_refresh_owed = True  # the sync marks before committing
+        window._map_data_generation = getattr(window, "_map_data_generation", 0) + 1
+        window._map_data_generation += 1  # ... and commits after this read
+        return True
+
+    window.refresh_map_data_from_db = reload_overlapping_sync
+    window._move_expiry_refresh_owed = True
+    ns["expire_moved_locations_now"](window)
+    assert window._move_expiry_refresh_owed is True, "a reload that overlapped a sync commit stays owed"
+    window.refresh_map_data_from_db = Mock(return_value=True)
+    ns["expire_moved_locations_now"](window)
+    window.refresh_map_data_from_db.assert_called_once()
+    assert window._move_expiry_refresh_owed is False, "the next reload after the sync settles it"
+
+    # A retry waits less than a minute when a move is due sooner.
+    soon = (datetime.now(timezone.utc) + timedelta(seconds=20)).strftime("%Y-%m-%d %H:%M:%S")
+    ns["_schedule_move_expiry"](window, soon, retry=True)
+    assert timers[0].started <= 22_000, timers[0].started
+
+
+def check_first_pass_with_nothing_to_clear() -> None:
+    """The normal launch: initialize_database already cleared old spots, so the
+    window's first expiry pass clears nothing. It must not need any state that
+    only a clear or an error would have set."""
+    ns = _namespace(DB_PATH=None)
+    conn = _db()
+    ns["expire_moved_locations"](conn, AFTER)  # as initialize_database does at startup
+    ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
+    ns["utc_now_text"] = lambda: AFTER
+    started = []
+    ns["QTimer"] = lambda _parent: SimpleNamespace(
+        timeout=SimpleNamespace(connect=lambda fn: None), setSingleShot=lambda flag: None,
+        stop=lambda: None, start=started.append,
+    )
+    methods = [_class_method("expire_moved_locations_now"), _class_method("_schedule_move_expiry")]
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), ns)
+
+    class FreshWindow:  # no expiry attributes set yet
+        refresh_map_data_from_db = Mock()
+
+    window = FreshWindow()
+    window._schedule_move_expiry = lambda *a, **k: ns["_schedule_move_expiry"](window, *a, **k)
+    window.expire_moved_locations_now = lambda: ns["expire_moved_locations_now"](window)
+    ns["expire_moved_locations_now"](window)  # must not raise
+    window.refresh_map_data_from_db.assert_not_called()
+    assert started, "the timer is still armed for the next move"
+
+    init = ast.unparse(_class_method("__init__"))
+    assert init.index("self._move_expiry_refresh_owed = False") < init.index("expire_moved_locations_now"), (
+        "the constructor sets the flag before the first expiry pass"
+    )
+
+
+def check_sync_takes_write_lock() -> None:
+    sync = ast.unparse(_class_method("update_database_with_json"))
+    lock = sync.index("BEGIN IMMEDIATE")
+    assert lock < sync.index("learned_at >= ?"), "the write lock is taken before sightings are read"
+    assert lock < sync.index("SET `Column` = 'NA'"), "and before the reset"
+
+
+def check_sync_preserves_concurrent_sighting() -> None:
+    """Run the sync and an in-game sighting on two real connections at once.
+
+    The sync is paused just after it takes its write lock. A second connection
+    then saves a sighting, which must wait for the sync and land afterwards,
+    so it is neither read too early nor wiped by the reset.
+    """
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        db_path = str(Path(tmp) / "race.db")
+        setup = sqlite3.connect(db_path)
+        setup.executescript(f"""
+            CREATE TABLE shops (ID INTEGER PRIMARY KEY, Name TEXT UNIQUE, `Column` TEXT, Row TEXT,
+                                next_update TEXT, last_scraped TEXT, learned_at TEXT);
+            CREATE TABLE guilds (ID INTEGER PRIMARY KEY, Name TEXT UNIQUE, `Column` TEXT, Row TEXT,
+                                 next_update TEXT, last_scraped TEXT, learned_at TEXT);
+            CREATE TABLE settings (setting_name TEXT PRIMARY KEY, setting_value TEXT);
+            INSERT INTO shops (Name, `Column`, Row, next_update) VALUES ('Raced Shop', 'Vexation', '16th', '{MOVE}');
+        """)
+        setup.commit()
+        setup.close()
+
+        locked, proceed = threading.Event(), threading.Event()
+
+        class PausingCursor:
+            def __init__(self, cursor):
+                self._cursor = cursor
+
+            def execute(self, sql, *args):
+                self._cursor.execute(sql, *args)
+                if sql.strip() == "BEGIN IMMEDIATE":
+                    locked.set()
+                    assert proceed.wait(10), "test timed out"
+                return self
+
+            def __getattr__(self, name):
+                return getattr(self._cursor, name)
+
+        class PausingConnection:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                result = self._conn.__exit__(*exc)
+                self._conn.close()
+                return result
+
+            def cursor(self):
+                return PausingCursor(self._conn.cursor())
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+        ns = _namespace(DB_PATH=db_path)
+        ns["sqlite3"] = SimpleNamespace(connect=lambda path: PausingConnection(sqlite3.connect(path)), Error=sqlite3.Error)
+        exec(compile(ast.Module(body=[_class_method("update_database_with_json")], type_ignores=[]), str(MAIN), "exec"), ns)
+        snapshot = {
+            "last_updated": "2026-12-02 03:50:00 UTC",
+            "shops_next_update": "2026-12-02 09:40:00",
+            "guilds_next_update": "2026-12-06 00:00:00",
+            "shops": {"a": {"display": "Raced Shop", "column": "Cobalt", "row": "28th"}},
+            "guilds": {},
+        }
+        errors = []
+
+        def run_sync():
+            try:
+                ns["update_database_with_json"](SimpleNamespace(), snapshot)
+            except Exception as e:  # surfaced by the assertions below
+                errors.append(e)
+
+        def save_sighting():  # what _upsert_mover does from the UI thread
+            try:
+                with sqlite3.connect(db_path, timeout=10) as conn:
+                    conn.execute(
+                        "UPDATE shops SET `Column` = 'Anguish', Row = '71st', learned_at = ? WHERE Name = 'Raced Shop'",
+                        (AFTER,),
+                    )
+            except Exception as e:
+                errors.append(e)
+
+        sync = threading.Thread(target=run_sync)
+        sync.start()
+        assert locked.wait(10), "the sync must take its write lock before reading sightings"
+        sighting = threading.Thread(target=save_sighting)
+        sighting.start()
+        sighting.join(0.5)
+        assert sighting.is_alive(), "a sighting must wait while the sync holds the lock"
+        proceed.set()
+        sync.join(10)
+        sighting.join(10)
+        assert not errors, errors
+
+        check = sqlite3.connect(db_path)
+        (col, row), = check.execute("SELECT `Column`, Row FROM shops WHERE Name = 'Raced Shop'").fetchall()
+        check.close()
+        assert (col, row) == ("Anguish", "71st"), "the concurrent sighting lands after the sync and survives"
+
+
+class _Button:
+    def __init__(self, **props):
+        self.props, self.enabled = dict(props), True
+
+    def property(self, name):
+        return self.props.get(name)
+
+    def setProperty(self, name, value):
+        self.props[name] = value
+
+    def isEnabled(self):
+        return self.enabled
+
+    def setEnabled(self, flag):
+        self.enabled = flag
+
+
+def check_power_reference_uses_current_location() -> None:
+    cls = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == "PowersDialog")
+    methods = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in {"set_destination", "_configure_destination_button"}]
+    ns = {"QMessageBox": Mock(), "sqlite3": sqlite3, "logging": logging}
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), ns)
+
+    def dialog(guilds):
+        parent = SimpleNamespace(guilds_coordinates=guilds, selected_character={"id": 1}, set_map_destination=Mock(),
+                                 expire_moved_locations_now=Mock())
+        d = SimpleNamespace(parent=parent, set_destination_button=_Button(guild="Thieves Guild 1", Column=111, Row=51))
+        d._configure_destination_button = lambda guild, col, row: ns["_configure_destination_button"](d, guild, col, row)
+        return d
+
+    moved = dialog({"Thieves Guild 1": (120, 60)})
+    ns["set_destination"](moved)
+    moved.parent.set_map_destination.assert_called_once_with(1, (120, 60)), "saves the guild's current spot"
+    # Every guild save applies any passed move first, even with no reload owed
+    # (the timer may not have fired yet, e.g. right after resume).
+    moved.parent.expire_moved_locations_now.assert_called_once_with()
+
+    # Expiry must run before the save decision: if it clears the guild (its move
+    # time passed before the timer fired), the old square is not saved.
+    ns["QMessageBox"].reset_mock()
+    lapsed = dialog({"Thieves Guild 1": (111, 51)})
+    lapsed.parent.expire_moved_locations_now.side_effect = lambda: lapsed.parent.guilds_coordinates.clear()
+    ns["set_destination"](lapsed)
+    lapsed.parent.set_map_destination.assert_not_called()
+    assert ns["QMessageBox"].warning.called, "a guild cleared by the save-time expiry is not saved"
+
+    ns["QMessageBox"].reset_mock()
+    expired = dialog({})
+    ns["set_destination"](expired)
+    expired.parent.set_map_destination.assert_not_called()
+    assert ns["QMessageBox"].warning.called, "an expired guild location is not saved"
+
+    unchanged = dialog({"Thieves Guild 1": (111, 51)})
+    ns["set_destination"](unchanged)
+    unchanged.parent.set_map_destination.assert_called_once_with(1, (111, 51))
+
+    pending = dialog({"Thieves Guild 1": (111, 51)})
+    pending.parent._move_expiry_refresh_owed = True
+    pending.parent.expire_moved_locations_now = Mock()
+    ns["set_destination"](pending)
+    pending.parent.expire_moved_locations_now.assert_called_once()
+    pending.parent.set_map_destination.assert_not_called()
+
+    def refresh_successfully():
+        pending.parent._move_expiry_refresh_owed = False
+        pending.parent.guilds_coordinates = {"Thieves Guild 1": (120, 60)}
+
+    pending.parent.expire_moved_locations_now.side_effect = refresh_successfully
+    ns["set_destination"](pending)
+    pending.parent.set_map_destination.assert_called_once_with(1, (120, 60))
+
+    expired_after_retry = dialog({"Thieves Guild 1": (111, 51)})
+    expired_after_retry.parent._move_expiry_refresh_owed = True
+
+    def refresh_expired():
+        expired_after_retry.parent._move_expiry_refresh_owed = False
+        expired_after_retry.parent.guilds_coordinates = {}
+
+    expired_after_retry.parent.expire_moved_locations_now = refresh_expired
+    ns["set_destination"](expired_after_retry)
+    expired_after_retry.parent.set_map_destination.assert_not_called()
+
+
+def check_wiring() -> None:
+    expire_now = ast.unparse(_class_method("expire_moved_locations_now"))
+    assert expire_now.index("BEGIN IMMEDIATE") < expire_now.index("utc_now_text()"), (
+        "the expiry clock is read after the write lock, so a long lock wait across a move counts"
+    )
+    init = ast.unparse(_class_method("__init__"))
+    assert init.index("expire_moved_locations_now") < init.index("_start_startup_update"), (
+        "launch clears expired locations before the background fetch"
+    )
+    for method in ("_on_startup_update_finished", "update_data"):
+        source = ast.unparse(_class_method(method))
+        assert "expire_moved_locations_now" in source, f"{method} must re-arm expiry"
+        # The reload owed by the sync stays owed unless it is current, so the next save or pass retries it.
+        assert "self._reload_owed_map()" in source, f"{method} must settle the post-sync reload via _reload_owed_map"
+    sync = ast.unparse(_class_method("update_database_with_json"))
+    settle = ast.unparse(_class_method("_reload_owed_map"))
+    assert "with MAP_DATA_LOCK:" in settle, "the generation compare and the flag update are one locked step"
+    commit = sync.index("conn.commit()")
+    assert sync.index("self._move_expiry_refresh_owed = True") < commit, (
+        "the reload is owed before the sync commits, so no save can see new data with an old map"
+    )
+    after = sync[commit:]
+    assert "self._map_data_generation += 1" in after and "self._move_expiry_refresh_owed = True" in after, (
+        "the sync bumps the generation and re-marks the reload after committing"
+    )
+    # A failing dropdown refresh must not skip the reload or the expiry re-arm.
+    ns = {"logging": Mock()}
+    exec(compile(ast.Module(body=[_class_method("_on_startup_update_finished")], type_ignores=[]), str(MAIN), "exec"), ns)
+    window = SimpleNamespace(
+        refresh_all_dropdowns=Mock(side_effect=RuntimeError("combo gone")),
+        _reload_owed_map=Mock(), expire_moved_locations_now=Mock(), _set_status=Mock(),
+    )
+    ns["_on_startup_update_finished"](window, True, "done")
+    window._reload_owed_map.assert_called_once()
+    window.expire_moved_locations_now.assert_called_once()
+    initialize = ast.unparse(next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "initialize_database"))
+    assert "ensure_mover_learned_at" in initialize and "expire_moved_locations" in initialize
+
+
+def main() -> None:
+    check_expiry()
+    check_learned_at_column()
+    check_sightings_are_stamped()
+    check_sync_keeps_newer_learned_locations()
+    check_timer_and_refresh()
+    check_first_pass_with_nothing_to_clear()
+    check_sync_takes_write_lock()
+    check_sync_preserves_concurrent_sighting()
+    check_power_reference_uses_current_location()
+    check_wiring()
+    print("move-expiry checks passed")
+
+
+if __name__ == "__main__":
+    main()

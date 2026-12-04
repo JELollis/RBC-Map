@@ -1,2 +1,9 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Compiled help and screenshots are binary: a line-ending rewrite would corrupt them.
+*.chm -text
+*.docx -text
+*.pdf -text
+*.epub -text
+*.png -text
