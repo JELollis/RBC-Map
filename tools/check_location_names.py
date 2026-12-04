@@ -16,7 +16,7 @@ from types import MethodType, SimpleNamespace
 from bs4 import BeautifulSoup
 
 from entry_point import main_path
-from location_name_helpers import load_location_name_helpers
+from location_name_helpers import load_location_name_helpers, load_server_timestamp_helpers
 
 MAIN = main_path()
 TREE = ast.parse(MAIN.read_text(encoding="utf-8"))
@@ -199,6 +199,7 @@ def check_learning(ns: dict) -> None:
                                           "MOVER_TABLES": ("shops", "guilds"),
                                           "MAP_DATA_LOCK": __import__("threading").Lock(), "DB_PATH": None,
                                           "BUILDING_CLASS_MAP": ns["BUILDING_CLASS_MAP"]})
+    load_server_timestamp_helpers(sync_ns)
     exec(compile(ast.Module(body=[_class_method("RBCCommunityMap", "update_database_with_json")],
                             type_ignores=[]), str(MAIN), "exec"), sync_ns)
     feed_db = _cleanup_db()
