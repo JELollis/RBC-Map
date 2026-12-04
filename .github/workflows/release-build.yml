@@ -184,6 +184,8 @@ jobs:
           if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
             throw "Expected a valid timestamped signature on '$env:SIGNED_FILE': $($signature.StatusMessage)"
           }
+          $hash = (Get-FileHash -LiteralPath $env:SIGNED_FILE -Algorithm SHA256).Hash
+          "SIGNED_APP_SHA256=$hash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Install NSIS
         run: choco install nsis --yes --no-progress
       - name: Build NSIS installer
@@ -196,6 +198,18 @@ jobs:
           if (-not $makensisPath) { throw "NSIS compiler not found after installation" }
           & $makensisPath /DVERSION=${{ env.RELEASE_VERSION }} /DDIST="${{ github.workspace }}\build\windows\main_${{ env.RELEASE_VERSION }}.dist" "tools/packaging/RBC Community Map.nsi"
           if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
+      # Packaging must not have changed the signed executable it bundled.
+      - name: Re-verify bundled application after packaging
+        shell: pwsh
+        env:
+          SIGNED_FILE: build/windows/main_${{ env.RELEASE_VERSION }}.dist/RBC Community Map.exe
+        run: |
+          $signature = Get-AuthenticodeSignature -LiteralPath $env:SIGNED_FILE
+          if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
+            throw "Signature on '$env:SIGNED_FILE' is no longer valid after packaging: $($signature.StatusMessage)"
+          }
+          $hash = (Get-FileHash -LiteralPath $env:SIGNED_FILE -Algorithm SHA256).Hash
+          if ($hash -ne $env:SIGNED_APP_SHA256) { throw "'$env:SIGNED_FILE' changed during packaging" }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-installer-unsigned
