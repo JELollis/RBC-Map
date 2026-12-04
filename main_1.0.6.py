@@ -3641,6 +3641,7 @@ class RBCCommunityMap(QMainWindow):
         self._credit_saved_seq = 0  # last credit save that reached the database
         self._credit_committed_seq = 0  # last worker save whose database commit finished
         self._credit_pending_choice = (False, "")  # what that last Save asked for
+        self._credit_consent_blocking_seq = 0  # consent-enabled sharing waits on this save
         # Guards the save sequence together with the opt-out marker, so an
         # older save can't remove a marker a newer opt-out just wrote.
         self._credit_marker_lock = threading.Lock()
@@ -9266,6 +9267,11 @@ class RBCCommunityMap(QMainWindow):
                 and not retry_unsaved_opt_out and not read_failed_off):
             return True
         self._start_report_credit_save(*wanted)
+        # The caller enables sharing before this save lands. If an
+        # enabled-credit save then fails, _on_report_credit_saved turns
+        # sharing back off so reports cannot resume under the older stored
+        # name the user just replaced in the dialog.
+        self._credit_consent_blocking_seq = self._credit_save_seq if wanted[0] else 0
         if not wanted[0] and not (marker and os.path.exists(marker)):
             # The marker couldn't be written. Sharing is about to be saved as
             # on, so store the opt-out now too: a crash before the worker's
@@ -9381,6 +9387,15 @@ class RBCCommunityMap(QMainWindow):
         """Qt thread: tell the user when a credit choice couldn't be saved."""
         if saved or (seq and seq != self._credit_save_seq):
             return  # saved, or a later Save replaced this one
+        sharing_stopped = False
+        if (wanted_enabled and seq
+                and seq == getattr(self, "_credit_consent_blocking_seq", 0)
+                and self.location_reporting_enabled):
+            # Consent enabled sharing contingent on this save; it failed, so
+            # reports would resume credited to the older stored name.
+            self._credit_consent_blocking_seq = 0
+            self.toggle_location_reporting(False)
+            sharing_stopped = True
         if wanted_enabled and self._credit_opt_out_held:
             marker = self._report_credit_off_marker()
             message = "Could not save the credit setting, so credit stays off."
@@ -9399,6 +9414,11 @@ class RBCCommunityMap(QMainWindow):
                 "database. It stays off after a restart unless that couldn't be "
                 "recorded either; check the credit choice under Settings → "
                 "Contribute Discovered Locations after restarting."
+            )
+        if sharing_stopped:
+            message += (
+                " Location sharing was turned back off so reports are not "
+                "credited to the previous name; please try again."
             )
         QMessageBox.warning(self, "Contribute Discovered Locations", message)
 

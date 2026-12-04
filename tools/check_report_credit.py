@@ -759,6 +759,56 @@ def check_stale_dialog_name_is_saved() -> None:
     assert ns["posts"][-1]["reports"][0]["credit"] == "Main B"
 
 
+def check_failed_consent_credit_save_turns_sharing_off() -> None:
+    """CodeRabbit on #82: agreeing to share with a renamed credit must not
+    leave sharing on under the older stored name when the save fails."""
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    window.location_reporting_enabled = False
+    toggles = []
+
+    def _toggle(enabled):
+        toggles.append(enabled)
+        window.location_reporting_enabled = bool(enabled)
+
+    window.toggle_location_reporting = _toggle
+
+    # Settled credit is Main A; the dialog the user agreed to showed Main B.
+    assert window.save_report_credit(True, "Main A")
+    window._consent_dialog_credit = (True, "Main B")
+    assert window._apply_consent_credit(True, "Main B") is True
+    window.toggle_location_reporting(True)  # what the consent caller does
+    assert window.location_reporting_enabled is True
+    seq = window._credit_save_seq
+    assert window._credit_consent_blocking_seq == seq
+
+    # The rename save fails (database locked); the older name stays settled.
+    good = ns["sqlite3"]
+    ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
+                                    Error=sqlite3.Error)
+    _send_all(ns)
+    ns["sqlite3"] = good
+    assert window.report_credit_choice == (True, "Main A")
+
+    # The save's result arrives: sharing must not resume under Main A.
+    window._on_report_credit_saved(False, True, seq)
+    assert window.location_reporting_enabled is False
+    assert toggles[-1] is False
+    assert window._credit_consent_blocking_seq == 0
+
+    # A later unrelated failed save does not touch sharing.
+    window.toggle_location_reporting(True)
+    ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
+                                    Error=sqlite3.Error)
+    window._start_report_credit_save(True, "Main C")
+    other_seq = window._credit_save_seq
+    _send_all(ns)
+    ns["sqlite3"] = good
+    window._on_report_credit_saved(False, True, other_seq)
+    assert window.location_reporting_enabled is True, "non-consent saves do not stop sharing"
+
+
 def check_unchecked_credit_saves_no_name() -> None:
     """Devin on #71: with credit unchecked the name box is only a prefill, so
     agreeing must not store that character and offer it next time."""
@@ -1013,6 +1063,7 @@ def main() -> None:
     check_consent_opt_out_saved_before_sharing()
     check_old_save_cannot_undo_opt_out()
     check_stale_dialog_name_is_saved()
+    check_failed_consent_credit_save_turns_sharing_off()
     check_unchecked_credit_saves_no_name()
     check_failed_credit_read_saves_the_off_it_shows()
     check_opt_out_without_storage_keeps_sharing_off()

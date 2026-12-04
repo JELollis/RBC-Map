@@ -1257,3 +1257,6 @@ were never released separately; their changes ship here as 1.0.5.
   CHM keeps its links. A new `tools/check_help_bundle.py` check now runs in
   CI and verifies the help sources, the `.hhp`/`.hhc` topic lists and the
   four exported files.
+- Agreeing to share discovered locations with a renamed reporter credit no
+  longer leaves sharing on under the previous name when the rename cannot be
+  saved; sharing turns back off instead, with a warning that says so.
