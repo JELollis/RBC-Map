@@ -104,7 +104,7 @@ def _window(namespace: dict, conn: sqlite3.Connection):
     window._credit_opt_out_held = False
     window._credit_pending_choice = (False, "")
     window._credit_consent_blocking_seq = 0
-    window._credit_consent_blocked = False
+    window._credit_consent_blocked_seq = 0
     window.report_credit_choice = window._load_report_credit()
     window._seen_buildings = set()
     return window
@@ -792,7 +792,7 @@ def check_failed_consent_credit_save_turns_sharing_off() -> None:
     _send_all(ns)
     ns["sqlite3"] = good
     assert window.report_credit_choice == (True, "Main A")
-    assert window._credit_consent_blocked is True, "sends are blocked before the save settles"
+    assert window._credit_consent_blocked_seq == seq, "sends are blocked before the save settles"
 
     # A batch sent in the gap before the Qt handler runs goes out uncredited
     # rather than under the older name.
@@ -807,7 +807,7 @@ def check_failed_consent_credit_save_turns_sharing_off() -> None:
     assert window.location_reporting_enabled is False
     assert toggles[-1] is False
     assert window._credit_consent_blocking_seq == 0
-    assert window._credit_consent_blocked is False
+    assert window._credit_consent_blocked_seq == 0
 
     # A later unrelated failed save does not touch sharing.
     window.toggle_location_reporting(True)
@@ -819,6 +819,21 @@ def check_failed_consent_credit_save_turns_sharing_off() -> None:
     ns["sqlite3"] = good
     window._on_report_credit_saved(False, True, other_seq)
     assert window.location_reporting_enabled is True, "non-consent saves do not stop sharing"
+
+    # If sharing was already off when the failed consent save lands, the
+    # block still clears so later saves are not stuck uncredited.
+    window.location_reporting_enabled = False
+    window._consent_dialog_credit = (True, "Main B")
+    assert window._apply_consent_credit(True, "Main B") is True
+    fail_seq = window._credit_save_seq
+    ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
+                                    Error=sqlite3.Error)
+    _send_all(ns)
+    ns["sqlite3"] = good
+    assert window._credit_consent_blocked_seq == fail_seq
+    window._on_report_credit_saved(False, True, fail_seq)
+    assert window._credit_consent_blocked_seq == 0
+    assert window.location_reporting_enabled is False, "sharing stays off"
 
 
 def check_unchecked_credit_saves_no_name() -> None:

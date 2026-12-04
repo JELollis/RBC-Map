@@ -3642,7 +3642,7 @@ class RBCCommunityMap(QMainWindow):
         self._credit_committed_seq = 0  # last worker save whose database commit finished
         self._credit_pending_choice = (False, "")  # what that last Save asked for
         self._credit_consent_blocking_seq = 0  # consent-enabled sharing waits on this save
-        self._credit_consent_blocked = False  # a failed consent save: sends go uncredited until sharing stops
+        self._credit_consent_blocked_seq = 0  # failed consent save seq: sends stay uncredited until a newer save applies or sharing stops
         # Guards the save sequence together with the opt-out marker, so an
         # older save can't remove a marker a newer opt-out just wrote.
         self._credit_marker_lock = threading.Lock()
@@ -7200,8 +7200,9 @@ class RBCCommunityMap(QMainWindow):
                 enabled, name = self.report_credit_choice
                 # While a credit save is pending (the user may just have
                 # opted out), reports go uncredited until it finishes.
+                blocked_seq = getattr(self, "_credit_consent_blocked_seq", 0)
                 settled = (self._credit_save_seq == self._credit_applied_seq
-                           and not getattr(self, "_credit_consent_blocked", False))
+                           and not (blocked_seq and blocked_seq == self._credit_applied_seq))
                 held_off = self._credit_opt_out_held
                 credit = name if enabled and settled and not held_off and (enabled, name) == built_choice else ""
                 # A fresh body per send, so nothing shares the batched payload.
@@ -9268,12 +9269,11 @@ class RBCCommunityMap(QMainWindow):
         if ((unchanged or both_off) and matches_settled
                 and not retry_unsaved_opt_out and not read_failed_off):
             return True
-        self._start_report_credit_save(*wanted)
+        self._start_report_credit_save(*wanted, block_on_failure=bool(wanted[0]))
         # The caller enables sharing before this save lands. If an
         # enabled-credit save then fails, _on_report_credit_saved turns
         # sharing back off so reports cannot resume under the older stored
         # name the user just replaced in the dialog.
-        self._credit_consent_blocking_seq = self._credit_save_seq if wanted[0] else 0
         if not wanted[0] and not (marker and os.path.exists(marker)):
             # The marker couldn't be written. Sharing is about to be saved as
             # on, so store the opt-out now too: a crash before the worker's
@@ -9320,7 +9320,8 @@ class RBCCommunityMap(QMainWindow):
                 return False
         return True
 
-    def _start_report_credit_save(self, enabled: bool, name: str) -> None:
+    def _start_report_credit_save(self, enabled: bool, name: str,
+                                  block_on_failure: bool = False) -> None:
         """Save the credit choice on a worker thread.
 
         The save waits for any report already being sent (see
@@ -9342,6 +9343,10 @@ class RBCCommunityMap(QMainWindow):
             if not (enabled and clean_name):
                 self._credit_opt_out_held = True
                 self._write_report_credit_off_marker()
+            if block_on_failure and enabled and clean_name:
+                # Registered before the worker starts so a fast failure can
+                # never slip past the check inside _run.
+                self._credit_consent_blocking_seq = seq
         if not getattr(self, "_credit_save_connected", False):
             self.report_credit_saved.connect(
                 self._on_report_credit_saved, Qt.ConnectionType.QueuedConnection
@@ -9379,12 +9384,13 @@ class RBCCommunityMap(QMainWindow):
                             logging.error("Report credit save failed: %s", type(retry_error).__name__)
                 if (not saved and enabled and clean_name
                         and seq == getattr(self, "_credit_consent_blocking_seq", 0)):
-                    # A consent-enabled credit save failed: block credited
-                    # sends before this save counts as settled, so a batch in
-                    # flight cannot post the older stored name while the Qt
-                    # handler is still queued to turn sharing off.
+                    # A consent-enabled credit save failed: record the block
+                    # before this save counts as settled, so a batch in flight
+                    # cannot post the older stored name while the Qt handler is
+                    # still queued to turn sharing off. The block is tied to
+                    # this seq: it expires by itself once a newer save applies.
                     with self._report_send_lock:
-                        self._credit_consent_blocked = True
+                        self._credit_consent_blocked_seq = seq
                 self._credit_applied_seq = seq
                 if saved:
                     self._credit_saved_seq = seq
@@ -9399,20 +9405,24 @@ class RBCCommunityMap(QMainWindow):
             return  # saved, or a later Save replaced this one
         sharing_stopped = False
         if (wanted_enabled and seq
-                and seq == getattr(self, "_credit_consent_blocking_seq", 0)
-                and self.location_reporting_enabled):
+                and seq == getattr(self, "_credit_consent_blocking_seq", 0)):
             # Consent enabled sharing contingent on this save; it failed, so
             # reports would resume credited to the older stored name.
             self._credit_consent_blocking_seq = 0
-            self.toggle_location_reporting(False)
-            action = getattr(self, "reporting_action", None)
-            if action is not None:
-                action.blockSignals(True)
-                action.setChecked(False)
-                action.blockSignals(False)
+            if self.location_reporting_enabled:
+                self.toggle_location_reporting(False)
+                action = getattr(self, "reporting_action", None)
+                if action is not None:
+                    action.blockSignals(True)
+                    action.setChecked(False)
+                    action.blockSignals(False)
+                sharing_stopped = True
             with self._report_send_lock:
-                self._credit_consent_blocked = False
-            sharing_stopped = True
+                # Safe to lift the block even with sharing off: sends are
+                # gated by location_reporting_enabled, and re-enabling goes
+                # through a fresh unsettled save or a choice the user just
+                # re-confirmed in the dialog.
+                self._credit_consent_blocked_seq = 0
         if wanted_enabled and self._credit_opt_out_held:
             marker = self._report_credit_off_marker()
             message = "Could not save the credit setting, so credit stays off."
