@@ -74,7 +74,8 @@ def _load_function(name):
 
 
 def _make_db(conn) -> None:
-    conn.execute('CREATE TABLE shops (Name TEXT PRIMARY KEY, "Column" TEXT, Row TEXT, learned_at TEXT)')
+    conn.execute("CREATE TABLE settings (setting_name TEXT PRIMARY KEY, setting_value BLOB)")
+    conn.execute('CREATE TABLE shops (Name TEXT PRIMARY KEY, "Column" TEXT, Row TEXT, learned_at TEXT, next_update TEXT)')
     conn.commit()
 
 

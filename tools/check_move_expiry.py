@@ -363,6 +363,11 @@ def check_retained_deadline_does_not_become_the_default() -> None:
             "INSERT INTO shops (Name, `Column`, Row, next_update, learned_at) VALUES (?, ?, ?, ?, ?)",
             ("Retained Shop", "Ivy", "1st", later_move, BEFORE),
         )
+        conn.execute(
+            "INSERT INTO shops (Name, `Column`, Row, next_update, learned_at) VALUES (?, ?, ?, ?, ?)",
+            ("Re-observed Shop", "Ivy", "1st", later_move, BEFORE),
+        )
+        ns["ensure_mover_schedule_triggers"](conn)
         conn.commit()
         ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
         window = SimpleNamespace(_move_expiry_refresh_owed=False, _map_data_generation=0)
@@ -371,9 +376,13 @@ def check_retained_deadline_does_not_become_the_default() -> None:
             "shops_next_update": MOVE,
         })
         assert upsert(conn.cursor(), "shops", "New Shop", "Anguish", "71st") == "inserted"
+        ns["utc_now_text"] = lambda: "2026-12-02 03:20:00"
+        assert upsert(conn.cursor(), "shops", "Re-observed Shop", "Ivy", "1st") is None
+        assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = 'shops_move_deadline'").fetchone() == (MOVE,)
         assert ns["expire_moved_locations"](conn, MOVE)
         shops = _locations(conn, "shops")
         assert shops["New Shop"] == ("NA", "NA"), "the feed deadline applies to new sightings"
+        assert shops["Re-observed Shop"] == ("NA", "NA"), "a fresh sighting takes the feed deadline"
         assert shops["Retained Shop"] == ("Ivy", "1st"), "the retained deadline applies only to its own row"
         assert ns["next_move_time"](conn, BEFORE) == MOVE, "arm the timer for the earlier feed deadline"
         assert ns["next_move_time"](conn, MOVE) == later_move, "then arm the timer for the retained deadline"

@@ -313,7 +313,10 @@ def _mover_default_deadline_sql(table: str) -> str:
 
 
 def _mover_sighting_deadline_sql(table: str) -> str:
-    """Use a row's deadline only if the sighting predates it."""
+    """Use a row deadline for older sightings, or fall back to the feed schedule.
+
+    Fresh observations clear the row deadline when the feed has a schedule entry.
+    """
     return (
         "COALESCE(CASE WHEN learned_at IS NULL OR learned_at < next_update "
         f"THEN next_update END, {_mover_default_deadline_sql(table)})"
@@ -7104,6 +7107,25 @@ class RBCCommunityMap(QMainWindow):
             f"UPDATE {table} SET `Column`=?, Row=?, learned_at=? WHERE Name=?",
             (col, row, seen_at, name),
         )
+        # Read the schedule after the coordinate write takes the write lock.
+        # A fresh sighting follows the feed, even if the coordinates match.
+        # Without a schedule entry, keep legacy row deadlines for MAX fallback.
+        schedule_key = f"{table}_move_deadline"
+        schedule = cur.execute(
+            "SELECT setting_value FROM settings WHERE setting_name = ?", (schedule_key,),
+        ).fetchone()
+        if schedule is not None:
+            cur.execute(
+                f"UPDATE {table} SET next_update = NULL WHERE Name = ? AND next_update IS NOT NULL",
+                (name,),
+            )
+            if cur.rowcount:
+                # The compatibility trigger invalidates the schedule on row
+                # deadline writes. Restore it within this same transaction.
+                cur.execute(
+                    "INSERT OR REPLACE INTO settings (setting_name, setting_value) VALUES (?, ?)",
+                    (schedule_key, schedule[0]),
+                )
         if (existing_col, existing_row) != (col, row):
             logging.debug(f"Updated {singular} coords: {name} -> {col} & {row}")
             return "updated"

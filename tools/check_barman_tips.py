@@ -75,8 +75,9 @@ def _namespace(conn: sqlite3.Connection, connect=None) -> dict:
 def _db() -> sqlite3.Connection:
     conn = sqlite3.connect(":memory:")
     conn.executescript("""
-        CREATE TABLE shops (ID INTEGER PRIMARY KEY, Name TEXT UNIQUE, `Column` TEXT, Row TEXT, learned_at TEXT);
-        CREATE TABLE guilds (ID INTEGER PRIMARY KEY, Name TEXT UNIQUE, `Column` TEXT, Row TEXT, learned_at TEXT);
+        CREATE TABLE shops (ID INTEGER PRIMARY KEY, Name TEXT UNIQUE, `Column` TEXT, Row TEXT, learned_at TEXT, next_update TEXT);
+        CREATE TABLE guilds (ID INTEGER PRIMARY KEY, Name TEXT UNIQUE, `Column` TEXT, Row TEXT, learned_at TEXT, next_update TEXT);
+        CREATE TABLE settings (setting_name TEXT PRIMARY KEY, setting_value BLOB);
         INSERT INTO shops (Name, `Column`, Row) VALUES
             ('Checkers Pawn Shop', 'NA', 'NA'),
             ('Scrolls R Us', 'Steel', '2nd'),
