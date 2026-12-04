@@ -1229,6 +1229,12 @@ were never released separately; their changes ship here as 1.0.5.
   locked): the opt-out is kept in a small file beside the database, and if
   that fails too, the app says the setting may turn back on at restart.
 - Bumped the version to 1.0.6; the entry point is now `main_1.0.6.py`.
+- The Database Viewer no longer shows stored passwords or session-cookie
+  values; those cells read "•••••• (hidden)".
+- Minimap textures from a theme are only downloaded over https, only when the
+  server sends an image, and only up to 4 MB.
+- One malformed entry in the community-buildings feed is now skipped on its
+  own instead of discarding the whole merge.
 - The PDF, Word and EPUB help no longer contain dead links. Splitting the
   guide into one topic per section had turned 35 cross-section references into
   links to a page that is never generated, so they did nothing when clicked;
