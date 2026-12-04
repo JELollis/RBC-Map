@@ -1,6 +1,7 @@
 """Regression checks for update-database validation and error propagation."""
 
 import ast
+import email.utils
 import gc
 import logging
 import os
@@ -1342,6 +1343,83 @@ def timestamp_advanced_ignores_invalid_baseline(_root: Path) -> None:
     assert ns["_parse_server_timestamp"](near) is not None
 
 
+def server_clock_judges_server_timestamps(root: Path) -> None:
+    """Server timestamps are checked against the API's HTTP Date, not this PC."""
+    ns = load_server_timestamp_helpers({})
+    server_now = ns["_response_server_now"]
+
+    class Response:
+        def __init__(self, date=None, payload=None):
+            self.headers = {} if date is None else {"Date": date}
+            self._payload = payload
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self._payload
+
+    assert server_now(Response("Fri, 04 Dec 2026 17:42:00 GMT")) == datetime(2026, 12, 4, 17, 42, 0)
+    for bad in (None, "", "not a date", "Fri, 04 Dec 2026 17:42:00"):
+        assert server_now(Response(bad)) is None, bad
+    assert server_now(object()) is None
+
+    # locations.json keeps the response's server time; a feed can't set it.
+    tree = ast.parse(MAIN.read_text(encoding="utf-8"))
+    fetch_nodes = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in ("_fetch_locations_json", "_fetch_location_update_v2")
+    ]
+    assert len(fetch_nodes) == 2
+    responses = []
+    ns.update({
+        "UPDATE_LOCATIONS_URL": "locations", "UPDATE_REFRESH_URL": "refresh",
+        "REFRESH_POLL_INTERVAL_SECONDS": 0, "logging": logging, "time": __import__("time"),
+        "requests": SimpleNamespace(get=lambda *a, **k: responses.pop(0), post=lambda *a, **k: responses.pop(0)),
+    })
+    exec(compile(ast.Module(body=fetch_nodes, type_ignores=[]), str(MAIN), "exec"), ns)
+    responses.append(Response("Fri, 04 Dec 2026 17:42:00 GMT", {"last_updated": "x", "_server_now": "1999-01-01 00:00:00"}))
+    fetched = ns["_fetch_locations_json"](5)
+    assert fetched["_server_now"] == "2026-12-04 17:42:00", fetched
+    responses.append(Response(None, {"last_updated": "x", "_server_now": "2099-01-01 00:00:00"}))
+    assert "_server_now" not in ns["_fetch_locations_json"](5), "a feed-supplied server time is dropped"
+
+    # A PC clock an hour slow would call this cooldown value "in the future"
+    # and treat it as untrusted; the server's Date says it is current, so it
+    # is ordered normally (newer than local, so it is fetched).
+    hour_ahead = (datetime.now(timezone.utc) + timedelta(hours=1)).replace(tzinfo=None)
+    server_value = hour_ahead.strftime("%Y-%m-%d %H:%M:%S UTC")
+    older_local = (hour_ahead - timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S UTC")
+    date_header = email.utils.format_datetime(hour_ahead.replace(tzinfo=timezone.utc), usegmt=True)
+    assert ns["_parse_server_timestamp"](server_value) is None, "the local clock would reject it"
+    assert ns["_parse_server_timestamp"](server_value, server_now(Response(date_header))) is not None
+    responses.extend([
+        Response(date_header, {"status": "cooldown", "last_updated": older_local}),
+    ])
+    assert ns["_fetch_location_update_v2"](5, "", 0, server_value) is None, (
+        "an older cooldown value is still recognised as older under server time")
+    assert not responses
+
+    # The database writer uses the snapshot's server time: with this PC an
+    # hour slow, a fresh snapshot still becomes the watermark.
+    db = root / "server-clock.db"
+    make_database(db)
+    buildings = {"bank": {"kind": "bank", "name": "Server Bank", "column": "A", "row": "1st"}}
+    FakeMap(db).update({
+        "shops": {"s": {"display": "Clock Shop", "column": "C", "row": "3rd"}}, "guilds": {},
+        "buildings": buildings, "last_updated": server_value,
+        "_server_now": hour_ahead.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute(
+            "SELECT setting_value FROM settings WHERE setting_name = 'locations_last_updated'"
+        ).fetchone() == (server_value,), "server time, not the slow PC clock, validates the snapshot"
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Clock Shop'").fetchone() == ("C",)
+    finally:
+        conn.close()
+
+
 def startup_close_waits_for_worker(_root: Path) -> None:
     if not _qt_widgets():
         raise AssertionError("Qt is required for the startup shutdown check")
@@ -1434,6 +1512,7 @@ for case in (
     untrusted_revision_never_becomes_a_watermark,
     invalid_shared_timestamp_is_not_stored,
     timestamp_advanced_ignores_invalid_baseline,
+    server_clock_judges_server_timestamps,
     startup_close_waits_for_worker,
     manual_update_reports_database_failure,
     startup_worker_reports_database_failure,

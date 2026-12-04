@@ -1307,3 +1307,6 @@ were never released separately; their changes ship here as 1.0.5.
   sites makes requests to them, like the Fern theme.
 - Arriving on a hidden guild at the northern city limits is now learned at
   every minimap zoom, not only at zoom 3.
+- Map data timestamps are now checked against the server's clock (the time
+  it reports with each download) instead of this PC's clock, so a PC clock
+  that is wrong can no longer make fresh shop and guild data look invalid.
