@@ -38,6 +38,9 @@ and the unsigned installer) is kept for 30 days,
 the longest an environment approval can wait, so an approval given late still
 finds its input. If a run outlives them anyway, start a new Release build run;
 re-running only the signing job cannot bring back an expired artifact.
+Each intermediate upload overwrites an artifact of the same name, so a failed
+job can be re-run in the same run even if an earlier attempt uploaded part of
+its output.
 
 1. In the Azure Artifact Signing account, create a **Public Trust** certificate
    profile linked to the approved individual identity.
