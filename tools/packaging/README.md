@@ -33,6 +33,10 @@ build never runs where the signing identity is available:
 Both signatures must be valid and timestamped before the artifact is uploaded.
 If the `windows-release` environment requires reviewers, a release run asks
 for approval twice, once for each signing job.
+The unsigned build outputs and the unsigned installer are kept for 30 days,
+the longest an environment approval can wait, so an approval given late still
+finds its input. If a run outlives them anyway, start a new Release build run;
+re-running only the signing job cannot bring back an expired artifact.
 
 1. In the Azure Artifact Signing account, create a **Public Trust** certificate
    profile linked to the approved individual identity.
