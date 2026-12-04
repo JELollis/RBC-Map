@@ -922,6 +922,33 @@ def untrusted_timestamp_keeps_the_known_deadline(root: Path) -> None:
     assert kept == ("C", "3rd", deadline), kept
 
 
+def untrusted_snapshot_does_not_replace_the_known_deadline(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    deadline = (
+        datetime.now(timezone.utc) + timedelta(minutes=30)
+    ).strftime("%Y-%m-%d %H:%M:%S")
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO shops (Name, `Column`, Row, next_update, last_scraped, learned_at) "
+            "VALUES ('Known Shop', 'C', '3rd', ?, NULL, '2026-01-01 11:00:00')",
+            (deadline,),
+        )
+
+    # The snapshot cannot be ordered, so it is not authoritative about this
+    # sighting - neither its coordinates nor its schedule.
+    app.update({
+        "shops": {"known": {"display": "Known Shop", "column": "NA", "row": "NA"}},
+        "shops_next_update": "2099-01-01 00:00:00",
+    })
+    with sqlite3.connect(db) as conn:
+        kept = conn.execute(
+            "SELECT `Column`, Row, next_update FROM shops WHERE Name = 'Known Shop'"
+        ).fetchone()
+    assert kept == ("C", "3rd", deadline), kept
+
+
 def feed_only_row_is_not_restored(root: Path) -> None:
     db = root / "map.db"
     make_database(db)
@@ -1163,6 +1190,7 @@ for case in (
     trigger_upgrade_keeps_the_applied_revision,
     missing_timestamp_still_keeps_local_sightings,
     untrusted_timestamp_keeps_the_known_deadline,
+    untrusted_snapshot_does_not_replace_the_known_deadline,
     feed_only_row_is_not_restored,
     stale_sighting_is_expired_before_retention,
     corrected_building_revision_recovers_from_future_timestamp,
