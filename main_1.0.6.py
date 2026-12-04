@@ -6075,10 +6075,17 @@ class RBCCommunityMap(QMainWindow):
             logging.error("Selected character has no ID associated with it.")
             return
 
-        # Delete from database first
+        # Delete dependents first so no orphaned rows survive even on schemas
+        # where the foreign-key pragma is off (the declared ON DELETE CASCADE
+        # only applies when it is enabled).
         try:
             with sqlite3.connect(DB_PATH) as conn:
                 cursor = conn.cursor()
+                existing = {r[0] for r in cursor.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'")}
+                for table in ("coins", "destinations", "recent_destinations", "last_active_character"):
+                    if table in existing:
+                        cursor.execute(f"DELETE FROM {table} WHERE character_id = ?", (char_id,))
                 cursor.execute("DELETE FROM characters WHERE id = ?", (char_id,))
                 conn.commit()
                 logging.debug(f"Character ID {char_id} deleted from database.")
@@ -6574,12 +6581,6 @@ class RBCCommunityMap(QMainWindow):
             updates = []
 
             bank_match = re.search(r"Welcome to Omnibank. Your account has (\d+) coins in it.", html)
-            if bank_match:
-                bank_coins = int(bank_match.group(1))
-                logging.info(f"Bank coins found: {bank_coins}")
-                updates.append(("UPDATE coins SET bank = ? WHERE character_id = ?", (bank_coins, character_id)))
-
-            accounting_match = re.search(r"(\d+) coins in bank", html)
             if bank_match:
                 bank_coins = int(bank_match.group(1))
                 logging.info(f"Bank coins found: {bank_coins}")
@@ -11983,8 +11984,30 @@ class LogViewer(QDialog):
         if self.color_mappings:
             apply_theme_to_widget(self, self.color_mappings)
 
+    def _log_file_path(self, name: str) -> str | None:
+        """Resolve a log-list entry to a file inside the log directory.
+
+        Containment is checked on the resolved path, but the lexical path is
+        returned so deleting a listed symlink removes the link itself rather
+        than the file it points at.
+        """
+        filename = os.path.basename(name or "")
+        if not filename or filename in (".", ".."):
+            return None
+        root = os.path.realpath(self.log_directory)
+        resolved = os.path.realpath(os.path.join(root, filename))
+        try:
+            if os.path.commonpath((resolved, root)) != root:
+                return None
+        except ValueError:
+            return None
+        return os.path.join(self.log_directory, filename)
+
     def load_log(self, item: QListWidgetItem):
-        file_path = os.path.join(self.log_directory, item.text())
+        file_path = self._log_file_path(item.text())
+        if file_path is None:
+            QMessageBox.critical(self, "Error", "Invalid log file name.")
+            return
         try:
             with open(file_path, 'r', encoding='utf-8') as f:
                 self.current_log_lines = f.readlines()
@@ -12007,7 +12030,10 @@ class LogViewer(QDialog):
             return
 
         filename = selected_item.text()
-        file_path = os.path.join(self.log_directory, filename)
+        file_path = self._log_file_path(filename)
+        if file_path is None:
+            QMessageBox.critical(self, "Error", "Invalid log file name.")
+            return
 
         confirm = QMessageBox.warning(
             self, "WARNING!",
