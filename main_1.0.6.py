@@ -8505,13 +8505,13 @@ class RBCCommunityMap(QMainWindow):
                 for table in mover_sections:
                     if cutoff is None:
                         learned_after_snapshot[table] = cursor.execute(
-                            f"SELECT Name, `Column`, Row, learned_at FROM {table} "
+                            f"SELECT Name, `Column`, Row, next_update, learned_at FROM {table} "
                             "WHERE `Column` <> 'NA' AND Row <> 'NA' "
                             "AND learned_at IS NOT NULL AND learned_at <> ''"
                         ).fetchall()
                     else:
                         learned_after_snapshot[table] = cursor.execute(
-                            f"SELECT Name, `Column`, Row, learned_at FROM {table} "
+                            f"SELECT Name, `Column`, Row, next_update, learned_at FROM {table} "
                             "WHERE learned_at >= ? AND `Column` <> 'NA' AND Row <> 'NA'",
                             (cutoff,),
                         ).fetchall()
@@ -8570,16 +8570,25 @@ class RBCCommunityMap(QMainWindow):
 
                 for table, rows in learned_after_snapshot.items():
                     next_time = guilds_next if table == "guilds" else shops_next
-                    for name, col, row, learned_at in rows:
+                    for name, col, row, known_next, learned_at in rows:
+                        # The reset above replaced this sighting's deadline with
+                        # the feed's. Restoring the coordinates alone would leave
+                        # a row with no move time at all when the feed omits one,
+                        # so the sighting could never expire (AUD-057). A
+                        # deadline the feed does supply stays authoritative.
                         cursor.execute(
-                            f"UPDATE {table} SET `Column` = ?, Row = ?, learned_at = ? WHERE Name = ?",
-                            (col, row, learned_at, name),
+                            f"UPDATE {table} SET `Column` = ?, Row = ?, learned_at = ?, "
+                            "`next_update` = CASE WHEN `next_update` IS NULL "
+                            "OR `next_update` = '' OR `next_update` = 'NA' "
+                            "THEN ? ELSE `next_update` END WHERE Name = ?",
+                            (col, row, learned_at, known_next, name),
                         )
                         if cursor.rowcount == 0:
                             cursor.execute(
                                 f"INSERT INTO {table} (Name, `Column`, Row, next_update, last_scraped, learned_at) "
                                 "VALUES (?, ?, ?, ?, ?, ?)",
-                                (name, col, row, next_time, scrape_timestamp, learned_at),
+                                (name, col, row, next_time if next_time else known_next,
+                                 scrape_timestamp, learned_at),
                             )
                     if rows:
                         logging.info("Kept %d %s location(s) learned after the snapshot", len(rows), table)

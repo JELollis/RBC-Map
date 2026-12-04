@@ -896,6 +896,32 @@ def missing_timestamp_still_keeps_local_sightings(root: Path) -> None:
     assert located == ("C", "3rd"), located
 
 
+def untrusted_timestamp_keeps_the_known_deadline(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    # A sighting whose move time is still ahead of this clock, with no feed
+    # schedule to replace it.
+    deadline = (
+        datetime.now(timezone.utc) + timedelta(minutes=30)
+    ).strftime("%Y-%m-%d %H:%M:%S")
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO shops (Name, `Column`, Row, next_update, last_scraped, learned_at) "
+            "VALUES ('Known Shop', 'C', '3rd', ?, NULL, '2026-01-01 11:00:00')",
+            (deadline,),
+        )
+
+    # Restoring the coordinates must also restore the deadline it knows;
+    # otherwise the sighting can never expire.
+    app.update({"shops": {"known": {"display": "Known Shop", "column": "NA", "row": "NA"}}})
+    with sqlite3.connect(db) as conn:
+        kept = conn.execute(
+            "SELECT `Column`, Row, next_update FROM shops WHERE Name = 'Known Shop'"
+        ).fetchone()
+    assert kept == ("C", "3rd", deadline), kept
+
+
 def feed_only_row_is_not_restored(root: Path) -> None:
     db = root / "map.db"
     make_database(db)
@@ -1136,6 +1162,7 @@ for case in (
     existing_trigger_is_migrated,
     trigger_upgrade_keeps_the_applied_revision,
     missing_timestamp_still_keeps_local_sightings,
+    untrusted_timestamp_keeps_the_known_deadline,
     feed_only_row_is_not_restored,
     stale_sighting_is_expired_before_retention,
     corrected_building_revision_recovers_from_future_timestamp,
