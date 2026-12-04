@@ -3481,6 +3481,9 @@ def _fetch_locations_json(timeout: int) -> dict:
 SERVER_TIMESTAMP_SKEW = timedelta(minutes=5)
 # A response whose Date is this far behind the latest one seen is the server
 # correcting its clock, not a delayed response (see update_database_with_json).
+# Accepted trade-off: Date alone can't tell a smaller correction from a
+# delayed response, so after the server's clock is set back by less than this,
+# mover updates wait until it passes the latest time seen (at most this long).
 SERVER_CLOCK_CORRECTION = timedelta(hours=1)
 # Snapshot key holding the server's UTC time from the response's Date header.
 # The bot's feed never sets it; _fetch_locations_json drops any it does send.
@@ -3522,6 +3525,9 @@ def _response_server_now(response) -> datetime | None:
 
     Returned naive, like the parsed ``last_updated`` values it is compared
     with. A missing or unparseable header falls back to the local clock.
+    A cache that reuses a stored response keeps its original ``Date`` and
+    reports how long it held it in ``Age``; that age is added, so the result
+    is the server's time when the response was received.
     """
     headers = getattr(response, "headers", None)
     raw = headers.get("Date") if headers is not None else None
@@ -3533,6 +3539,12 @@ def _response_server_now(response) -> datetime | None:
         return None
     if parsed is None or parsed.tzinfo is None:
         return None
+    age = headers.get("Age")
+    if isinstance(age, str) and age.strip().isdigit():
+        try:
+            parsed += timedelta(seconds=int(age.strip()))
+        except OverflowError:
+            return None
     return parsed.astimezone(timezone.utc).replace(tzinfo=None)
 
 
