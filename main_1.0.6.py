@@ -8528,6 +8528,25 @@ class RBCCommunityMap(QMainWindow):
                 # snapshot if any server-owned entry is malformed, so a mixed
                 # valid/malformed response cannot erase known locations.
                 if valid_buildings and not malformed_buildings:
+                    building_tables = ("banks", "taverns", "transits", "userbuildings", "placesofinterest")
+                    # Older versions replace these tables without updating the
+                    # marker. Persist invalidation in SQLite so it still runs
+                    # after a rollback to an older app using the same file.
+                    installed_triggers = {
+                        name for (name,) in cursor.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+                    }
+                    for table in building_tables:
+                        trigger = f"invalidate_building_revision_{table}"
+                        if trigger not in installed_triggers:
+                            cursor.execute(
+                                "DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
+                            )
+                            cursor.execute(f"""
+                                CREATE TRIGGER {trigger} AFTER DELETE ON {table}
+                                BEGIN
+                                    DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated';
+                                END
+                            """)
                     # A partial mover feed may be fetched again at the same
                     # revision. Replacing buildings twice would erase local
                     # discoveries learned after the first replacement.
@@ -8536,7 +8555,7 @@ class RBCCommunityMap(QMainWindow):
                         "SELECT setting_value FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
                     ).fetchone()
                     if not building_revision or not last_building_revision or building_revision > last_building_revision[0]:
-                        for table in ("banks", "taverns", "transits", "userbuildings", "placesofinterest"):
+                        for table in building_tables:
                             cursor.execute(f"DELETE FROM {table}")
                         for kind, name, col, row in valid_buildings:
                             self._upsert_building(cursor, kind, name, col, row)

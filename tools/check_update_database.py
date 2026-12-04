@@ -678,6 +678,29 @@ def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
         }
 
 
+def rollback_writer_invalidates_buildings_revision(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    snapshot = {
+        "shops": {},
+        "last_updated": "2026-01-02 00:00:00 UTC",
+        "buildings": {"bank": {"kind": "bank", "name": "Current Bank", "column": "A", "row": "1st"}},
+    }
+    app.update(snapshot)
+
+    # The older writer replaces the tables and updates the shared timestamp
+    # without knowing about the separate buildings revision.
+    with sqlite3.connect(db) as conn:
+        for table in BUILDING_TABLES:
+            conn.execute(f"DELETE FROM {table}")
+        conn.execute("INSERT INTO banks VALUES ('Rollback Bank', 'B', '2nd')")
+        conn.execute("INSERT INTO settings VALUES ('locations_last_updated', '2026-01-01 00:00:00 UTC')")
+
+    app.update(snapshot)
+    assert_building_snapshot(db, ("Current Bank", "A", "1st"))
+
+
 def startup_close_waits_for_worker(_root: Path) -> None:
     if not _qt_widgets():
         raise AssertionError("Qt is required for the startup shutdown check")
@@ -752,6 +775,7 @@ for case in (
     malformed_payload_is_reported,
     partial_mover_snapshot_preserves_missing_data,
     repeated_partial_snapshot_preserves_new_buildings,
+    rollback_writer_invalidates_buildings_revision,
     startup_close_waits_for_worker,
     manual_update_reports_database_failure,
     startup_worker_reports_database_failure,
