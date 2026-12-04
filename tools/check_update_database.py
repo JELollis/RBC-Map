@@ -670,14 +670,22 @@ def partial_mover_snapshot_preserves_missing_data(root: Path) -> None:
         raise AssertionError("malformed mover entry was accepted")
     assert_saved_state(("NA", "NA"), ("B", "2nd", guild_move), old_timestamp, partial_schedules)
 
-    # Both mover sections but no usable buildings: the cooldown skip would also
-    # skip the buildings, so the watermark must not advance yet.
+    # Both mover sections but no buildings section, or a malformed one: the
+    # cooldown skip would also skip the buildings, so the watermark waits.
     FakeMap(db).update({"shops": {}, "guilds": {}, "last_updated": new_timestamp})
     assert_saved_state(("NA", "NA"), ("NA", "NA", None), old_timestamp, {"shops_move_deadline": "", "guilds_move_deadline": ""})
 
     buildings = {"bank": {"kind": "bank", "name": "Server Bank", "column": "A", "row": "1st"}}
     FakeMap(db).update({"shops": {}, "guilds": {}, "buildings": buildings, "last_updated": new_timestamp})
     assert_saved_state(("NA", "NA"), ("NA", "NA", None), new_timestamp, {"shops_move_deadline": "", "guilds_move_deadline": "", "locations_buildings_last_updated": new_timestamp})
+    assert_saved_state(("NA", "NA"), ("NA", "NA", None), old_timestamp)
+    FakeMap(db).update({"shops": {}, "guilds": {}, "buildings": {"bad": []}, "last_updated": new_timestamp})
+    assert_saved_state(("NA", "NA"), ("NA", "NA", None), old_timestamp)
+
+    # A well-formed buildings section, even an empty one, is what the server
+    # holds at this timestamp, so the watermark advances.
+    FakeMap(db).update({"shops": {}, "guilds": {}, "buildings": {}, "last_updated": new_timestamp})
+    assert_saved_state(("NA", "NA"), ("NA", "NA", None), new_timestamp)
 
 
 def older_mover_snapshot_is_ignored(root: Path) -> None:
