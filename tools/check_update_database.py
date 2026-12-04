@@ -768,6 +768,32 @@ def older_mover_snapshot_is_ignored(root: Path) -> None:
     finally:
         conn.close()
 
+    # A stored per-table revision stays a fence even if the local clock has
+    # since jumped back so that it now looks too far in the future.
+    ahead = (datetime.now(timezone.utc) + timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S UTC")
+    earlier = (datetime.now(timezone.utc) - timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S UTC")
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("DELETE FROM settings WHERE setting_name = 'locations_last_updated'")
+        for setting in ("locations_shops_revision", "locations_guilds_revision"):
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (setting_name, setting_value) VALUES (?, ?)", (setting, ahead)
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    FakeMap(db).update({
+        "shops": {"s": {"display": "Fresh Shop", "column": "Q", "row": "9th"}},
+        "guilds": {"g": {"display": "Fresh Guild", "column": "Q", "row": "9th"}},
+        "buildings": buildings, "last_updated": earlier,
+    })
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Fresh Shop'").fetchone() == ("E",), (
+            "a revision from before a clock jump still fences older snapshots")
+    finally:
+        conn.close()
+
     # With no applied revision yet, an undated snapshot still fills the tables.
     fresh = root / "fresh.db"
     make_database(fresh)

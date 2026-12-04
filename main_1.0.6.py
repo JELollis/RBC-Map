@@ -8748,11 +8748,19 @@ class RBCCommunityMap(QMainWindow):
                         "('locations_last_updated', 'locations_guilds_revision', 'locations_shops_revision')"
                     ).fetchall()
                 }
+                # A per-table revision was checked against the clock when it
+                # was written, so it is not re-checked here: a local clock that
+                # later jumps back must not make it look unusable and drop the
+                # fence. (The shared watermark may come from an older build that
+                # stored a future value, so it keeps the skew check.)
+                trusted_now = datetime.max - SERVER_TIMESTAMP_SKEW
                 for table in list(mover_sections):
                     applied = [
                         parsed for parsed in (
                             _parse_server_timestamp(stored_revisions.get("locations_last_updated")),
-                            _parse_server_timestamp(stored_revisions.get(MOVER_REVISION_SETTINGS[table])),
+                            _parse_server_timestamp(
+                                stored_revisions.get(MOVER_REVISION_SETTINGS[table]), now=trusted_now
+                            ),
                         ) if parsed is not None
                     ]
                     if applied and (snapshot_time is None or snapshot_time < max(applied)):
