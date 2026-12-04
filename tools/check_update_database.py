@@ -1519,6 +1519,30 @@ def server_clock_judges_server_timestamps(root: Path) -> None:
     finally:
         conn.close()
 
+    # A server whose clock ran a month ahead and was then corrected is not a
+    # delayed response: corrected snapshots replace the future-dated data.
+    ahead = hour_ahead + timedelta(days=30)
+    FakeMap(delayed).update({
+        "shops": {"s": {"display": "Fresh Shop", "column": "G", "row": "6th"}}, "guilds": {},
+        "buildings": buildings, "last_updated": ahead.strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "_server_now": ahead.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    fixed = newer_date + timedelta(minutes=10)
+    FakeMap(delayed).update({
+        "shops": {"s": {"display": "Fresh Shop", "column": "H", "row": "7th"}}, "guilds": {},
+        "buildings": buildings, "last_updated": fixed.strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "_server_now": fixed.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    conn = sqlite3.connect(delayed)
+    try:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Fresh Shop'").fetchone() == ("H",), (
+            "a corrected server clock recovers from future-dated data")
+        assert conn.execute(
+            "SELECT setting_value FROM settings WHERE setting_name = 'locations_server_now_seen'"
+        ).fetchone() == (fixed.strftime("%Y-%m-%d %H:%M:%S"),), "the corrected time replaces the latest seen"
+    finally:
+        conn.close()
+
     # Upgrading from a build with only the shared watermark: an older
     # snapshot is still ignored and a newer one applied, under server time.
     legacy = root / "legacy-clock.db"

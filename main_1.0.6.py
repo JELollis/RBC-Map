@@ -3479,6 +3479,9 @@ def _fetch_locations_json(timeout: int) -> dict:
 # "Now" is the API server's clock (its HTTP Date header) when a response
 # carried one, otherwise this machine's clock.
 SERVER_TIMESTAMP_SKEW = timedelta(minutes=5)
+# A response whose Date is this far behind the latest one seen is the server
+# correcting its clock, not a delayed response (see update_database_with_json).
+SERVER_CLOCK_CORRECTION = timedelta(hours=1)
 # Snapshot key holding the server's UTC time from the response's Date header.
 # The bot's feed never sets it; _fetch_locations_json drops any it does send.
 SERVER_NOW_KEY = "_server_now"
@@ -8825,8 +8828,14 @@ class RBCCommunityMap(QMainWindow):
                 # accepted the stored revisions. Judged against that older
                 # time they could look future-dated and stop fencing, so use
                 # the latest server time seen; only a newer server time may
-                # call a stored revision future-dated.
+                # call a stored revision future-dated. A Date far behind the
+                # latest seen is not a delay but the server correcting a clock
+                # that ran ahead: that time is used and replaces the latest
+                # seen, so corrected snapshots can recover.
                 seen_now = _snapshot_server_now(stored_revisions, "locations_server_now_seen")
+                if (response_now is not None and seen_now is not None
+                        and response_now < seen_now - SERVER_CLOCK_CORRECTION):
+                    seen_now = None
                 reference_now = (max(response_now, seen_now) if response_now and seen_now
                                  else response_now)
                 snapshot_time = _parse_server_timestamp(data.get("last_updated"), reference_now)
