@@ -16,6 +16,7 @@ click.  This check keeps those failures in CI:
 from __future__ import annotations
 
 import posixpath
+from html.parser import HTMLParser
 import re
 import sys
 import zipfile
@@ -36,14 +37,38 @@ EXPORTS = (
 HHP = "RBC Community Map Help.hhp"
 HHC = "RBC Community Map Help.hhc"
 
-IMAGE_SRC = re.compile(r'<img\b[^>]*\bsrc="([^"]+)"', re.IGNORECASE)
-ANCHOR_HREF = re.compile(r'<a\b[^>]*\bhref="(#[^"]*)"', re.IGNORECASE)
-# Exact attribute names only: a leading \b also matches after a hyphen, so
-# `data-id="x"` would count as a fragment target, and a bare `name=` would
-# accept <meta name="..."/> or an input's name. HTML fragments resolve to an
-# element id or to a legacy <a name="...">.
-ID_ATTR = re.compile(r'(?<![\w-])id="([^"]+)"', re.IGNORECASE)
-ANCHOR_NAME = re.compile(r'<a\b[^>]*?(?<![\w-])name="([^"]+)"', re.IGNORECASE)
+class PageScan(HTMLParser):
+    """Fragment targets, images and in-page links from a page's start tags.
+
+    Reading tags instead of scanning text keeps a commented-out element or a
+    literal ``id="x"`` in page text from counting as a target, and accepts
+    attribute values in either quote style.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.targets: set[str] = set()
+        self.images: set[str] = set()
+        self.links: set[str] = set()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = {name: value or "" for name, value in attrs}
+        if values.get("id"):
+            self.targets.add(values["id"])
+        if tag == "a":
+            if values.get("name"):
+                self.targets.add(values["name"])
+            if values.get("href", "").startswith("#"):
+                self.links.add(values["href"])
+        elif tag == "img" and values.get("src"):
+            self.images.add(values["src"])
+
+
+def scan_page(html: str) -> PageScan:
+    scan = PageScan()
+    scan.feed(html)
+    scan.close()
+    return scan
 
 
 def epub_entry(page: str, target: str) -> str:
@@ -87,7 +112,7 @@ def read_text(path: Path) -> str:
 
 
 def source_ids(html: str) -> set[str]:
-    return set(ID_ATTR.findall(html)) | set(ANCHOR_NAME.findall(html))
+    return scan_page(html).targets
 
 
 def check_sources(errors: list[str]) -> tuple[dict[str, str], str]:
@@ -99,15 +124,16 @@ def check_sources(errors: list[str]) -> tuple[dict[str, str], str]:
             continue
         documents[name] = read_text(path)
 
-    for name, html in documents.items():
-        for src in sorted(set(IMAGE_SRC.findall(html))):
+    scans = {name: scan_page(html) for name, html in documents.items()}
+    for name, scan in scans.items():
+        for src in sorted(scan.images):
             target = HELP / src
             if not exact_exists(target):
                 errors.append(f"{name}: image not found with that case: {src}")
 
-    anchors_by_document = {name: source_ids(html) for name, html in documents.items()}
-    for name, html in documents.items():
-        for href in sorted(set(ANCHOR_HREF.findall(html))):
+    anchors_by_document = {name: scan.targets for name, scan in scans.items()}
+    for name, scan in scans.items():
+        for href in sorted(scan.links):
             anchor = href[1:]
             if anchor and anchor not in anchors_by_document.get(name, set()):
                 errors.append(f"{name}: link target does not exist: {href}")
