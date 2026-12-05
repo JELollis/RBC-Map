@@ -56,7 +56,9 @@ def check_delete_character_removes_dependents() -> None:
             rows = conn.execute(f"SELECT * FROM {table} WHERE character_id = 1" if table != "characters"
                                 else "SELECT * FROM characters WHERE id = 1").fetchall()
             assert rows == [], f"{table} still has rows for deleted character"
-        assert conn.execute("SELECT COUNT(*) FROM coins").fetchone() == (1,), "other character's rows must survive"
+            survivors = conn.execute(f"SELECT * FROM {table} WHERE character_id = 2" if table != "characters"
+                                     else "SELECT * FROM characters WHERE id = 2").fetchall()
+            assert len(survivors) == 1, f"{table} lost character 2's row"
         conn.close()
 
 
@@ -110,9 +112,11 @@ def check_log_file_path_contained() -> None:
         viewer = SimpleNamespace(log_directory=str(logs))
         path = ns["_log_file_path"](viewer, "app.log")
         assert os.path.normpath(path) == os.path.normpath(str(logs / "app.log"))
-        for bad in ("..", ".", "", "nonexistent-dir/../../x"):
-            result = ns["_log_file_path"](viewer, bad)
-            assert result is None or os.path.commonpath((os.path.realpath(result), os.path.realpath(str(logs)))) == os.path.realpath(str(logs)), bad
+        for bad in ("..", ".", ""):
+            assert ns["_log_file_path"](viewer, bad) is None, bad
+        result = ns["_log_file_path"](viewer, "nonexistent-dir/../../x")
+        assert result is None or os.path.commonpath(
+            (os.path.realpath(result), os.path.realpath(str(logs)))) == os.path.realpath(str(logs))
 
         # A listed symlink resolves inside the directory for containment, but
         # the returned lexical path lets delete_log unlink the link itself.
