@@ -319,6 +319,10 @@ def make_database(path: Path) -> None:
             CREATE TABLE shop_items (shop_name TEXT, item_name TEXT, base_price INTEGER,
                                      charisma_level_1 INTEGER, charisma_level_2 INTEGER, charisma_level_3 INTEGER);
             CREATE TABLE settings (setting_name TEXT PRIMARY KEY, setting_value TEXT);
+            CREATE TABLE columns (Name TEXT);
+            INSERT INTO columns VALUES ('A'), ('B'), ('C'), ('WCL'), ('Western City Limits');
+            CREATE TABLE rows (Name TEXT);
+            INSERT INTO rows VALUES ('1st'), ('2nd'), ('3rd'), ('4th'), ('NCL'), ('Northern City Limits');
             CREATE TABLE banks (Name TEXT, "Column" TEXT, "Row" TEXT);
             CREATE TABLE taverns (Name TEXT, "Column" TEXT, "Row" TEXT);
             CREATE TABLE transits (Name TEXT, "Column" TEXT, "Row" TEXT);
@@ -587,6 +591,29 @@ def mixed_valid_and_malformed_preserves_local_data(root: Path) -> None:
         }
     )
     assert_building_snapshot(db)
+
+
+def unusable_buildings_do_not_advance_watermark(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    revision = "2026-01-02 00:00:00 UTC"
+    bank = {"kind": "bank", "name": "New Bank", "column": "Western City Limits", "row": "Northern City Limits"}
+    transit = {"kind": "transit", "name": "Station", "column": "B", "row": "2nd"}
+    for invalid in ({"column": 1234}, {"column": "1234"}, {"row": "B"}, {"name": ["Station"]}):
+        app.update({
+            "shops": {}, "guilds": {}, "last_updated": revision,
+            "buildings": {"bank": bank, "transit": {**transit, **invalid}},
+        })
+        assert_building_snapshot(db)
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = 'locations_last_updated'").fetchone() is None
+
+    app.update({"shops": {}, "guilds": {}, "last_updated": revision, "buildings": {"bank": bank, "transit": transit}})
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT Name FROM banks").fetchall() == [("New Bank",)]
+        assert conn.execute("SELECT Name FROM transits").fetchall() == [("Station",)]
+        assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = 'locations_last_updated'").fetchone() == (revision,)
 
 
 def assert_building_snapshot(db: Path, bank=("Existing banks", "A", "1st")) -> None:
@@ -1230,11 +1257,12 @@ def corrected_building_revision_recovers_from_future_timestamp(root: Path) -> No
     make_database(db)
     app = FakeMap(db)
 
-    def apply_bank(name, revision):
+    def apply_bank(name, revision, **clock):
         app.update({
             "shops": {},
             "last_updated": revision,
             "buildings": {"bank": {"kind": "bank", "name": name, "column": "A", "row": "1st"}},
+            **clock,
         })
 
     future = "9999-01-01 00:00:00 UTC"
@@ -1251,9 +1279,31 @@ def corrected_building_revision_recovers_from_future_timestamp(root: Path) -> No
         # Simulate a future marker saved by an earlier build.
         conn.execute("INSERT OR REPLACE INTO settings VALUES ('locations_buildings_last_updated', ?)", (future,))
 
-    apply_bank("Corrected Bank", "2026-01-02 00:00:00 UTC")
+    apply_bank("Corrected Bank", "2026-01-02 00:00:00 UTC", _server_now="2026-01-02 00:01:00")
     apply_bank("Older Bank", "2026-01-01 00:00:00 UTC")
     assert_building_snapshot(db, ("Corrected Bank", "A", "1st"))
+
+
+def missing_server_date_preserves_building_revision(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    app.clock = datetime(2026, 1, 1, 12, 10)
+
+    def apply_bank(name, revision, **clock):
+        app.update({
+            "last_updated": revision,
+            "buildings": {"bank": {"kind": "bank", "name": name, "column": "A", "row": "1st"}},
+            **clock,
+        })
+
+    apply_bank("Fresh Bank", "2026-01-01 12:20:00 UTC", _server_now="2026-01-01 12:21:00")
+    for revision in ("2026-01-01 12:05:00 UTC", "2026-01-01 12:17:00 UTC", None):
+        apply_bank("Delayed Bank", revision)
+        assert_building_snapshot(db, ("Fresh Bank", "A", "1st"))
+    app.clock = datetime(2026, 1, 1, 12, 22)
+    apply_bank("New Bank", "2026-01-01 12:22:00 UTC")
+    assert_building_snapshot(db, ("New Bank", "A", "1st"))
 
 
 def replayed_future_snapshot_keeps_local_discoveries(root: Path) -> None:
@@ -1683,6 +1733,7 @@ for case in (
     feed_only_row_is_not_restored,
     stale_sighting_is_expired_before_retention,
     corrected_building_revision_recovers_from_future_timestamp,
+    missing_server_date_preserves_building_revision,
     replayed_future_snapshot_keeps_local_discoveries,
     untrusted_revision_never_becomes_a_watermark,
     invalid_shared_timestamp_is_not_stored,
@@ -1695,6 +1746,7 @@ for case in (
     empty_buildings_preserves_local_data,
     shop_only_buildings_preserve_local_data,
     mixed_valid_and_malformed_preserves_local_data,
+    unusable_buildings_do_not_advance_watermark,
     snapshot_handles_non_building_entries,
     valid_buildings_replace_snapshot,
 ):

@@ -9061,15 +9061,19 @@ class RBCCommunityMap(QMainWindow):
                 server_buildings = data.get("buildings")
                 valid_buildings = []
                 malformed_buildings = False
-                if isinstance(server_buildings, dict):
+                if isinstance(server_buildings, dict) and server_buildings:
+                    # Validate against the same street tables the map uses,
+                    # including the seeded aliases for the city limits.
+                    columns = {name for (name,) in cursor.execute("SELECT Name FROM columns")}
+                    rows = {name for (name,) in cursor.execute("SELECT Name FROM rows")}
                     for entry in server_buildings.values():
                         if not isinstance(entry, dict):
                             malformed_buildings = True
                             continue
                         kind = entry.get("kind")
-                        name = str(entry.get("name") or "").strip()
-                        col = str(entry.get("column") or "").strip()
-                        row = str(entry.get("row") or "").strip()
+                        if not isinstance(kind, str):
+                            malformed_buildings = True
+                            continue
                         building_meta = BUILDING_CLASS_MAP.get(kind)
                         if not building_meta:
                             continue
@@ -9084,7 +9088,12 @@ class RBCCommunityMap(QMainWindow):
                         }:
                             continue
 
-                        if name and col and row:
+                        fields = (entry.get("name"), entry.get("column"), entry.get("row"))
+                        if not all(isinstance(value, str) for value in fields):
+                            malformed_buildings = True
+                            continue
+                        name, col, row = (value.strip() for value in fields)
+                        if name and col in columns and row in rows:
                             valid_buildings.append((kind, name, col, row))
                         else:
                             malformed_buildings = True
@@ -9099,17 +9108,16 @@ class RBCCommunityMap(QMainWindow):
                     # A partial mover feed may be fetched again at the same
                     # revision. Replacing buildings twice would erase local
                     # discoveries learned after the first replacement.
-                    def comparable_revision(value):
-                        # A bad server clock must not block corrected snapshots.
-                        return _parse_server_timestamp(
-                            value, reference_now or datetime.strptime(scrape_timestamp, "%Y-%m-%d %H:%M:%S")
-                        )
-
-                    building_revision = comparable_revision(server_last_updated)
+                    building_revision = snapshot_time
                     stored_revision = cursor.execute(
                         "SELECT setting_value FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
                     ).fetchone()
-                    last_building_revision = comparable_revision(stored_revision[0]) if stored_revision else None
+                    # Recheck the stored fence only with a usable server clock.
+                    # Without one, a PC clock jump must not invalidate it.
+                    last_building_revision = (
+                        _parse_server_timestamp(stored_revision[0], now=trusted_now)
+                        if stored_revision else None
+                    )
                     # The exact revision already applied is a replay, even when
                     # its timestamp is untrusted (e.g. ahead of this clock), so
                     # it must not erase discoveries made since that apply.
@@ -9122,8 +9130,9 @@ class RBCCommunityMap(QMainWindow):
                     )
                     replayed = stored_revision is not None and stored_revision[0] in replay_markers
                     if not replayed and (
-                        building_revision is None or last_building_revision is None
-                        or building_revision > last_building_revision
+                        last_building_revision is None
+                        or (building_revision is None and reference_now is not None)
+                        or (building_revision is not None and building_revision > last_building_revision)
                     ):
                         for table in building_tables:
                             cursor.execute(f"DELETE FROM {table}")
