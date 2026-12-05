@@ -1261,3 +1261,23 @@ were never released separately; their changes ship here as 1.0.5.
   longer credits reports to the previous name when the rename cannot be
   saved; credit turns off instead (reports are shared without a name until
   a credit is saved), with a warning that says so.
+- An untrusted, future-dated server timestamp is no longer used as the cutoff
+  for keeping locations learned in game, so those sightings survive the
+  refresh instead of being cleared by it.
+- Merging duplicate sightings no longer clears the stored building revision,
+  so a refresh at the same revision keeps the buildings learned in game. A
+  snapshot that replaces the building tables still clears it, including one
+  written by an older build.
+- The Damage Calculator's shop list no longer fails when an item row has no
+  shop name.
+- A refresh now expires shop and guild sightings whose move time has passed
+  before it restores locations learned in game, so pre-move coordinates are
+  not restored with a fresh deadline. Locations from an earlier feed copy are
+  no longer treated as in-game sightings when the server timestamp cannot be
+  trusted.
+- A database created by the previous build replaces its building-revision
+  triggers on the next update, so existing installs get the same protection
+  as a fresh one.
+- A shop or guild found in game after its move time no longer keeps that
+  passed move time through a refresh, so it expires with the feed's next
+  schedule instead of staying on the map.

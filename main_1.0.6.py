@@ -281,10 +281,48 @@ def ensure_mover_learned_at(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN learned_at TIMESTAMP DEFAULT NULL")
 
 
-def table_move_time(conn: sqlite3.Connection, table: str) -> str | None:
-    """The table's move time from the last sync (every synced row shares it)."""
-    (move_at,) = conn.execute(f"SELECT MAX(next_update) FROM {table}").fetchone()
-    return str(move_at) if move_at else None
+def ensure_mover_schedule_triggers(conn: sqlite3.Connection) -> None:
+    """Discard a stored default when an older writer replaces row schedules."""
+    # A current sync writes the default after its rows; older builds leave it
+    # absent and use MAX. Literal SQL keeps identifiers out of runtime inputs.
+    for statement in (
+        """CREATE TRIGGER IF NOT EXISTS invalidate_shops_move_deadline_update
+           AFTER UPDATE OF next_update ON shops BEGIN
+               DELETE FROM settings WHERE setting_name = 'shops_move_deadline'; END""",
+        """CREATE TRIGGER IF NOT EXISTS invalidate_shops_move_deadline_insert
+           AFTER INSERT ON shops WHEN NEW.last_scraped IS NOT NULL BEGIN
+               DELETE FROM settings WHERE setting_name = 'shops_move_deadline'; END""",
+        """CREATE TRIGGER IF NOT EXISTS invalidate_guilds_move_deadline_update
+           AFTER UPDATE OF next_update ON guilds BEGIN
+               DELETE FROM settings WHERE setting_name = 'guilds_move_deadline'; END""",
+        """CREATE TRIGGER IF NOT EXISTS invalidate_guilds_move_deadline_insert
+           AFTER INSERT ON guilds WHEN NEW.last_scraped IS NOT NULL BEGIN
+               DELETE FROM settings WHERE setting_name = 'guilds_move_deadline'; END""",
+    ):
+        conn.execute(statement)
+
+
+def _mover_default_deadline_sql(table: str) -> str:
+    """The feed schedule, or the legacy table fallback before the first sync."""
+    # Empty and NA values mean the feed gave no schedule. Only a missing
+    # setting falls back to the rows, whose deadlines may differ after a sync.
+    return (
+        "NULLIF(NULLIF(COALESCE((SELECT setting_value FROM settings "
+        f"WHERE setting_name = '{table}_move_deadline'), "
+        f"(SELECT MAX(NULLIF(NULLIF(next_update, ''), 'NA')) FROM {table})), ''), 'NA')"
+    )
+
+
+def _mover_sighting_deadline_sql(table: str) -> str:
+    """Use a row deadline for older sightings, or fall back to the feed schedule.
+
+    Fresh observations clear the row deadline when the feed has a schedule.
+    """
+    row_deadline = "NULLIF(NULLIF(next_update, ''), 'NA')"
+    return (
+        f"COALESCE(CASE WHEN learned_at IS NULL OR learned_at < {row_deadline} "
+        f"THEN {row_deadline} END, {_mover_default_deadline_sql(table)})"
+    )
 
 
 def expire_moved_locations(conn: sqlite3.Connection, now: str) -> bool:
@@ -292,9 +330,9 @@ def expire_moved_locations(conn: sqlite3.Connection, now: str) -> bool:
 
     Every shop (or guild) moves at the time the bot reports, so after it any
     location seen before then is stale. Each row is judged against its own
-    move time (``next_update``); a row found only in game has none and uses
-    the table's. Locations seen after the move (``learned_at``) are kept, and
-    Peacekeepers Missions never move.
+    move time (``next_update``) if it predates that move. A sighting with no
+    row deadline or one made at or after its row deadline uses the table's
+    schedule. Peacekeepers Missions never move.
 
     Each table is cleared in one UPDATE, so a sync writing new rows (with a
     later move time) at the same moment cannot have them cleared by a
@@ -302,7 +340,7 @@ def expire_moved_locations(conn: sqlite3.Connection, now: str) -> bool:
     """
     cleared = False
     for table in MOVER_TABLES:
-        deadline = f"COALESCE(next_update, (SELECT MAX(next_update) FROM {table}))"
+        deadline = _mover_sighting_deadline_sql(table)
         missions = " AND Name NOT LIKE 'Peacekeepers Mission%'" if table == "guilds" else ""
         cur = conn.execute(
             f"UPDATE {table} SET `Column` = 'NA', Row = 'NA' "
@@ -316,8 +354,16 @@ def expire_moved_locations(conn: sqlite3.Connection, now: str) -> bool:
 
 def next_move_time(conn: sqlite3.Connection, now: str) -> str | None:
     """The soonest shop/guild move time still in the future, if known."""
-    upcoming = [m for m in (table_move_time(conn, t) for t in MOVER_TABLES) if m and m > now]
-    return min(upcoming) if upcoming else None
+    upcoming = []
+    for table in MOVER_TABLES:
+        (move_at,) = conn.execute(
+            f"SELECT MIN(deadline) FROM (SELECT {_mover_default_deadline_sql(table)} AS deadline "
+            f"UNION ALL SELECT NULLIF(NULLIF(next_update, ''), 'NA') FROM {table}) WHERE deadline > ?",
+            (now,),
+        ).fetchone()
+        if move_at:
+            upcoming.append(str(move_at))
+    return min(upcoming, default=None)
 
 
 # Standing on a guild: "You have come upon a hidden guild!<BR /><B>Allurists Guild 1</B>".
@@ -2703,6 +2749,105 @@ def seed_packaged_css_profiles(conn: sqlite3.Connection) -> None:
         conn.execute("INSERT OR REPLACE INTO settings (setting_name, setting_value) VALUES (?, '1')", (marker,))
 
 
+def ensure_building_revision_triggers(conn: sqlite3.Connection) -> None:
+    """Install revision invalidation before any building duplicate cleanup."""
+    cursor = conn.cursor()
+    building_tables = ("banks", "taverns", "transits", "userbuildings", "placesofinterest")
+    # Older versions replace these tables without updating the
+    # marker. Persist invalidation in SQLite so it still runs
+    # after a rollback to an older app using the same file.
+    # Literal SQL rather than an interpolated table name (CWE-89).
+    # The trigger clears the stored revision only when a table is
+    # emptied: merging duplicate sightings deletes single rows
+    # outside this snapshot path, and that alone must not
+    # invalidate the revision the next same-revision refresh
+    # compares against.
+    revision_triggers = {
+        "banks": """CREATE TRIGGER invalidate_building_revision_banks
+            AFTER DELETE ON banks
+            BEGIN
+                DELETE FROM settings
+                 WHERE setting_name = 'locations_buildings_last_updated'
+                   AND NOT EXISTS (SELECT 1 FROM banks);
+            END""",
+        "taverns": """CREATE TRIGGER invalidate_building_revision_taverns
+            AFTER DELETE ON taverns
+            BEGIN
+                DELETE FROM settings
+                 WHERE setting_name = 'locations_buildings_last_updated'
+                   AND NOT EXISTS (SELECT 1 FROM taverns);
+            END""",
+        "transits": """CREATE TRIGGER invalidate_building_revision_transits
+            AFTER DELETE ON transits
+            BEGIN
+                DELETE FROM settings
+                 WHERE setting_name = 'locations_buildings_last_updated'
+                   AND NOT EXISTS (SELECT 1 FROM transits);
+            END""",
+        "userbuildings": """CREATE TRIGGER invalidate_building_revision_userbuildings
+            AFTER DELETE ON userbuildings
+            BEGIN
+                DELETE FROM settings
+                 WHERE setting_name = 'locations_buildings_last_updated'
+                   AND NOT EXISTS (SELECT 1 FROM userbuildings);
+            END""",
+        "placesofinterest": """CREATE TRIGGER invalidate_building_revision_placesofinterest
+            AFTER DELETE ON placesofinterest
+            BEGIN
+                DELETE FROM settings
+                 WHERE setting_name = 'locations_buildings_last_updated'
+                   AND NOT EXISTS (SELECT 1 FROM placesofinterest);
+            END""",
+    }
+    # A database written by the previous build already holds
+    # these triggers with the unconditional body, so a name
+    # check alone would keep the old definition forever.
+    # Replace any trigger whose stored text is not this one.
+    revision_trigger_drops = {
+        "banks": "DROP TRIGGER IF EXISTS invalidate_building_revision_banks",
+        "taverns": "DROP TRIGGER IF EXISTS invalidate_building_revision_taverns",
+        "transits": "DROP TRIGGER IF EXISTS invalidate_building_revision_transits",
+        "userbuildings": "DROP TRIGGER IF EXISTS invalidate_building_revision_userbuildings",
+        "placesofinterest": "DROP TRIGGER IF EXISTS invalidate_building_revision_placesofinterest",
+    }
+    # DDL alone does not start a transaction in sqlite3. A savepoint makes
+    # trigger replacement atomic at startup and nests inside a running sync.
+    conn.execute("SAVEPOINT building_revision_triggers")
+    try:
+        installed_triggers = {
+            name: (sql or "")
+            for name, sql in cursor.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
+            )
+        }
+        for table in building_tables:
+            stored_trigger = installed_triggers.get(
+                f"invalidate_building_revision_{table}"
+            )
+            if stored_trigger is not None and "NOT EXISTS" in stored_trigger:
+                continue
+            if stored_trigger is None:
+                # No trigger at all: a build older than this one may
+                # have replaced these tables without clearing the
+                # revision, so the stored value cannot be trusted.
+                cursor.execute(
+                    "DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
+                )
+            else:
+                # Only the definition is outdated. The stored
+                # revision still describes the rows in the table, so
+                # keep it: clearing it here would let a
+                # same-revision feed replace the tables and drop
+                # discoveries the snapshot does not contain.
+                cursor.execute(revision_trigger_drops[table])
+            cursor.execute(revision_triggers[table])
+    except BaseException:
+        conn.execute("ROLLBACK TO SAVEPOINT building_revision_triggers")
+        conn.execute("RELEASE SAVEPOINT building_revision_triggers")
+        raise
+    conn.execute("RELEASE SAVEPOINT building_revision_triggers")
+
+
 def initialize_database(db_path: str = DB_PATH) -> bool:
     """
     Initialize the SQLite database with the required schema and data.
@@ -2723,6 +2868,8 @@ def initialize_database(db_path: str = DB_PATH) -> bool:
             # shops/guilds drops any indexes created beforehand.
             ensure_location_indexes(conn)
             ensure_mover_learned_at(conn)
+            ensure_mover_schedule_triggers(conn)
+            ensure_building_revision_triggers(conn)
             insert_initial_data(conn)                 # THEN populate defaults
             seed_packaged_css_profiles(conn)
             conn.execute(
@@ -6962,6 +7109,25 @@ class RBCCommunityMap(QMainWindow):
             f"UPDATE {table} SET `Column`=?, Row=?, learned_at=? WHERE Name=?",
             (col, row, seen_at, name),
         )
+        # Read the schedule after the coordinate write takes the write lock.
+        # A fresh sighting follows the feed, even if the coordinates match.
+        # With no feed schedule, keep the row deadline already known.
+        schedule_key = f"{table}_move_deadline"
+        schedule = cur.execute(
+            "SELECT setting_value FROM settings WHERE setting_name = ?", (schedule_key,),
+        ).fetchone()
+        if schedule and schedule[0] not in (None, "", "NA"):
+            cur.execute(
+                f"UPDATE {table} SET next_update = NULL WHERE Name = ? AND next_update IS NOT NULL",
+                (name,),
+            )
+            if cur.rowcount:
+                # The compatibility trigger invalidates the schedule on row
+                # deadline writes. Restore it within this same transaction.
+                cur.execute(
+                    "INSERT OR REPLACE INTO settings (setting_name, setting_value) VALUES (?, ?)",
+                    (schedule_key, schedule[0]),
+                )
         if (existing_col, existing_row) != (col, row):
             logging.debug(f"Updated {singular} coords: {name} -> {col} & {row}")
             return "updated"
@@ -8475,22 +8641,54 @@ class RBCCommunityMap(QMainWindow):
                 cursor.execute("BEGIN IMMEDIATE")
 
                 scrape_timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                # The feed uses NA to mean that no move schedule is known.
                 guilds_next = data.get("guilds_next_update")
                 shops_next = data.get("shops_next_update")
+                guilds_next = None if guilds_next == "NA" else guilds_next
+                shops_next = None if shops_next == "NA" else shops_next
                 server_last_updated = data.get("last_updated")
 
                 # Locations learned in game after this snapshot was scraped are
                 # newer than it; re-apply them after the reset below (AUD-057).
+                # A sighting past its move time is expired before anything is
+                # kept: the reset below rewrites next_update, so restoring one
+                # afterwards would put pre-move coordinates back with a fresh
+                # deadline and the expiry would never clear it (AUD-057).
+                expire_moved_locations(conn, scrape_timestamp)
                 learned_after_snapshot = {}
-                if server_last_updated:
-                    cutoff = str(server_last_updated)[:19]
-                    # Both clocks record whole seconds. Prefer a local sighting
-                    # on a tie so a later observation in that second survives.
-                    for table in mover_sections:
+                snapshot_clock = _parse_server_timestamp(
+                    server_last_updated, datetime.strptime(scrape_timestamp, "%Y-%m-%d %H:%M:%S")
+                )
+                # A missing, blank or untrusted timestamp cannot order local
+                # sightings, but retention still runs: the feed is treated as no
+                # newer than what this client has learned. Only rows this client
+                # actually observed (a learned_at stamp) are kept, so an earlier
+                # feed copy cannot override the coordinates in this feed. A
+                # trusted timestamp keeps the narrower cutoff.
+                cutoff = (
+                    snapshot_clock.strftime("%Y-%m-%d %H:%M:%S")
+                    if snapshot_clock is not None else None
+                )
+                # Both clocks record whole seconds. Prefer a local sighting
+                # on a tie so a later observation in that second survives.
+                for table in mover_sections:
+                    # Capture the same deadline used by expiry before the
+                    # reset replaces the table's default and row deadlines.
+                    # Only keep a deadline that is still ahead of this sync.
+                    effective_deadline = _mover_sighting_deadline_sql(table)
+                    deadline = f"CASE WHEN {effective_deadline} > ? THEN {effective_deadline} END"
+                    if cutoff is None:
                         learned_after_snapshot[table] = cursor.execute(
-                            f"SELECT Name, `Column`, Row, learned_at FROM {table} "
+                            f"SELECT Name, `Column`, Row, {deadline}, learned_at FROM {table} "
+                            "WHERE `Column` <> 'NA' AND Row <> 'NA' "
+                            "AND learned_at IS NOT NULL AND learned_at <> ''",
+                            (scrape_timestamp,),
+                        ).fetchall()
+                    else:
+                        learned_after_snapshot[table] = cursor.execute(
+                            f"SELECT Name, `Column`, Row, {deadline}, learned_at FROM {table} "
                             "WHERE learned_at >= ? AND `Column` <> 'NA' AND Row <> 'NA'",
-                            (cutoff,),
+                            (scrape_timestamp, cutoff),
                         ).fetchall()
 
                 # A missing section says nothing about this dataset. An
@@ -8547,19 +8745,54 @@ class RBCCommunityMap(QMainWindow):
 
                 for table, rows in learned_after_snapshot.items():
                     next_time = guilds_next if table == "guilds" else shops_next
-                    for name, col, row, learned_at in rows:
-                        cursor.execute(
-                            f"UPDATE {table} SET `Column` = ?, Row = ?, learned_at = ? WHERE Name = ?",
-                            (col, row, learned_at, name),
-                        )
+                    for name, col, row, known_next, learned_at in rows:
+                        # The reset above replaced this sighting's deadline with
+                        # the feed's. Restoring the coordinates alone would leave
+                        # a row with no move time at all when the feed omits one,
+                        # so the sighting could never expire (AUD-057).
+                        #
+                        # Which deadline wins follows the same rule as the
+                        # coordinates: a snapshot that cannot be ordered says
+                        # nothing authoritative about what this client already
+                        # knows, so its schedule is not applied either. A
+                        # snapshot that is newer does own the schedule, and a
+                        # deadline it supplies replaces the remembered one.
+                        if cutoff is None:
+                            cursor.execute(
+                                f"UPDATE {table} SET `Column` = ?, Row = ?, learned_at = ?, "
+                                "`next_update` = COALESCE(?, `next_update`) WHERE Name = ?",
+                                (col, row, learned_at, known_next, name),
+                            )
+                        else:
+                            cursor.execute(
+                                f"UPDATE {table} SET `Column` = ?, Row = ?, learned_at = ?, "
+                                "`next_update` = CASE WHEN `next_update` IS NULL "
+                                "OR `next_update` = '' OR `next_update` = 'NA' "
+                                "THEN ? ELSE `next_update` END WHERE Name = ?",
+                                (col, row, learned_at, known_next, name),
+                            )
                         if cursor.rowcount == 0:
+                            remembered = (
+                                known_next if cutoff is None
+                                else (next_time if next_time else known_next)
+                            )
                             cursor.execute(
                                 f"INSERT INTO {table} (Name, `Column`, Row, next_update, last_scraped, learned_at) "
                                 "VALUES (?, ?, ?, ?, ?, ?)",
-                                (name, col, row, next_time, scrape_timestamp, learned_at),
+                                (name, col, row, remembered, scrape_timestamp, learned_at),
                             )
                     if rows:
                         logging.info("Kept %d %s location(s) learned after the snapshot", len(rows), table)
+
+                # Row writes invalidate a default left by an older writer.
+                # Publish this sync's default only after all its row writes.
+                for table in mover_sections:
+                    next_time = guilds_next if table == "guilds" else shops_next
+                    cursor.execute(
+                        "INSERT INTO settings (setting_name, setting_value) VALUES (?, ?) "
+                        "ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value",
+                        (f"{table}_move_deadline", next_time or ""),
+                    )
 
                 # All building locations, including curated POIs, are
                 # server-owned in 0.14.0. Reconcile the complete snapshot.
@@ -8600,24 +8833,7 @@ class RBCCommunityMap(QMainWindow):
                 # valid/malformed response cannot erase known locations.
                 if valid_buildings and not malformed_buildings:
                     building_tables = ("banks", "taverns", "transits", "userbuildings", "placesofinterest")
-                    # Older versions replace these tables without updating the
-                    # marker. Persist invalidation in SQLite so it still runs
-                    # after a rollback to an older app using the same file.
-                    installed_triggers = {
-                        name for (name,) in cursor.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")
-                    }
-                    for table in building_tables:
-                        trigger = f"invalidate_building_revision_{table}"
-                        if trigger not in installed_triggers:
-                            cursor.execute(
-                                "DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
-                            )
-                            cursor.execute(f"""
-                                CREATE TRIGGER {trigger} AFTER DELETE ON {table}
-                                BEGIN
-                                    DELETE FROM settings WHERE setting_name = 'locations_buildings_last_updated';
-                                END
-                            """)
+                    ensure_building_revision_triggers(conn)
                     # A partial mover feed may be fetched again at the same
                     # revision. Replacing buildings twice would erase local
                     # discoveries learned after the first replacement.
@@ -10788,37 +11004,12 @@ class SetDestinationDialog(QDialog):
     def load_next_move_times(self) -> None:
         try:
             with sqlite3.connect(DB_PATH) as conn:
-                cursor = conn.cursor()
-
-                cursor.execute(
-                    """
-                    SELECT next_update, last_scraped
-                    FROM guilds
-                    WHERE next_update IS NOT NULL AND last_scraped IS NOT NULL
-                    ORDER BY next_update ASC
-                    LIMIT 1
-                    """
-                )
-                res = cursor.fetchone()
-                self.next_guild_update = (
-                    datetime.strptime(res[0], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-                    if res else None
-                )
-
-                cursor.execute(
-                    """
-                    SELECT next_update, last_scraped
-                    FROM shops
-                    WHERE next_update IS NOT NULL AND last_scraped IS NOT NULL
-                    ORDER BY next_update ASC
-                    LIMIT 1
-                    """
-                )
-                res = cursor.fetchone()
-                self.next_shop_update = (
-                    datetime.strptime(res[0], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-                    if res else None
-                )
+                for table, attr in (("guilds", "next_guild_update"), ("shops", "next_shop_update")):
+                    (move_at,) = conn.execute(f"SELECT {_mover_default_deadline_sql(table)}").fetchone()
+                    setattr(
+                        self, attr,
+                        datetime.strptime(move_at, MOVE_TIME_FORMAT).replace(tzinfo=timezone.utc) if move_at else None,
+                    )
         except Exception as e:
             logging.error(f"Failed to load next move times: {e}")
             self.next_guild_update = None
@@ -11023,7 +11214,8 @@ class ShoppingListTool(QDialog):
             return
         try:
             self.sqlite_cursor.execute(
-                "SELECT DISTINCT shop_name FROM shop_items"
+                "SELECT DISTINCT shop_name FROM shop_items "
+                "WHERE shop_name IS NOT NULL AND TRIM(shop_name) <> ''"
             )
             shops = sorted((row[0] for row in self.sqlite_cursor.fetchall()), key=str.casefold)
             self.shop_combobox.addItems(shops)
@@ -11238,21 +11430,10 @@ class ShoppingListTool(QDialog):
     def load_shop_move_time(self) -> None:
         try:
             with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute(
-                    """
-                    SELECT next_update
-                    FROM shops
-                    WHERE next_update IS NOT NULL
-                    ORDER BY next_update ASC
-                    LIMIT 1
-                    """
+                (move_at,) = conn.execute(f"SELECT {_mover_default_deadline_sql('shops')}").fetchone()
+                self.next_shop_update = (
+                    datetime.strptime(move_at, MOVE_TIME_FORMAT).replace(tzinfo=timezone.utc) if move_at else None
                 )
-                row = cursor.fetchone()
-                if row:
-                    self.next_shop_update = datetime.strptime(
-                        row[0], "%Y-%m-%d %H:%M:%S"
-                    ).replace(tzinfo=timezone.utc)
         except Exception:
             self.next_shop_update = None
 
@@ -11898,23 +12079,10 @@ class PowersDialog(QDialog):
     def _load_guild_move_time(self) -> None:
         try:
             with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute(
-                    """
-                    SELECT next_update
-                    FROM guilds
-                    WHERE next_update IS NOT NULL
-                    ORDER BY next_update ASC
-                    LIMIT 1
-                    """
+                (move_at,) = conn.execute(f"SELECT {_mover_default_deadline_sql('guilds')}").fetchone()
+                self.next_guild_update = (
+                    datetime.strptime(move_at, MOVE_TIME_FORMAT).replace(tzinfo=timezone.utc) if move_at else None
                 )
-                row = cursor.fetchone()
-                if row:
-                    self.next_guild_update = datetime.strptime(
-                        row[0], "%Y-%m-%d %H:%M:%S"
-                    ).replace(tzinfo=timezone.utc)
-                else:
-                    self.next_guild_update = None
         except Exception:
             self.next_guild_update = None
 
