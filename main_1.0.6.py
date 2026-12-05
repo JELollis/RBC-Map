@@ -8900,18 +8900,16 @@ class RBCCommunityMap(QMainWindow):
                 # deadline and the expiry would never clear it (AUD-057).
                 expire_moved_locations(conn, scrape_timestamp)
                 learned_after_snapshot = {}
-                snapshot_clock = _parse_server_timestamp(
-                    server_last_updated, _snapshot_server_now(data)
-                )
                 # A missing, blank or untrusted timestamp cannot order local
                 # sightings, but retention still runs: the feed is treated as no
                 # newer than what this client has learned. Only rows this client
                 # actually observed (a learned_at stamp) are kept, so an earlier
                 # feed copy cannot override the coordinates in this feed. A
                 # trusted timestamp keeps the narrower cutoff.
+                # Translate the valid server timestamp to the local clock used by learned_at.
                 cutoff = (
-                    (snapshot_clock - _snapshot_clock_offset(data)).strftime(SERVER_NOW_FORMAT)
-                    if snapshot_clock is not None else None
+                    (snapshot_time - _snapshot_clock_offset(data)).strftime(SERVER_NOW_FORMAT)
+                    if snapshot_time is not None else None
                 )
                 # Both clocks record whole seconds. Prefer a local sighting
                 # on a tie so a later observation in that second survives.
