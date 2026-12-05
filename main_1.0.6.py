@@ -7332,7 +7332,11 @@ class RBCCommunityMap(QMainWindow):
             self._release_reports(reports)
             return
 
-        built_choice = self.report_credit_choice
+        # Snapshot the credit in effect now: none while a save is pending or
+        # an opt-out is held, so a later save can't credit this batch.
+        settled = self._credit_save_seq == self._credit_applied_seq
+        built_choice = (self.report_credit_choice
+                        if settled and not self._credit_opt_out_held else (False, ""))
         observed_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         payload = {
             "reports": [
@@ -9618,8 +9622,12 @@ class RBCCommunityMap(QMainWindow):
             return  # saved, or a later Save replaced this one
         if wanted_enabled and self._credit_opt_out_held:
             marker = self._report_credit_off_marker()
-            message = ("Could not save the credit setting, so credit stays off: "
-                       "reports are shared without a name until it is saved.")
+            if self.location_reporting_enabled:
+                message = ("Could not save the credit setting, so credit stays off: "
+                           "reports are shared without a name until it is saved.")
+            else:
+                message = ("Could not save the credit setting, so credit stays off "
+                           "until it is saved.")
             if not (marker and os.path.exists(marker)):
                 # The earlier opt-out never reached the database or the marker.
                 message += (

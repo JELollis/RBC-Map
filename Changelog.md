@@ -1260,7 +1260,9 @@ were never released separately; their changes ship here as 1.0.5.
 - Agreeing to share discovered locations with a renamed reporter credit no
   longer credits reports to the previous name when the rename cannot be
   saved; credit turns off instead (reports are shared without a name until
-  a credit is saved), with a warning that says so.
+  a credit is saved), with a warning that says so. If turning credit off
+  can't be recorded either, it stays off only for this session, and the
+  previous name may return after a restart; the warning says so too.
 - An untrusted, future-dated server timestamp is no longer used as the cutoff
   for keeping locations learned in game, so those sightings survive the
   refresh instead of being cleared by it.
