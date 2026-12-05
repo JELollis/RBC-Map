@@ -155,7 +155,7 @@ from datetime import datetime, timedelta, timezone
 from importlib import metadata as importlib_metadata
 from pathlib import Path
 from threading import Event, Lock, RLock, Thread
-from typing import TYPE_CHECKING, Tuple, Type, TypeVar, cast
+from typing import TYPE_CHECKING, Literal, Tuple, Type, TypeVar, cast
 from urllib.parse import urlparse
 
 import PySide6.QtGui  # kept for dynamic access
@@ -3589,7 +3589,7 @@ def _fetch_location_update_v2(
     log_prefix: str,
     poll_max_seconds: float,
     known_timestamp: str | None = None,
-) -> dict | None:
+) -> dict | None | Literal[False]:
     """Tokenless refresh flow: trigger via /refresh, then poll for fresh data.
 
     Asks the API to refresh (cooldown-gated, no token round-trip). If the API
@@ -3602,8 +3602,7 @@ def _fetch_location_update_v2(
     against ``known_timestamp`` (what we last stored locally): only pull the
     JSON down when the server copy is strictly newer, so a cooldown response
     for data we already hold does not rewrite the DB (and its last_scraped)
-    with unchanged rows. When the server is not newer we return ``None`` to
-    tell the caller there is nothing to update.
+    with unchanged rows. An older usable revision is reported as refused.
 
     Any other status is treated as a failure rather than silently accepting
     whatever is on disk (which would rewrite last_scraped and make stale data
@@ -3613,7 +3612,7 @@ def _fetch_location_update_v2(
     callers on the UI thread pass a small budget to stay responsive.
 
     Returns the parsed locations JSON, or ``None`` when a cooldown response
-    shows the local copy is already current.
+    has no update, or ``False`` if its revision is older.
     """
     logging.info("%sRequesting map refresh...", log_prefix)
     resp = requests.post(UPDATE_REFRESH_URL, timeout=timeout)
@@ -3635,6 +3634,11 @@ def _fetch_location_update_v2(
                 log_prefix, baseline, known_timestamp,
             )
             return _fetch_locations_json(timeout)
+        if baseline and known_timestamp and baseline != known_timestamp:
+            # Both timestamps parsed above: an unusable differing value would
+            # have triggered a fetch. The server is strictly behind our copy.
+            logging.warning("%sOlder cooldown revision (%s < %s)", log_prefix, baseline, known_timestamp)
+            return False
         logging.info(
             "%sCooldown and local data already current (server=%s, local=%s); skipping fetch",
             log_prefix, baseline, known_timestamp,
@@ -3694,7 +3698,7 @@ def fetch_location_update(
     log_prefix: str = "",
     poll_max_seconds: float = REFRESH_POLL_MAX_SECONDS,
     known_timestamp: str | None = None,
-) -> dict | None:
+) -> dict | None | Literal[False]:
     """Refresh locations.json from the bot and return it parsed.
 
     Prefers the tokenless /refresh endpoint (:func:`_fetch_location_update_v2`),
@@ -3718,7 +3722,7 @@ def fetch_location_update(
 
     Returns:
         The parsed locations JSON as a dict, or ``None`` when a cooldown
-        response shows the local copy is already current (nothing to update).
+        response has no update. An older cooldown revision returns ``False``.
         The legacy fallback path always returns a dict.
 
     Raises:
@@ -3771,11 +3775,15 @@ class StartupUpdateWorker(QObject):
             if thread.isInterruptionRequested():
                 self.finished.emit(False, "Startup update canceled")
                 return
+            ok = True
             if data is None:
                 logging.info("[Startup] Local data already current; no update needed")
                 msg = "Data already up to date"
+            elif data is False or not self.app.update_database_with_json(data):
+                ok = False
+                msg = "Location update incomplete: kept newer saved locations. Retry after a newer scrape."
+                logging.warning("[Startup] %s", msg)
             else:
-                self.app.update_database_with_json(data)
                 logging.info("[Startup] Database updated with fresh bot data")
                 msg = "Initial data update completed"
 
@@ -3788,7 +3796,7 @@ class StartupUpdateWorker(QObject):
                 except Exception as exc:
                     logging.warning("[Startup] Community buildings merge failed: %s", exc)
 
-            self.finished.emit(True, msg)
+            self.finished.emit(ok, msg)
 
         except requests.RequestException as exc:
             logging.warning(
@@ -4244,8 +4252,8 @@ class RBCCommunityMap(QMainWindow):
         try:
             # Reload building/coordinate mappings so freshly written locations and
             # crowdsourced buildings appear without a restart (runs on UI thread).
-            if ok:
-                self._reload_owed_map()  # stays owed (and is retried) unless current
+            # Even a refused locations snapshot can accompany new community buildings.
+            self._reload_owed_map()  # stays owed (and is retried) unless current
             # The sync may carry a new move time; re-arm the expiry timer.
             self.expire_moved_locations_now()
         except Exception as e:
@@ -8770,9 +8778,8 @@ class RBCCommunityMap(QMainWindow):
                 known_timestamp=self.get_locations_last_updated(),
             )
 
-            if data is not None:
-                self.update_database_with_json(data)
-            else:
+            ok = data is None or (data is not False and self.update_database_with_json(data))
+            if data is None:
                 logging.info("Update Data: local data already current; nothing to update")
 
             # Crowdsourced non-mover buildings are independent of the locations
@@ -8780,7 +8787,10 @@ class RBCCommunityMap(QMainWindow):
             self.fetch_and_merge_community_buildings(timeout=5)
             self._reload_owed_map()  # stays owed (and is retried) unless current
             self.expire_moved_locations_now()  # re-arm for the new move time
-            return True
+            if not ok:
+                QMessageBox.warning(self, "Location update incomplete",
+                                    "Kept newer saved locations. Retry Update Data after a newer scrape.")
+            return ok
 
         except requests.exceptions.RequestException as e:
             logging.error(f"Update error: {e}")
@@ -8791,12 +8801,14 @@ class RBCCommunityMap(QMainWindow):
             QMessageBox.critical(self, "Error", str(e))
             return False
 
-    def update_database_with_json(self, data):
+    def update_database_with_json(self, data) -> bool:
         """
         Updates the local shops and guilds tables based on the JSON structure from the bot,
-        while preserving Peacekeeper's Missions.
+        while preserving Peacekeeper's Missions. Returns False if a revision guard
+        refused any section; independent accepted changes are still committed.
         """
         try:
+            revision_refused = False
             mover_sections = {}
             for table in MOVER_TABLES:
                 if table not in data:
@@ -8870,6 +8882,7 @@ class RBCCommunityMap(QMainWindow):
                             "Ignoring %s locations from an older or undated snapshot (%r)",
                             table, data.get("last_updated"),
                         )
+                        revision_refused = True
                         del mover_sections[table]
 
                 scrape_timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
@@ -9139,6 +9152,8 @@ class RBCCommunityMap(QMainWindow):
                                 """,
                                 (marker,),
                             )
+                    elif not replayed:
+                        revision_refused = True
                 elif server_buildings is not None:
                     logging.warning(
                         "Ignoring incomplete building snapshot; preserving local building data"
@@ -9165,7 +9180,7 @@ class RBCCommunityMap(QMainWindow):
                             """,
                             (MOVER_REVISION_SETTINGS[table], server_last_updated),
                         )
-                if (snapshot_time is not None
+                if (snapshot_time is not None and not revision_refused
                         and len(mover_sections) == len(MOVER_TABLES)
                         and isinstance(server_buildings, dict) and not malformed_buildings):
                     cursor.execute(
@@ -9196,7 +9211,9 @@ class RBCCommunityMap(QMainWindow):
                     conn.commit()
                     self._map_data_generation += 1
                     self._move_expiry_refresh_owed = True
-                logging.info(f"Database updated with {len(data.get('guilds', {}))} guilds and {len(data.get('shops', {}))} shops.")
+                if revision_refused:
+                    logging.warning("Location revision %r was refused for one or more sections", server_last_updated)
+                return not revision_refused
 
         except Exception as e:
             logging.error(f"Error updating database: {e}")

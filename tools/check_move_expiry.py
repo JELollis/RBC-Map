@@ -966,6 +966,11 @@ def check_wiring() -> None:
     ns["_on_startup_update_finished"](window, True, "done")
     window._reload_owed_map.assert_called_once()
     window.expire_moved_locations_now.assert_called_once()
+    # A refused locations update can still commit independent community buildings.
+    window._reload_owed_map.reset_mock()
+    ns["_on_startup_update_finished"](window, False, "kept newer locations")
+    window._reload_owed_map.assert_called_once()
+    assert "kept newer locations" in window._set_status.call_args.args[0]
     initialize = ast.unparse(next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "initialize_database"))
     assert "ensure_mover_learned_at" in initialize and "expire_moved_locations" in initialize
 
