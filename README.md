@@ -26,7 +26,15 @@ RBC Community Map is a Python desktop companion for **Vampires! The Dark Alleywa
 - Newly learned locations are reflected on the minimap immediately during the current session.
 - Shop and guild locations are cleared when their last received move deadline passes. Fresh locations and future deadlines arrive at launch or through **Update Data**; sightings in game also supply locations. Expiry beyond the last received deadline requires another data update. When a sighting and a snapshot have the same recorded second, the local sighting is kept.
 - Shop and guild locations are also learned from a tavern barman's tip ("The closest shop to here is…", "…is right next to … today") and from standing on a hidden guild. Only shop and guild names the app already knows are accepted.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:50ea0c9f3f6a24c4b578ecf166313aedc61a9aadbd730f23af92d60c6bbb2b44 -->
+
 - Continue using previously synchronized local location data when the update service is unavailable.
+
+If **Update Data** reports that it kept newer saved locations, retry after the next scrape. The feed identifies revisions by timestamp and has no separate generation identifier. After the server clock moves backward, a delayed response and a fresh scrape can look identical. The client keeps the saved locations until the server publishes a valid snapshot newer than their saved revisions. If updates stay paused, the feed operator should check the server clock and publish a fresh scrape after it passes the previous revisions. Clearing the client database is unnecessary.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### Characters and controls
 - Store character login details locally and switch between characters.

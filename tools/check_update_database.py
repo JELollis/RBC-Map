@@ -359,7 +359,7 @@ class FakeMap:
         namespace["DB_PATH"] = self.db_path
         if self.clock is not None:
             namespace["datetime"] = frozen_datetime(self.clock)
-        method(self, data)
+        return method(self, data)
 
     def _upsert_building(self, cursor, kind, name, column, row):
         table = {
@@ -513,6 +513,31 @@ def manual_update_reports_database_failure(root: Path) -> None:
 
     assert method(FailingApp()) is False
     assert FakeMessageBox.critical_calls, "manual failure should show an error"
+
+
+def refresh_reports_refused_revisions(_root: Path) -> None:
+    from unittest.mock import Mock
+
+    manual, manual_ns = load_function("update_data")
+    startup, startup_ns = load_startup_run()
+    manual_ns["QMessageBox"] = Mock()
+    worker = Mock(REQUEST_TIMEOUT=10)
+    startup_ns["QThread"] = Mock()
+    startup_ns["QThread"].currentThread.return_value.isInterruptionRequested.return_value = False
+    for payload, expected in (({}, False), (False, False), (None, True)):
+        app = worker.app = Mock()
+        app.update_database_with_json.return_value = False
+        manual_ns["fetch_location_update"] = startup_ns["fetch_location_update"] = lambda **kwargs: payload
+        assert manual(app) is expected
+        startup(worker)
+        ok, message = worker.finished.emit.call_args.args
+        assert ok is expected
+        if not expected:
+            assert "kept newer" in message
+            manual_ns["QMessageBox"].warning.assert_called_once()
+        manual_ns["QMessageBox"].reset_mock()
+        assert app.update_database_with_json.call_count == (2 if isinstance(payload, dict) else 0)
+        assert app.fetch_and_merge_community_buildings.call_count == 2
 
 
 def dialog_stops_before_success_path() -> None:
@@ -1571,7 +1596,7 @@ def server_clock_judges_server_timestamps(root: Path) -> None:
     responses.extend([
         Response(date_header, {"status": "cooldown", "last_updated": older_local}),
     ])
-    assert ns["_fetch_location_update_v2"](5, "", 0, server_value) is None, (
+    assert ns["_fetch_location_update_v2"](5, "", 0, server_value) is False, (
         "an older cooldown value is still recognised as older under server time")
     assert not responses
 
@@ -1682,12 +1707,13 @@ def server_clock_judges_server_timestamps(root: Path) -> None:
     long_delayed = newer_date - timedelta(minutes=75)
     future_for_response = newer_date + timedelta(minutes=2)
     for date, revision in ((long_delayed, long_delayed), (hour_ahead, future_for_response)):
-        FakeMap(delayed).update({
+        accepted = FakeMap(delayed).update({
             "shops": {"s": {"display": "Fresh Shop", "column": "H", "row": "7th"}}, "guilds": {},
             "buildings": {"bank": {**buildings["bank"], "name": "Delayed Bank"}},
             "last_updated": revision.strftime("%Y-%m-%d %H:%M:%S UTC"),
             "_server_now": date.strftime("%Y-%m-%d %H:%M:%S"),
         })
+        assert accepted is False
         with sqlite3.connect(delayed) as conn:
             assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Fresh Shop'").fetchone() == ("F",)
             assert conn.execute("SELECT Name FROM banks").fetchall() == [("Server Bank",)]
@@ -1695,6 +1721,22 @@ def server_clock_judges_server_timestamps(root: Path) -> None:
             assert settings["locations_server_now_seen"] == newer_date.strftime("%Y-%m-%d %H:%M:%S")
             for key in ("locations_last_updated", "locations_shops_revision", "locations_buildings_last_updated"):
                 assert settings[key] == newer_date.strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    # A fresh scrape from the corrected clock is safe once it passes the
+    # pre-reset revisions; no client-side reset is needed.
+    recovered = newer_date + timedelta(seconds=1)
+    assert FakeMap(delayed).update({
+        "shops": {"s": {"display": "Fresh Shop", "column": "R", "row": "2nd"}}, "guilds": {},
+        "buildings": {"bank": {**buildings["bank"], "name": "Recovered Bank"}},
+        "last_updated": recovered.strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "_server_now": recovered.strftime("%Y-%m-%d %H:%M:%S"),
+    }) is True
+    with sqlite3.connect(delayed) as conn:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Fresh Shop'").fetchone() == ("R",)
+        assert conn.execute("SELECT Name FROM banks").fetchall() == [("Recovered Bank",)]
+        assert dict(conn.execute("SELECT * FROM settings"))["locations_last_updated"] == (
+            recovered.strftime("%Y-%m-%d %H:%M:%S UTC")
+        )
 
     # Upgrading from a build with only the shared watermark: an older
     # snapshot is still ignored and a newer one applied, under server time.
@@ -1832,6 +1874,7 @@ for case in (
     clock_step_does_not_drop_local_sightings,
     startup_close_waits_for_worker,
     manual_update_reports_database_failure,
+    refresh_reports_refused_revisions,
     startup_worker_reports_database_failure,
     missing_buildings_preserves_local_data,
     empty_buildings_preserves_local_data,
