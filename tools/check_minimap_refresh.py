@@ -160,6 +160,8 @@ def _learner_app(conn, refresh_error=None, keep_open=_KeepOpen):
             raise refresh_error
 
     app.refresh_map_data_from_db = refresh
+    app.owed_reloads = []
+    app._owe_map_reload = lambda: app.owed_reloads.append(True)
     return app, reports, refreshes
 
 
@@ -175,6 +177,7 @@ def learned_shop_refreshes_once_and_reports_once() -> None:
         app.learn_buildings_from_html(_shop_html())
         assert len(reports) == 1
         assert len(refreshes) == 1
+        assert app.owed_reloads == [], "a successful reload owes nothing"
         assert conn.execute('SELECT "Column", Row FROM shops').fetchone() == ("Vexation", "16th")
         assert CLOSED, "the learner closes its connection after each page"
 
@@ -192,6 +195,7 @@ def refresh_failure_does_not_drop_report() -> None:
         app, reports, _refreshes = _learner_app(conn, RuntimeError("simulated refresh failure"))
         app.learn_buildings_from_html(_shop_html())
         assert len(reports) == 1, "map refresh failure must not suppress reporting"
+        assert app.owed_reloads == [True], "a failed reload after a committed discovery is owed and retried"
     finally:
         conn.close()
 

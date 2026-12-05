@@ -200,13 +200,22 @@ def check_sync_keeps_newer_learned_locations() -> None:
     )
     assert window._map_data_generation == 2, "the sync bumps the generation before and after its commit"
 
-    # A UI reload that starts after the sync's first bump and reads the old rows
-    # just before the commit sees an unchanged generation and settles the debt;
-    # the sync must re-mark it after committing, or the map stays stale.
+    # A UI reload that reads the old rows while the sync commits must not settle
+    # the debt anywhere between the sync's two generation bumps; otherwise a save
+    # (Set Destination) that runs after the commit and before the second bump
+    # would see no debt and use the old map. The sync holds MAP_DATA_LOCK across
+    # the commit, so the reload's settle step waits until both bumps are done.
     exec(compile(ast.Module(body=[_class_method("_reload_owed_map")], type_ignores=[]), str(MAIN), "exec"), ns)
-    racing = SimpleNamespace(_move_expiry_refresh_owed=False, _map_data_generation=0,
-                             refresh_map_data_from_db=Mock(return_value=True))
+    reload_read = threading.Event()
+    racing = SimpleNamespace(_move_expiry_refresh_owed=False, _map_data_generation=0)
+
+    def read_old_rows():
+        reload_read.set()
+        return True
+
+    racing.refresh_map_data_from_db = Mock(side_effect=read_old_rows)
     racing._reload_owed_map = lambda: ns["_reload_owed_map"](racing)
+    reloader: list[threading.Thread] = []
 
     class CommitRace:
         def __init__(self, inner):
@@ -226,13 +235,18 @@ def check_sync_keeps_newer_learned_locations() -> None:
             # (which reloads only when owed, like expire_moved_locations_now) would
             # use the old map once the commit lands.
             assert racing._move_expiry_refresh_owed is True, "the reload is owed before the commit"
-            if racing._move_expiry_refresh_owed:  # the same guard as the real pass
-                racing._reload_owed_map()  # reads before the commit, after the first bump
-            assert racing._move_expiry_refresh_owed is False, "the racing reload saw no generation change"
+            assert ns["MAP_DATA_LOCK"].locked(), "the sync holds MAP_DATA_LOCK across its commit"
+            thread = threading.Thread(target=racing._reload_owed_map)
+            reloader.append(thread)
+            thread.start()
+            assert reload_read.wait(5), "the racing reload reads the old rows during the commit"
+            assert racing._move_expiry_refresh_owed is True, "the racing reload cannot settle mid-commit"
             self.inner.commit()
 
     ns["sqlite3"] = SimpleNamespace(connect=lambda _: CommitRace(conn), Error=sqlite3.Error)
     ns["update_database_with_json"](racing, snapshot)
+    reloader[0].join(5)
+    assert not reloader[0].is_alive(), "the reload finishes once the sync releases the lock"
     racing.refresh_map_data_from_db.assert_called_once()
     assert racing._move_expiry_refresh_owed is True, "a reload that read just before the commit leaves it owed"
     ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn, Error=sqlite3.Error)
@@ -578,7 +592,8 @@ def check_timer_and_refresh() -> None:
 
     class FakeTimer:
         def __init__(self, _parent):
-            self.timeout = SimpleNamespace(connect=lambda fn: None)
+            self.callbacks = []
+            self.timeout = SimpleNamespace(connect=self.callbacks.append)
             self.started = None
             timers.append(self)
 
@@ -604,12 +619,23 @@ def check_timer_and_refresh() -> None:
     window.refresh_map_data_from_db.assert_called_once()
     assert timers and timers[0].started is not None, "the timer is armed for the next (guild) move"
 
-    soon = (datetime.now(timezone.utc) + timedelta(seconds=20)).strftime("%Y-%m-%d %H:%M:%S")
+    # One fixed instant drives both the scheduler's clock and the deadlines,
+    # so a slow runner can't shift the expected delay.
+    fixed_now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now if tz is not None else fixed_now.replace(tzinfo=None)
+
+    ns["datetime"] = FixedClock
+    soon = (fixed_now + timedelta(seconds=20)).strftime("%Y-%m-%d %H:%M:%S")
     ns["_schedule_move_expiry"](window, soon)
-    assert 15_000 <= timers[0].started <= 22_000, timers[0].started
-    later = (datetime.now(timezone.utc) + timedelta(hours=5)).strftime("%Y-%m-%d %H:%M:%S")
+    assert timers[0].started == 21_000, timers[0].started  # 20 s to the move, plus 1 s
+    later = (fixed_now + timedelta(hours=5)).strftime("%Y-%m-%d %H:%M:%S")
     ns["_schedule_move_expiry"](window, later)
     assert timers[0].started == 60_000, "waits re-check the wall clock every minute (sleep-safe)"
+    ns["datetime"] = datetime
     ns["_schedule_move_expiry"](window, None)
     assert timers[0].started is None
 
@@ -623,6 +649,9 @@ def check_timer_and_refresh() -> None:
     # The real map reload swallows database errors; it must report the failure
     # so the reload stays owed and is retried, even if nothing new is cleared.
     conn2 = _db()
+    # No future move remains after this pass, so only the reload retry can
+    # arm the timer; a missing retry would leave the map stale for good.
+    conn2.execute("UPDATE guilds SET next_update = '2026-11-01 00:00:00'")
     ns["sqlite3"] = SimpleNamespace(connect=lambda _: conn2, Error=sqlite3.Error)
     window._move_expiry_refresh_owed = False
     reads = Mock(side_effect=[sqlite3.OperationalError("database is locked"), (None,) * 14])
@@ -635,8 +664,10 @@ def check_timer_and_refresh() -> None:
     window.refresh_map_data_from_db = lambda: refresh_ns["refresh_map_data_from_db"](window)
     ns["expire_moved_locations_now"](window)  # clears; the real reload hits a locked DB
     assert window._move_expiry_refresh_owed is True, "a failed reload stays owed"
-    assert timers[0].started <= 60_000
-    ns["expire_moved_locations_now"](window)  # nothing new to clear; the owed reload runs
+    assert timers[0].started == 60_000, "with no move left, the failed reload arms the retry interval"
+    timers[0].started = None
+    for fire in timers[0].callbacks:  # the timer fires: nothing new to clear; the owed reload runs
+        fire()
     assert reads.call_count == 2, "the owed reload is retried"
     assert window._move_expiry_refresh_owed is False, "only a successful reload clears the debt"
 
@@ -789,13 +820,26 @@ def check_sync_preserves_concurrent_sighting() -> None:
         sync = threading.Thread(target=run_sync)
         sync.start()
         assert locked.wait(10), "the sync must take its write lock before reading sightings"
-        sighting = threading.Thread(target=save_sighting)
-        sighting.start()
-        sighting.join(0.5)
-        assert sighting.is_alive(), "a sighting must wait while the sync holds the lock"
+        # Observe the contention directly: with no busy timeout, the sighting's
+        # write is refused while the sync holds its write lock.
+        probe = sqlite3.connect(db_path, timeout=0)
+        try:
+            probe.execute(
+                "UPDATE shops SET `Column` = 'Anguish', Row = '71st', learned_at = ? WHERE Name = 'Raced Shop'",
+                (AFTER,),
+            )
+        except sqlite3.OperationalError as e:
+            busy = e
+        else:
+            busy = None
+        finally:
+            probe.rollback()
+            probe.close()
+        assert busy is not None and "locked" in str(busy), "a sighting hits SQLITE_BUSY while the sync holds the lock"
         proceed.set()
         sync.join(10)
-        sighting.join(10)
+        assert not sync.is_alive() and not errors, errors
+        save_sighting()  # the retry after the sync lands
         assert not errors, errors
 
         check = sqlite3.connect(db_path)
@@ -922,8 +966,32 @@ def check_wiring() -> None:
     ns["_on_startup_update_finished"](window, True, "done")
     window._reload_owed_map.assert_called_once()
     window.expire_moved_locations_now.assert_called_once()
+    # A refused locations update can still commit independent community buildings.
+    window._reload_owed_map.reset_mock()
+    ns["_on_startup_update_finished"](window, False, "kept newer locations")
+    window._reload_owed_map.assert_called_once()
+    assert "kept newer locations" in window._set_status.call_args.args[0]
     initialize = ast.unparse(next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "initialize_database"))
     assert "ensure_mover_learned_at" in initialize and "expire_moved_locations" in initialize
+
+
+def check_discovery_reload_debt() -> None:
+    """A failed reload after a committed discovery stays owed and arms a retry."""
+    ns = _namespace()
+    exec(compile(ast.Module(body=[_class_method("_owe_map_reload")], type_ignores=[]), str(MAIN), "exec"), ns)
+    window = SimpleNamespace(_move_expiry_refresh_owed=False, _schedule_move_expiry=Mock())
+    ns["_owe_map_reload"](window)
+    assert window._move_expiry_refresh_owed is True, "the reload is owed until one succeeds"
+    window._schedule_move_expiry.assert_called_once_with(None, retry=True)
+
+    # A running timer (due within a minute) is left alone: restarting it as a
+    # one-minute retry would push back a move expiry that is due sooner.
+    timer = Mock(isActive=Mock(return_value=True))
+    window = SimpleNamespace(_move_expiry_refresh_owed=False, _schedule_move_expiry=Mock(),
+                             _move_expiry_timer=timer)
+    ns["_owe_map_reload"](window)
+    assert window._move_expiry_refresh_owed is True
+    window._schedule_move_expiry.assert_not_called()
 
 
 def main() -> None:
@@ -945,6 +1013,7 @@ def main() -> None:
     check_sync_preserves_concurrent_sighting()
     check_power_reference_uses_current_location()
     check_wiring()
+    check_discovery_reload_debt()
     print("move-expiry checks passed")
 
 
