@@ -3,6 +3,7 @@
 import ast
 from pathlib import Path
 from types import SimpleNamespace
+from bs4 import BeautifulSoup
 from entry_point import main_path
 
 
@@ -21,7 +22,8 @@ class Label:
 def load_methods():
     tree = ast.parse(MAIN.read_text(encoding="utf-8"))
     names = {"_select_compass_route", "_route_selection_key", "refresh_compass_state", "update_minimap",
-             "get_compass_routes", "_route_start", "recenter_minimap"}
+             "get_compass_routes", "_route_start", "recenter_minimap",
+             "process_html", "extract_coordinates_from_html"}
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "RBCCommunityMap")
     methods = [
         node
@@ -29,7 +31,8 @@ def load_methods():
         if isinstance(node, ast.FunctionDef) and node.name in names
     ]
     assert {node.name for node in methods} == names
-    namespace = {"logging": __import__("logging")}
+    namespace = {"logging": __import__("logging"), "BeautifulSoup": BeautifulSoup,
+                 "_CURRENT_CHARACTER": object()}
     exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), namespace)
     return namespace
 
@@ -146,19 +149,27 @@ def manual_route_selection_is_scoped_to_character_and_destination():
 def routes_start_from_the_character_not_the_viewport():
     namespace = load_methods()
     app = SimpleNamespace(
-        character_x=10, character_y=20, zoom_level=3, column_start=0, row_start=0,
+        zoom_level=3, column_start=0, row_start=0, refresh_compass_state=lambda: None,
         destination=(30, 21), update_minimap=lambda: None,
         find_nearest_transit=lambda x, y: [],
         calculate_ap_cost=lambda a, b: max(abs(a[0] - b[0]), abs(a[1] - b[1])),
     )
-    app._route_start = namespace["_route_start"].__get__(app)
-    namespace["recenter_minimap"](app)
+    for name in ("_route_start", "recenter_minimap", "extract_coordinates_from_html", "process_html"):
+        setattr(app, name, namespace[name].__get__(app))
+    page = '<span class="intersect">Aardvark and 1st</span><table><tr>' + (
+        '<td class="cityblock"></td>' * 5
+    ) + '</tr></table>'
+    app.process_html(page, learn=False)
     before = namespace["get_compass_routes"](app)
+    assert before[0][2][0] == (0, 0)
+    for zoom in (5, 7):
+        app.zoom_level = zoom
+        app.process_html(page, learn=False)
+        assert namespace["get_compass_routes"](app) == before, "zoom must not change the route"
     # The map controls move the viewport; the character stays where it is.
     app.column_start, app.row_start = 50, 60
     after = namespace["get_compass_routes"](app)
     assert after == before, "moving the minimap view must not change the route"
-    assert before[0][2][0] == app.character_square
 
     # The info frame and the minimap's route lines measure from the same square.
     tree = ast.parse(MAIN.read_text(encoding="utf-8"))

@@ -600,7 +600,8 @@ def unusable_buildings_do_not_advance_watermark(root: Path) -> None:
     revision = "2026-01-02 00:00:00 UTC"
     bank = {"kind": "bank", "name": "New Bank", "column": "Western City Limits", "row": "Northern City Limits"}
     transit = {"kind": "transit", "name": "Station", "column": "B", "row": "2nd"}
-    for invalid in ({"column": 1234}, {"column": "1234"}, {"row": "B"}, {"name": ["Station"]}):
+    for invalid in ({"column": 1234}, {"column": "1234"}, {"row": "B"}, {"name": ["Station"]},
+                    {"kind": ""}, {"kind": "  "}):
         app.update({
             "shops": {}, "guilds": {}, "last_updated": revision,
             "buildings": {"bank": bank, "transit": {**transit, **invalid}},
@@ -1301,6 +1302,17 @@ def missing_server_date_preserves_building_revision(root: Path) -> None:
     for revision in ("2026-01-01 12:05:00 UTC", "2026-01-01 12:17:00 UTC", None):
         apply_bank("Delayed Bank", revision)
         assert_building_snapshot(db, ("Fresh Bank", "A", "1st"))
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO banks VALUES ('Local Bank', 'B', '2nd')")
+    for revision in (None, "invalid", "2026-01-01 12:35:00 UTC"):
+        apply_bank("Undated Bank", revision, _server_now="2026-01-01 12:22:00")
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT Name FROM banks ORDER BY Name").fetchall() == [
+                ("Fresh Bank",), ("Local Bank",),
+            ]
+            assert dict(conn.execute("SELECT * FROM settings"))["locations_buildings_last_updated"] == (
+                "2026-01-01 12:20:00 UTC"
+            )
     app.clock = datetime(2026, 1, 1, 12, 22)
     apply_bank("New Bank", "2026-01-01 12:22:00 UTC")
     assert_building_snapshot(db, ("New Bank", "A", "1st"))
@@ -1665,29 +1677,24 @@ def server_clock_judges_server_timestamps(root: Path) -> None:
     finally:
         conn.close()
 
-    # A server whose clock ran a month ahead and was then corrected is not a
-    # delayed response: corrected snapshots replace the future-dated data.
-    ahead = hour_ahead + timedelta(days=30)
-    FakeMap(delayed).update({
-        "shops": {"s": {"display": "Fresh Shop", "column": "G", "row": "6th"}}, "guilds": {},
-        "buildings": buildings, "last_updated": ahead.strftime("%Y-%m-%d %H:%M:%S UTC"),
-        "_server_now": ahead.strftime("%Y-%m-%d %H:%M:%S"),
-    })
-    fixed = newer_date + timedelta(minutes=10)
-    FakeMap(delayed).update({
-        "shops": {"s": {"display": "Fresh Shop", "column": "H", "row": "7th"}}, "guilds": {},
-        "buildings": buildings, "last_updated": fixed.strftime("%Y-%m-%d %H:%M:%S UTC"),
-        "_server_now": fixed.strftime("%Y-%m-%d %H:%M:%S"),
-    })
-    conn = sqlite3.connect(delayed)
-    try:
-        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Fresh Shop'").fetchone() == ("H",), (
-            "a corrected server clock recovers from future-dated data")
-        assert conn.execute(
-            "SELECT setting_value FROM settings WHERE setting_name = 'locations_server_now_seen'"
-        ).fetchone() == (fixed.strftime("%Y-%m-%d %H:%M:%S"),), "the corrected time replaces the latest seen"
-    finally:
-        conn.close()
+    # A large gap still doesn't prove a reset. Nor can a delayed response
+    # borrow the newer clock to validate a revision ahead of its own Date.
+    long_delayed = newer_date - timedelta(minutes=75)
+    future_for_response = newer_date + timedelta(minutes=2)
+    for date, revision in ((long_delayed, long_delayed), (hour_ahead, future_for_response)):
+        FakeMap(delayed).update({
+            "shops": {"s": {"display": "Fresh Shop", "column": "H", "row": "7th"}}, "guilds": {},
+            "buildings": {"bank": {**buildings["bank"], "name": "Delayed Bank"}},
+            "last_updated": revision.strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "_server_now": date.strftime("%Y-%m-%d %H:%M:%S"),
+        })
+        with sqlite3.connect(delayed) as conn:
+            assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Fresh Shop'").fetchone() == ("F",)
+            assert conn.execute("SELECT Name FROM banks").fetchall() == [("Server Bank",)]
+            settings = dict(conn.execute("SELECT * FROM settings"))
+            assert settings["locations_server_now_seen"] == newer_date.strftime("%Y-%m-%d %H:%M:%S")
+            for key in ("locations_last_updated", "locations_shops_revision", "locations_buildings_last_updated"):
+                assert settings[key] == newer_date.strftime("%Y-%m-%d %H:%M:%S UTC")
 
     # Upgrading from a build with only the shared watermark: an older
     # snapshot is still ignored and a newer one applied, under server time.
