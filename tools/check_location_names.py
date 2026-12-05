@@ -87,6 +87,10 @@ def _cleanup_db() -> sqlite3.Connection:
         CREATE TABLE placesofinterest (ID INTEGER PRIMARY KEY, `Column` TEXT, Row TEXT, Name TEXT);
         CREATE TABLE shop_items (id INTEGER PRIMARY KEY, shop_name TEXT, item_name TEXT);
         CREATE TABLE settings (setting_name TEXT PRIMARY KEY, setting_value TEXT);
+        CREATE TABLE columns (Name TEXT);
+        INSERT INTO columns VALUES ('Cedar'), ('Ash');
+        CREATE TABLE rows (Name TEXT);
+        INSERT INTO rows VALUES ('1st'), ('2nd');
         -- The owner's database on 2026-12-01 (AUD-059), plus a pawn shop from AVITD.
         INSERT INTO shops (ID, Name, `Column`, Row, last_scraped, learned_at) VALUES
             (15, 'Hermans Scrolls', 'NA', 'NA', NULL, NULL),
