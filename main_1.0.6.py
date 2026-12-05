@@ -3596,6 +3596,8 @@ def _fetch_location_update_v2(
     reports it actually triggered a scrape, poll locations.json until its
     ``last_updated`` field advances past the pre-trigger value, so we return
     genuinely fresh data instead of guessing with a fixed sleep.
+    If response timestamps cannot establish an advance, keep polling until
+    the deadline and return the latest available snapshot.
 
     If the API reports it is cooling down, the bot scraped recently but not
     necessarily since our last write. We compare the server's ``last_updated``
@@ -3652,13 +3654,17 @@ def _fetch_location_update_v2(
     logging.info("%sScrape triggered; polling up to %ss for fresh data", log_prefix, poll_max_seconds)
     deadline = time.monotonic() + poll_max_seconds
 
-    baseline_revision = _parse_server_timestamp(baseline, server_now)
+    baseline_revision = _parse_server_timestamp(baseline, server_now) if server_now is not None else None
 
     def landed(snapshot) -> bool:
-        revision = snapshot.get("last_updated")
-        candidate = _parse_server_timestamp(revision, _snapshot_server_now(snapshot))
-        return (revision != baseline and candidate is not None
-                and (baseline_revision is None or candidate > baseline_revision))
+        snapshot_now = _snapshot_server_now(snapshot)
+        if snapshot_now is None:
+            return False
+        # Without a POST Date, use the GET's server time as a fallback.
+        # A slow PC clock must not turn a known baseline into a missing one.
+        previous = baseline_revision if server_now is not None else _parse_server_timestamp(baseline, snapshot_now)
+        candidate = _parse_server_timestamp(snapshot.get("last_updated"), snapshot_now)
+        return previous is not None and candidate is not None and candidate > previous
 
     latest = _fetch_locations_json(timeout)
     while not landed(latest) and time.monotonic() < deadline:
