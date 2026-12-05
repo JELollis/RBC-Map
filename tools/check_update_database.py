@@ -1395,6 +1395,33 @@ def timestamp_advanced_ignores_invalid_baseline(_root: Path) -> None:
     assert ns["_parse_server_timestamp"](near) is not None
 
 
+def clock_step_does_not_drop_local_sightings(root: Path) -> None:
+    for label, local_hour, learned_at, expected in (
+        ("forward-step", 13, "12:05", "A"),
+        ("slow-pc", 11, "11:05", "A"),
+        ("older-on-both-clocks", 13, "11:55", "B"),
+    ):
+        db = root / f"{label}.db"
+        make_database(db)
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO shops (Name, `Column`, Row, learned_at) VALUES ('Known Shop', 'A', '1st', ?)",
+                (f"2026-01-01 {learned_at}:00",),
+            )
+        app = FakeMap(db)
+        app.clock = datetime(2026, 1, 1, local_hour, 10)
+        app.update({
+            "shops": {"shop": {"display": "Known Shop", "column": "B", "row": "2nd"}},
+            "last_updated": "2026-01-01 12:00:00 UTC",
+            "_server_now": "2026-01-01 12:10:00",
+            "_local_at_server_now": f"2026-01-01 {local_hour}:10:00",
+        })
+        with sqlite3.connect(db) as conn:
+            assert conn.execute(
+                "SELECT `Column` FROM shops WHERE Name = 'Known Shop'"
+            ).fetchone() == (expected,), label
+
+
 def server_clock_judges_server_timestamps(root: Path) -> None:
     """Server timestamps are checked against the API's HTTP Date, not this PC."""
     ns = load_server_timestamp_helpers({})
@@ -1739,6 +1766,7 @@ for case in (
     invalid_shared_timestamp_is_not_stored,
     timestamp_advanced_ignores_invalid_baseline,
     server_clock_judges_server_timestamps,
+    clock_step_does_not_drop_local_sightings,
     startup_close_waits_for_worker,
     manual_update_reports_database_failure,
     startup_worker_reports_database_failure,
