@@ -660,8 +660,11 @@ def partial_mover_snapshot_preserves_missing_data(root: Path) -> None:
     assert_saved_state(("A", "1st"), ("B", "2nd", guild_move), old_timestamp, {"guilds_move_deadline": guild_move})
 
     FakeMap(db).update({"shops": {}, "last_updated": new_timestamp})
-    partial_schedules = {"shops_move_deadline": "", "guilds_move_deadline": guild_move}
-    assert_saved_state(("NA", "NA"), ("B", "2nd", guild_move), old_timestamp, partial_schedules)
+    partial_settings = {
+        "shops_move_deadline": "", "guilds_move_deadline": guild_move,
+        "locations_shops_revision": new_timestamp,
+    }
+    assert_saved_state(("NA", "NA"), ("B", "2nd", guild_move), old_timestamp, partial_settings)
 
     try:
         FakeMap(db).update({"guilds": {}, "shops": {"Bad entry": []}, "last_updated": new_timestamp})
@@ -669,24 +672,23 @@ def partial_mover_snapshot_preserves_missing_data(root: Path) -> None:
         assert "shops" in str(exc)
     else:
         raise AssertionError("malformed mover entry was accepted")
-    assert_saved_state(("NA", "NA"), ("B", "2nd", guild_move), old_timestamp, partial_schedules)
+    assert_saved_state(("NA", "NA"), ("B", "2nd", guild_move), old_timestamp, partial_settings)
 
     # Both mover sections but no buildings section, or a malformed one: the
     # cooldown skip would also skip the buildings, so the watermark waits.
     FakeMap(db).update({"shops": {}, "guilds": {}, "last_updated": new_timestamp})
-    assert_saved_state(("NA", "NA"), ("NA", "NA", None), old_timestamp, {"shops_move_deadline": "", "guilds_move_deadline": ""})
-
-    buildings = {"bank": {"kind": "bank", "name": "Server Bank", "column": "A", "row": "1st"}}
-    FakeMap(db).update({"shops": {}, "guilds": {}, "buildings": buildings, "last_updated": new_timestamp})
-    assert_saved_state(("NA", "NA"), ("NA", "NA", None), new_timestamp, {"shops_move_deadline": "", "guilds_move_deadline": "", "locations_buildings_last_updated": new_timestamp})
-    assert_saved_state(("NA", "NA"), ("NA", "NA", None), old_timestamp)
+    complete_settings = {
+        "shops_move_deadline": "", "guilds_move_deadline": "",
+        "locations_shops_revision": new_timestamp, "locations_guilds_revision": new_timestamp,
+    }
+    assert_saved_state(("NA", "NA"), ("NA", "NA", None), old_timestamp, complete_settings)
     FakeMap(db).update({"shops": {}, "guilds": {}, "buildings": {"bad": []}, "last_updated": new_timestamp})
-    assert_saved_state(("NA", "NA"), ("NA", "NA", None), old_timestamp)
+    assert_saved_state(("NA", "NA"), ("NA", "NA", None), old_timestamp, complete_settings)
 
     # A well-formed buildings section, even an empty one, is what the server
     # holds at this timestamp, so the watermark advances.
     FakeMap(db).update({"shops": {}, "guilds": {}, "buildings": {}, "last_updated": new_timestamp})
-    assert_saved_state(("NA", "NA"), ("NA", "NA", None), new_timestamp)
+    assert_saved_state(("NA", "NA"), ("NA", "NA", None), new_timestamp, complete_settings)
 
 
 def older_mover_snapshot_is_ignored(root: Path) -> None:
@@ -828,8 +830,8 @@ def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
         ]
         assert dict(conn.execute("SELECT * FROM settings")) == {
             "locations_buildings_last_updated": timestamp,
-            "shops_move_deadline": "",
             "locations_shops_revision": timestamp,
+            "shops_move_deadline": "",
         }
 
     app.update({**partial, "guilds": {"Known Guild": {"column": "C", "row": "3rd"}}})
@@ -843,10 +845,10 @@ def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
         assert dict(conn.execute("SELECT * FROM settings")) == {
             "locations_buildings_last_updated": timestamp,
             "locations_last_updated": timestamp,
-            "shops_move_deadline": "",
-            "guilds_move_deadline": "",
             "locations_guilds_revision": timestamp,
             "locations_shops_revision": timestamp,
+            "shops_move_deadline": "",
+            "guilds_move_deadline": "",
         }
 
 
@@ -1451,27 +1453,34 @@ def server_clock_judges_server_timestamps(root: Path) -> None:
 
     # A sighting made after the scrape keeps its square even though this PC's
     # clock (an hour slow) stamped it earlier than the server's last_updated.
+    # The trusted snapshot still supplies the replacement move deadline.
     pc_now = hour_ahead - timedelta(hours=1)
     later_server = (hour_ahead + timedelta(minutes=20)).strftime("%Y-%m-%d %H:%M:%S UTC")
+    known_deadline = (pc_now + timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+    feed_deadline = (pc_now + timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
     conn = sqlite3.connect(db)
     try:
         conn.execute(
-            "UPDATE shops SET `Column` = 'K', Row = '7th', learned_at = ? WHERE Name = 'Clock Shop'",
-            ((pc_now + timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S"),),
+            "UPDATE shops SET `Column` = 'K', Row = '7th', learned_at = ?, next_update = ? WHERE Name = 'Clock Shop'",
+            ((pc_now + timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S"), known_deadline),
         )
         conn.commit()
     finally:
         conn.close()
     FakeMap(db).update({
         "shops": {"s": {"display": "Clock Shop", "column": "NA", "row": "NA"}}, "guilds": {},
+        "shops_next_update": feed_deadline,
         "buildings": buildings, "last_updated": later_server,
         "_server_now": (hour_ahead + timedelta(minutes=40)).strftime("%Y-%m-%d %H:%M:%S"),
         "_local_at_server_now": (pc_now + timedelta(minutes=40)).strftime("%Y-%m-%d %H:%M:%S"),
     })
     conn = sqlite3.connect(db)
     try:
-        assert conn.execute("SELECT `Column`, Row FROM shops WHERE Name = 'Clock Shop'").fetchone() == ("K", "7th"), (
-            "a sighting newer than the scrape survives a slow PC clock")
+        assert conn.execute(
+            "SELECT `Column`, Row, next_update FROM shops WHERE Name = 'Clock Shop'"
+        ).fetchone() == ("K", "7th", feed_deadline), (
+            "a newer sighting survives a slow PC clock and uses the trusted feed deadline"
+        )
     finally:
         conn.close()
 
