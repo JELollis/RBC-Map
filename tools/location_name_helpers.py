@@ -55,11 +55,13 @@ def load_server_timestamp_helpers(namespace: dict | None = None) -> dict:
     these before storing it, so checks that exec that method need them too.
     """
     from datetime import datetime, timedelta, timezone
+    from typing import Literal
 
     namespace = namespace if namespace is not None else {}
     namespace.setdefault("datetime", datetime)
     namespace.setdefault("timedelta", timedelta)
     namespace.setdefault("timezone", timezone)
+    namespace.setdefault("Literal", Literal)
     namespace.setdefault("re", re)
     import email.utils
 
