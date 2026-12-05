@@ -98,7 +98,7 @@ def _window(namespace: dict, conn: sqlite3.Connection):
     window._credit_db_lock = threading.Lock()
     window._credit_save_seq = 0
     window._credit_applied_seq = 0
-    window._credit_committed_seq = 0
+    window._credit_commit = (0, False)
     window._credit_marker_lock = threading.Lock()
     window._credit_opt_out_held = False
     window._credit_pending_choice = (False, "")
@@ -1065,13 +1065,12 @@ def check_stuck_marker_fails_enable_save() -> None:
         marker.mkdir()  # os.remove on a directory fails: the marker cannot be cleared
         assert window.save_report_credit(True, "Main A") is False
         assert window._credit_opt_out_held is True
-        # The database holds the opt-in, but the surviving marker wins at
-        # restart — the held flag keeps this session consistent with that.
-        assert _settings(conn)["report_credit_enabled"] in (1, "1")
-        assert window.save_report_credit(False, "Main A") is True  # an opt-out needs no marker removal
         marker.rmdir()
+        assert _window(ns, conn).report_credit_choice == (False, "Main A"), "marker removal alone cannot enable credit"
         assert window.save_report_credit(True, "Main A") is True
         assert window._load_report_credit() == (True, "Main A")
+        marker.mkdir()
+        assert window.save_report_credit(False, "Main A") is True  # SQLite alone can store an opt-out
 
 
 def check_delayed_opt_out_preserves_committed_name() -> None:
@@ -1099,6 +1098,26 @@ def check_delayed_opt_out_preserves_committed_name() -> None:
         assert window._load_report_credit() == (False, "Main B"), "the committed name survives restart"
         assert window._shown_report_credit() == (False, "Main B"), "the dialog keeps the newer name"
         assert marker.is_dir()
+        marker.rmdir()
+        assert _window(ns, conn).report_credit_choice == (False, "Main B")
+        QApplication.processEvents()
+        warning = ns["QMessageBox"].warning.call_args.args[2]
+        assert "until it is saved" in warning and "restart" not in warning
+
+        # A retry that clears the marker but cannot activate credit must also
+        # leave the stored name disabled.
+        window._write_report_credit_off_marker()
+        conn.executescript("""
+            CREATE TRIGGER reject_credit_enable BEFORE UPDATE ON settings
+            WHEN NEW.setting_name = 'report_credit_enabled' AND NEW.setting_value = '1'
+            BEGIN SELECT RAISE(ABORT, 'could not enable credit'); END;
+        """)
+        assert window.save_report_credit(True, "Main B") is False
+        assert not marker.exists()
+        assert _window(ns, conn).report_credit_choice == (False, "Main B")
+        conn.execute("DROP TRIGGER reject_credit_enable")
+        assert window.save_report_credit(True, "Main B") is True
+        assert _window(ns, conn).report_credit_choice == (True, "Main B")
 
 
 def check_unchecked_credit_saves_no_name() -> None:
