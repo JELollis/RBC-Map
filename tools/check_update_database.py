@@ -716,6 +716,7 @@ def partial_mover_snapshot_preserves_missing_data(root: Path) -> None:
     partial_settings = {
         "shops_move_deadline": "", "guilds_move_deadline": guild_move,
         "locations_shops_revision": new_timestamp,
+        "locations_shops_revision_accepted": new_timestamp,
     }
     assert_saved_state(("NA", "NA"), ("B", "2nd", guild_move), old_timestamp, partial_settings)
 
@@ -733,6 +734,7 @@ def partial_mover_snapshot_preserves_missing_data(root: Path) -> None:
     complete_settings = {
         "shops_move_deadline": "", "guilds_move_deadline": "",
         "locations_shops_revision": new_timestamp, "locations_guilds_revision": new_timestamp,
+        "locations_shops_revision_accepted": new_timestamp, "locations_guilds_revision_accepted": new_timestamp,
     }
     assert_saved_state(("NA", "NA"), ("NA", "NA", None), old_timestamp, complete_settings)
     FakeMap(db).update({"shops": {}, "guilds": {}, "buildings": {"bad": []}, "last_updated": new_timestamp})
@@ -741,7 +743,9 @@ def partial_mover_snapshot_preserves_missing_data(root: Path) -> None:
     # A well-formed buildings section, even an empty one, is what the server
     # holds at this timestamp, so the watermark advances.
     FakeMap(db).update({"shops": {}, "guilds": {}, "buildings": {}, "last_updated": new_timestamp})
-    assert_saved_state(("NA", "NA"), ("NA", "NA", None), new_timestamp, complete_settings)
+    assert_saved_state(("NA", "NA"), ("NA", "NA", None), new_timestamp, {
+        **complete_settings, "locations_last_updated_accepted": new_timestamp,
+    })
 
 
 def older_mover_snapshot_is_ignored(root: Path) -> None:
@@ -883,7 +887,9 @@ def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
         ]
         assert dict(conn.execute("SELECT * FROM settings")) == {
             "locations_buildings_last_updated": timestamp,
+            "locations_buildings_last_updated_accepted": timestamp,
             "locations_shops_revision": timestamp,
+            "locations_shops_revision_accepted": timestamp,
             "shops_move_deadline": "",
         }
 
@@ -897,9 +903,13 @@ def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
         )
         assert dict(conn.execute("SELECT * FROM settings")) == {
             "locations_buildings_last_updated": timestamp,
+            "locations_buildings_last_updated_accepted": timestamp,
             "locations_last_updated": timestamp,
+            "locations_last_updated_accepted": timestamp,
             "locations_guilds_revision": timestamp,
+            "locations_guilds_revision_accepted": timestamp,
             "locations_shops_revision": timestamp,
+            "locations_shops_revision_accepted": timestamp,
             "shops_move_deadline": "",
             "guilds_move_deadline": "",
         }
@@ -1432,6 +1442,65 @@ def timestamp_advanced_ignores_invalid_baseline(_root: Path) -> None:
     assert ns["_parse_server_timestamp"](near) is not None
 
 
+def clock_step_does_not_drop_local_sightings(root: Path) -> None:
+    for label, local_hour, learned_at, expected in (
+        ("forward-step", 13, "12:05", "A"),
+        ("slow-pc", 11, "11:05", "A"),
+        ("older-on-both-clocks", 13, "11:55", "B"),
+    ):
+        db = root / f"{label}.db"
+        make_database(db)
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO shops (Name, `Column`, Row, learned_at) VALUES ('Known Shop', 'A', '1st', ?)",
+                (f"2026-01-01 {learned_at}:00",),
+            )
+        app = FakeMap(db)
+        app.clock = datetime(2026, 1, 1, local_hour, 10)
+        app.update({
+            "shops": {"shop": {"display": "Known Shop", "column": "B", "row": "2nd"}},
+            "last_updated": "2026-01-01 12:00:00 UTC",
+            "_server_now": "2026-01-01 12:10:00",
+            "_local_at_server_now": f"2026-01-01 {local_hour}:10:00",
+        })
+        with sqlite3.connect(db) as conn:
+            assert conn.execute(
+                "SELECT `Column` FROM shops WHERE Name = 'Known Shop'"
+            ).fetchone() == (expected,), label
+
+
+def first_date_cannot_invalidate_applied_revisions(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    app.clock = datetime(2026, 1, 1, 12, 10)
+
+    def refresh(minute, column, bank, **clock):
+        return app.update({
+            "last_updated": f"2026-01-01 12:{minute:02}:00 UTC",
+            "shops": {"shop": {"display": "Clock Shop", "column": column, "row": "2nd"}},
+            "guilds": {},
+            "buildings": {"bank": {"kind": "bank", "name": bank, "column": column, "row": "2nd"}},
+            **clock,
+        })
+
+    assert refresh(10, "A", "Existing Bank") is True
+    assert refresh(0, "B", "Stale Bank", _server_now="2026-01-01 12:00:00") is False
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Clock Shop'").fetchone() == ("A",)
+        assert conn.execute("SELECT Name FROM banks").fetchall() == [("Existing Bank",)]
+        assert dict(conn.execute("SELECT * FROM settings"))["locations_last_updated"] == (
+            "2026-01-01 12:10:00 UTC"
+        )
+    assert refresh(11, "C", "Fresh Bank", _server_now="2026-01-01 12:11:00") is True
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Clock Shop'").fetchone() == ("C",)
+        assert conn.execute("SELECT Name FROM banks").fetchall() == [("Fresh Bank",)]
+        assert dict(conn.execute("SELECT * FROM settings"))["locations_last_updated"] == (
+            "2026-01-01 12:11:00 UTC"
+        )
+
+
 def server_clock_judges_server_timestamps(root: Path) -> None:
     """Server timestamps are checked against the API's HTTP Date, not this PC."""
     ns = load_server_timestamp_helpers({})
@@ -1478,6 +1547,20 @@ def server_clock_judges_server_timestamps(root: Path) -> None:
     assert fetched["_server_now"] == "2026-12-04 17:42:00", fetched
     responses.append(Response(None, {"last_updated": "x", "_server_now": "2099-01-01 00:00:00"}))
     assert "_server_now" not in ns["_fetch_locations_json"](5), "a feed-supplied server time is dropped"
+
+    # A cached GET has an older Date than the POST. Neither an older valid
+    # revision nor one that is ahead of its own Date means the scrape landed.
+    post_date = "Fri, 04 Dec 2026 12:10:00 GMT"
+    old_date = "Fri, 04 Dec 2026 12:00:00 GMT"
+    advanced = "2026-12-04 12:11:00 UTC"
+    responses.extend([
+        Response(post_date, {"last_updated": "2026-12-04 12:10:00 UTC", "status": "triggered"}),
+        Response(old_date, {"last_updated": "2026-12-04 12:00:00 UTC"}),
+        Response(old_date, {"last_updated": advanced}),
+        Response("Fri, 04 Dec 2026 12:11:00 GMT", {"last_updated": advanced}),
+    ])
+    assert ns["_fetch_location_update_v2"](5, "", 30)["last_updated"] == advanced
+    assert not responses, "poll until a newer, valid GET revision arrives"
 
     # The local clock is read when the request leaves, not after the body is
     # decoded, so response delay can't push the local-sighting cutoff later.
@@ -1788,6 +1871,8 @@ for case in (
     invalid_shared_timestamp_is_not_stored,
     timestamp_advanced_ignores_invalid_baseline,
     server_clock_judges_server_timestamps,
+    clock_step_does_not_drop_local_sightings,
+    first_date_cannot_invalidate_applied_revisions,
     startup_close_waits_for_worker,
     manual_update_reports_database_failure,
     refresh_reports_refused_revisions,
