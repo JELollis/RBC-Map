@@ -1257,6 +1257,10 @@ were never released separately; their changes ship here as 1.0.5.
   CHM keeps its links. A new `tools/check_help_bundle.py` check now runs in
   CI and verifies the help sources, the `.hhp`/`.hhc` topic lists and the
   four exported files.
+- Agreeing to share discovered locations with a renamed reporter credit no
+  longer credits reports to the previous name when the rename cannot be
+  saved; credit turns off instead (reports are shared without a name until
+  a credit is saved), with a warning that says so.
 - An untrusted, future-dated server timestamp is no longer used as the cutoff
   for keeping locations learned in game, so those sightings survive the
   refresh instead of being cleared by it.

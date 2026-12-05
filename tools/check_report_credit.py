@@ -759,6 +759,246 @@ def check_stale_dialog_name_is_saved() -> None:
     assert ns["posts"][-1]["reports"][0]["credit"] == "Main B"
 
 
+def check_failed_credit_rename_holds_credit_off() -> None:
+    """CodeRabbit on #82: agreeing to share with a renamed credit must not
+    leave reports going out under the older stored name when the rename
+    can't be saved. Credit is held off (in memory and in the marker) instead;
+    sharing itself is left alone, so no other writer can race the rollback."""
+    import tempfile
+    from pathlib import Path
+
+    report = [{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}]
+    locked = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
+                             Error=sqlite3.Error)
+    with tempfile.TemporaryDirectory() as tmp:
+        conn = _db()
+        ns = _namespace(conn)
+        ns["DB_PATH"] = Path(tmp) / "rbc_map_data.db"
+        marker = Path(tmp) / "report_credit_off"
+        window = _window(ns, conn)
+        good = ns["sqlite3"]
+        assert window.save_report_credit(True, "Main A")
+
+        # Consent accepted with Main B; the caller turns sharing on; the save fails.
+        window._consent_dialog_credit = (True, "Main B")
+        assert window._apply_consent_credit(True, "Main B") is True
+        ns["sqlite3"] = locked
+        _send_all(ns)
+        ns["sqlite3"] = good
+        assert window.report_credit_choice == (True, "Main A"), "the older name is still settled"
+        assert window._credit_opt_out_held and marker.exists(), "credit is held off, durably"
+        assert window.location_reporting_enabled is True, "sharing is not touched"
+        window._flush_reports(report)
+        _send_all(ns)
+        assert "credit" not in ns["posts"][-1]["reports"][0], "Main A is never sent"
+        assert window._load_report_credit()[0] is False, "and stays off after a restart"
+        assert window._shown_report_credit() == (False, "Main A"), "the next dialog shows it off"
+
+        # A later successful save lifts the hold and the marker.
+        window._consent_dialog_credit = window._shown_report_credit()
+        assert window._apply_consent_credit(True, "Main B") is True
+        _send_all(ns)
+        assert not window._credit_opt_out_held and not marker.exists()
+        window._flush_reports(report)
+        _send_all(ns)
+        assert ns["posts"][-1]["reports"][0]["credit"] == "Main B"
+
+    # Re-accepting a still-pending name starts no new save; if that pending
+    # save then fails, credit is still held off (no consent seq to re-arm).
+    with tempfile.TemporaryDirectory() as tmp:
+        conn = _db()
+        ns = _namespace(conn)
+        ns["DB_PATH"] = Path(tmp) / "rbc_map_data.db"
+        marker = Path(tmp) / "report_credit_off"
+        window = _window(ns, conn)
+        good = ns["sqlite3"]
+        assert window.save_report_credit(True, "Main A")
+        window._consent_dialog_credit = (True, "Main B")
+        assert window._apply_consent_credit(True, "Main B") is True
+        assert len(ns["queued"]) == 1
+        window._consent_dialog_credit = window._shown_report_credit()  # pending Main B
+        assert window._apply_consent_credit(True, "Main B") is True
+        assert len(ns["queued"]) == 1, "the pending save is reused"
+        ns["sqlite3"] = locked
+        _send_all(ns)
+        ns["sqlite3"] = good
+        assert window._credit_opt_out_held and marker.exists()
+        window._flush_reports(report)
+        _send_all(ns)
+        assert "credit" not in ns["posts"][-1]["reports"][0]
+
+    # The marker can't be written: credit is held off in memory only, and
+    # the warning says it may come back after a restart.
+    with tempfile.TemporaryDirectory() as tmp:
+        conn = _db()
+        ns = _namespace(conn)
+        ns["DB_PATH"] = Path(tmp) / "rbc_map_data.db"
+        window = _window(ns, conn)
+        good = ns["sqlite3"]
+        assert window.save_report_credit(True, "Main A")
+        window._write_report_credit_off_marker = lambda: False
+        window._consent_dialog_credit = (True, "Main B")
+        assert window._apply_consent_credit(True, "Main B") is True
+        seq = window._credit_save_seq
+        ns["sqlite3"] = locked
+        _send_all(ns)
+        ns["sqlite3"] = good
+        assert window._credit_opt_out_held
+        warn = Mock()
+        ns["QMessageBox"] = SimpleNamespace(warning=warn)
+        window._on_report_credit_saved(False, True, seq)
+        message = warn.call_args[0][2]
+        assert "stays off" in message and "restart" in message, message
+        window._flush_reports(report)
+        _send_all(ns)
+        assert "credit" not in ns["posts"][-1]["reports"][0]
+
+    # A failure that a newer save already superseded changes nothing: the
+    # newer save decides.
+    with tempfile.TemporaryDirectory() as tmp:
+        conn = _db()
+        ns = _namespace(conn)
+        ns["DB_PATH"] = Path(tmp) / "rbc_map_data.db"
+        marker = Path(tmp) / "report_credit_off"
+        window = _window(ns, conn)
+        good = ns["sqlite3"]
+        assert window.save_report_credit(True, "Main A")
+        window._start_report_credit_save(True, "Main B")
+        old_seq = window._credit_save_seq
+        failing_run = ns["queued"].pop(0)
+        window._start_report_credit_save(True, "Main C")
+        ns["sqlite3"] = locked
+        failing_run()               # superseded: skipped before it writes
+        ns["sqlite3"] = good
+        assert old_seq < window._credit_save_seq
+        assert not window._credit_opt_out_held and not marker.exists()
+        _send_all(ns)
+        assert window.report_credit_choice == (True, "Main C")
+
+
+def check_failed_rename_hold_waits_for_report_in_flight() -> None:
+    """A failed rename waits for in-flight reports before it settles.
+
+    Marker writes do not hold the send lock, so uncredited reports can continue.
+    """
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    assert window.save_report_credit(True, "Main A")
+    real_lock = window._report_send_lock
+    held_at_release = []
+
+    class _RecordingLock:
+        def acquire(self, *a, **k):
+            return real_lock.acquire(*a, **k)
+
+        def release(self):
+            held_at_release.append(window._credit_opt_out_held)
+            real_lock.release()
+
+        def locked(self):
+            return real_lock.locked()
+
+        def __enter__(self):
+            self.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            self.release()
+
+    seen = []
+    window._write_report_credit_off_marker = lambda: seen.append(real_lock.locked()) or True
+    window._start_report_credit_save(True, "Main B")
+    window._report_send_lock = _RecordingLock()
+    good = ns["sqlite3"]
+    ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
+                                    Error=sqlite3.Error)
+    _send_all(ns)
+    ns["sqlite3"] = good
+    window._report_send_lock = real_lock
+    assert window._credit_opt_out_held and seen == [False], seen
+    assert True in held_at_release, held_at_release
+
+
+def check_failed_rename_does_not_block_send_during_newer_opt_out() -> None:
+    """A report can go out uncredited while a newer opt-out writes its marker."""
+    from contextlib import contextmanager
+
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    assert window.save_report_credit(True, "Main A")
+    window._start_report_credit_save(True, "Main B")
+    failed_rename = ns["queued"].pop()
+    window._save_report_credit_locked = Mock(return_value=False)
+    real_marker_lock = window._credit_marker_lock
+
+    def write_marker():
+        assert not window._report_send_lock.locked(), "rename stalls sends during the opt-out write"
+        report = [{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}]
+        window._flush_reports(report)
+        ns["queued"].pop()()
+        assert "credit" not in ns["posts"][-1]["reports"][0]
+        return True
+
+    @contextmanager
+    def opt_out_before_marker_acquisition():
+        # Let the newer opt-out take the marker lock before the failed rename.
+        window._credit_marker_lock = real_marker_lock
+        window._start_report_credit_save(False, "Main A")
+        with real_marker_lock:
+            yield
+
+    window._write_report_credit_off_marker = Mock(side_effect=write_marker)
+    window._credit_marker_lock = opt_out_before_marker_acquisition()
+    failed_rename()
+    window._write_report_credit_off_marker.assert_called_once_with()
+
+
+def check_superseded_failed_save_does_not_hold_credit_off() -> None:
+    """A save that was replaced while it waited for the database returns False,
+    but that is not a failure of the user's current choice: only the latest
+    save may hold credit off."""
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        conn = _db()
+        ns = _namespace(conn)
+        ns["DB_PATH"] = Path(tmp) / "rbc_map_data.db"
+        marker = Path(tmp) / "report_credit_off"
+        window = _window(ns, conn)
+        ns["posts"].clear()
+        assert window.save_report_credit(True, "Main A")
+        assert not marker.exists()
+
+        def _replaced_while_waiting(enabled, name, seq=None):
+            # A newer Save landed between the worker's first sequence check and
+            # the re-check under the settings lock, so this one is skipped.
+            window._credit_save_seq += 1
+            return False
+
+        real_save = window._save_report_credit_locked
+        window._save_report_credit_locked = _replaced_while_waiting
+        window._start_report_credit_save(True, "Main B")
+        _send_all(ns)
+        assert window._credit_opt_out_held is False, "a replaced save is not a failure"
+        assert not marker.exists(), "and writes no opt-out marker"
+
+        # The newer save the sequence stands for is what settles the choice.
+        window._save_report_credit_locked = real_save
+        window._start_report_credit_save(True, "Main A")
+        _send_all(ns)
+        assert window._credit_applied_seq == window._credit_save_seq
+
+        # Reports carry the settled credit, not the abandoned rename.
+        report = [{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}]
+        window._seen_buildings.add(("shop", "Interesting Times", "Buzzard|76th"))
+        window._flush_reports(report)
+        _send_all(ns)
+        assert ns["posts"][-1]["reports"][0]["credit"] == "Main A"
+
+
 def check_unchecked_credit_saves_no_name() -> None:
     """Devin on #71: with credit unchecked the name box is only a prefill, so
     agreeing must not store that character and offer it next time."""
@@ -1013,6 +1253,10 @@ def main() -> None:
     check_consent_opt_out_saved_before_sharing()
     check_old_save_cannot_undo_opt_out()
     check_stale_dialog_name_is_saved()
+    check_failed_credit_rename_holds_credit_off()
+    check_superseded_failed_save_does_not_hold_credit_off()
+    check_failed_rename_hold_waits_for_report_in_flight()
+    check_failed_rename_does_not_block_send_during_newer_opt_out()
     check_unchecked_credit_saves_no_name()
     check_failed_credit_read_saves_the_off_it_shows()
     check_opt_out_without_storage_keeps_sharing_off()

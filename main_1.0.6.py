@@ -9208,10 +9208,11 @@ class RBCCommunityMap(QMainWindow):
             )
         self.toggle_location_reporting(enabled)
         self._reporting_pref_was_unset = False
-        # Sync the menu check without re-triggering the persist handler.
+        # Sync the menu check without re-triggering the persist handler. Use
+        # the effective state, so the menu cannot disagree with the sender.
         if hasattr(self, "reporting_action") and self.reporting_action is not None:
             self.reporting_action.blockSignals(True)
-            self.reporting_action.setChecked(enabled)
+            self.reporting_action.setChecked(bool(self.location_reporting_enabled))
             self.reporting_action.blockSignals(False)
 
     def _load_report_credit(self) -> tuple[bool, str]:
@@ -9585,6 +9586,24 @@ class RBCCommunityMap(QMainWindow):
                                 bool(enabled and clean_name), clean_name, seq)
                         except Exception as retry_error:
                             logging.error("Report credit save failed: %s", type(retry_error).__name__)
+                if not saved and enabled and clean_name:
+                    # A failed opt-in or rename leaves the older name settled.
+                    # Reports must not go out under a name the user just
+                    # replaced, so hold credit off, in memory and in the
+                    # marker that _load_report_credit honours at startup. Only
+                    # the latest save may do this: a newer one decides
+                    # instead, and a later successful save clears both.
+                    with self._credit_marker_lock:
+                        hold = seq == self._credit_save_seq
+                        if hold:
+                            self._credit_opt_out_held = True
+                            self._write_report_credit_off_marker()
+                    if hold:
+                        # Let any in-flight report finish before settling the
+                        # failure. Keep the locks separate so sends don't wait
+                        # for marker I/O and new saves don't wait for a POST.
+                        with self._report_send_lock:
+                            pass
                 self._credit_applied_seq = seq
                 if saved:
                     self._credit_saved_seq = seq
@@ -9599,7 +9618,8 @@ class RBCCommunityMap(QMainWindow):
             return  # saved, or a later Save replaced this one
         if wanted_enabled and self._credit_opt_out_held:
             marker = self._report_credit_off_marker()
-            message = "Could not save the credit setting, so credit stays off."
+            message = ("Could not save the credit setting, so credit stays off: "
+                       "reports are shared without a name until it is saved.")
             if not (marker and os.path.exists(marker)):
                 # The earlier opt-out never reached the database or the marker.
                 message += (
