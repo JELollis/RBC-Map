@@ -8910,9 +8910,11 @@ class RBCCommunityMap(QMainWindow):
                 # actually observed (a learned_at stamp) are kept, so an earlier
                 # feed copy cannot override the coordinates in this feed. A
                 # trusted timestamp keeps the narrower cutoff.
-                # Translate the valid server timestamp to the local clock used by learned_at.
+                # Translate the cutoff when the PC is behind. A fast PC may
+                # have jumped forward after learned_at was stamped, so do not
+                # move the cutoff later than the unadjusted server time.
                 cutoff = (
-                    (snapshot_time - _snapshot_clock_offset(data)).strftime(SERVER_NOW_FORMAT)
+                    (snapshot_time - max(timedelta(0), _snapshot_clock_offset(data))).strftime(SERVER_NOW_FORMAT)
                     if snapshot_time is not None else None
                 )
                 # Both clocks record whole seconds. Prefer a local sighting
