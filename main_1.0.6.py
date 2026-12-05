@@ -3479,12 +3479,6 @@ def _fetch_locations_json(timeout: int) -> dict:
 # "Now" is the API server's clock (its HTTP Date header) when a response
 # carried one, otherwise this machine's clock.
 SERVER_TIMESTAMP_SKEW = timedelta(minutes=5)
-# A response whose Date is this far behind the latest one seen is the server
-# correcting its clock, not a delayed response (see update_database_with_json).
-# Accepted trade-off: Date alone can't tell a smaller correction from a
-# delayed response, so after the server's clock is set back by less than this,
-# mover updates wait until it passes the latest time seen (at most this long).
-SERVER_CLOCK_CORRECTION = timedelta(hours=1)
 # Snapshot key holding the server's UTC time from the response's Date header.
 # The bot's feed never sets it; _fetch_locations_json drops any it does send.
 SERVER_NOW_KEY = "_server_now"
@@ -6565,11 +6559,15 @@ class RBCCommunityMap(QMainWindow):
         coin changes are applied only while that character is still selected.
         """
         try:
-            # Extract coordinates for the minimap
-            x_coord, y_coord = self.extract_coordinates_from_html(html)
+            # The 3x3 page anchor is one cell above and left of the player.
+            # Larger minimaps can shift their viewport anchor at the city limits.
+            x_coord, y_coord = self.extract_coordinates_from_html(html, zoom_level=3)
             if x_coord is not None and y_coord is not None:
-                # Set character coordinates directly
-                self.character_x, self.character_y = x_coord, y_coord
+                self.character_square = (x_coord + 1, y_coord + 1)
+                self.character_x, self.character_y = (
+                    (x_coord, y_coord) if self.zoom_level == 3
+                    else self.extract_coordinates_from_html(html)
+                )
                 logging.debug(f"Set character coordinates to x={self.character_x}, y={self.character_y}")
 
                 # Update the minimap center based on new coordinates
@@ -8249,13 +8247,6 @@ class RBCCommunityMap(QMainWindow):
 
         self.column_start = self.character_x - zoom_offset
         self.row_start = self.character_y - zoom_offset
-        # The character's square in map coordinates. Routes start here; the
-        # viewport (column_start/row_start) can move with the map controls
-        # while the character stands still.
-        self.character_square = (
-            self.column_start + self.zoom_level // 2,
-            self.row_start + self.zoom_level // 2,
-        )
 
         logging.debug(f"Recentered minimap: x={self.character_x}, y={self.character_y}, col_start={self.column_start}, row_start={self.row_start}")
         self.update_minimap()
@@ -8843,18 +8834,11 @@ class RBCCommunityMap(QMainWindow):
                 # A delayed response carries an older Date than the one that
                 # accepted the stored revisions. Judged against that older
                 # time they could look future-dated and stop fencing, so use
-                # the latest server time seen; only a newer server time may
-                # call a stored revision future-dated. A Date far behind the
-                # latest seen is not a delay but the server correcting a clock
-                # that ran ahead: that time is used and replaces the latest
-                # seen, so corrected snapshots can recover.
+                # the latest server time seen to check stored revisions. A
+                # Date gap alone cannot distinguish a delay from a clock reset.
                 seen_now = _snapshot_server_now(stored_revisions, "locations_server_now_seen")
-                if (response_now is not None and seen_now is not None
-                        and response_now < seen_now - SERVER_CLOCK_CORRECTION):
-                    seen_now = None
-                reference_now = (max(response_now, seen_now) if response_now and seen_now
-                                 else response_now)
-                snapshot_time = _parse_server_timestamp(data.get("last_updated"), reference_now)
+                reference_now = max((now for now in (response_now, seen_now) if now is not None), default=None)
+                snapshot_time = _parse_server_timestamp(data.get("last_updated"), response_now)
                 if response_now is not None and (seen_now is None or response_now > seen_now):
                     cursor.execute(
                         """
@@ -9077,7 +9061,7 @@ class RBCCommunityMap(QMainWindow):
                             malformed_buildings = True
                             continue
                         kind = entry.get("kind")
-                        if not isinstance(kind, str):
+                        if not isinstance(kind, str) or not kind.strip():
                             malformed_buildings = True
                             continue
                         building_meta = BUILDING_CLASS_MAP.get(kind)
@@ -9137,7 +9121,6 @@ class RBCCommunityMap(QMainWindow):
                     replayed = stored_revision is not None and stored_revision[0] in replay_markers
                     if not replayed and (
                         last_building_revision is None
-                        or (building_revision is None and reference_now is not None)
                         or (building_revision is not None and building_revision > last_building_revision)
                     ):
                         for table in building_tables:
