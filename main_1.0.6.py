@@ -9320,18 +9320,24 @@ class RBCCommunityMap(QMainWindow):
         with self._credit_marker_lock:
             # A newer Save may have recorded an opt-out meanwhile; only the
             # latest save may clear the marker or the held opt-out.
-            if seq is None or seq == self._credit_save_seq:
-                self._credit_opt_out_held = False
-            if marker and (seq is None or seq == self._credit_save_seq):
+            latest = seq is None or seq == self._credit_save_seq
+            marker_stuck = False
+            if marker and latest:
                 try:
                     os.remove(marker)
                 except FileNotFoundError:
                     pass
                 except OSError as e:
+                    marker_stuck = True
                     logging.warning(f"Could not remove the credit opt-out marker: {e}")
+            if latest:
+                # A surviving marker turns credit off at the next start, so a
+                # save that enables credit must not report success while it
+                # stays: keep the hold and fail the save instead.
+                self._credit_opt_out_held = bool(enabled and marker_stuck)
         # The name stays out of the log: users attach logs to public issues.
-        logging.info("Report credit %s", "on" if enabled else "off")
-        return True
+        logging.info("Report credit %s", "on" if enabled and not marker_stuck else "off")
+        return not (latest and enabled and marker_stuck)
 
     def _shown_report_credit(self) -> tuple[bool, str]:
         """The credit choice the opt-in dialog starts from.

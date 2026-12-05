@@ -1052,6 +1052,31 @@ def check_superseded_failed_save_does_not_hold_credit_off() -> None:
         assert ns["posts"][-1]["reports"][0]["credit"] == "Main A"
 
 
+def check_stuck_marker_fails_enable_save() -> None:
+    """CodeRabbit on #85: a save that enables credit but cannot remove the
+    credit-off marker must not report success — the marker would turn credit
+    off at the next start while this session credited reports."""
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        conn = _db()
+        ns = _namespace(conn)
+        ns["DB_PATH"] = Path(tmp) / "rbc_map_data.db"
+        window = _window(ns, conn)
+        marker = Path(tmp) / "report_credit_off"
+        marker.mkdir()  # os.remove on a directory fails: the marker cannot be cleared
+        assert window.save_report_credit(True, "Main A") is False
+        assert window._credit_opt_out_held is True
+        # The database holds the opt-in, but the surviving marker wins at
+        # restart — the held flag keeps this session consistent with that.
+        assert _settings(conn)["report_credit_enabled"] in (1, "1")
+        assert window.save_report_credit(False, "Main A") is True  # an opt-out needs no marker removal
+        marker.rmdir()
+        assert window.save_report_credit(True, "Main A") is True
+        assert window._load_report_credit() == (True, "Main A")
+
+
 def check_unchecked_credit_saves_no_name() -> None:
     """Devin on #71: with credit unchecked the name box is only a prefill, so
     agreeing must not store that character and offer it next time."""
@@ -1311,6 +1336,7 @@ def main() -> None:
     check_failed_rename_hold_waits_for_report_in_flight()
     check_batch_built_during_hold_stays_uncredited()
     check_failed_rename_does_not_block_send_during_newer_opt_out()
+    check_stuck_marker_fails_enable_save()
     check_unchecked_credit_saves_no_name()
     check_failed_credit_read_saves_the_off_it_shows()
     check_opt_out_without_storage_keeps_sharing_off()
