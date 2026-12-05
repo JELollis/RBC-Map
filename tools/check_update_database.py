@@ -1616,6 +1616,34 @@ def server_clock_judges_server_timestamps(root: Path) -> None:
     assert ns["_fetch_location_update_v2"](5, "", 30)["last_updated"] == advanced
     assert not responses, "poll until a newer, valid GET revision arrives"
 
+    # The PC is an hour slow and the POST has no Date. An older GET dated
+    # after the baseline still must not end polling.
+    real_datetime, real_time = ns["datetime"], ns["time"]
+    ns["datetime"] = frozen_datetime(datetime(2026, 12, 4, 11, 10))
+    try:
+        responses.extend([
+            Response(None, {"last_updated": "2026-12-04 12:10:00 UTC", "status": "triggered"}),
+            Response("Fri, 04 Dec 2026 12:11:00 GMT", {"last_updated": "2026-12-04 12:00:00 UTC"}),
+            Response("Fri, 04 Dec 2026 12:11:00 GMT", {"last_updated": advanced}),
+        ])
+        assert ns["_fetch_location_update_v2"](5, "", 30)["last_updated"] == advanced
+        assert not responses
+
+        # Without a usable GET clock, a newer-looking value can't end
+        # polling early. The timeout still returns the last downloaded data.
+        ticks = iter((0, 1, 2))
+        ns["time"] = SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda _: None)
+        fallback = "2026-12-04 11:02:00 UTC"
+        responses.extend([
+            Response(None, {"last_updated": "2026-12-04 11:00:00 UTC", "status": "triggered"}),
+            Response(None, {"last_updated": "2026-12-04 11:01:00 UTC"}),
+            Response(None, {"last_updated": fallback}),
+        ])
+        assert ns["_fetch_location_update_v2"](5, "", 2)["last_updated"] == fallback
+        assert not responses
+    finally:
+        ns["datetime"], ns["time"] = real_datetime, real_time
+
     # The local clock is read when the request leaves, not after the body is
     # decoded, so response delay can't push the local-sighting cutoff later.
     real_datetime = ns["datetime"]
