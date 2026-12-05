@@ -98,7 +98,6 @@ def _window(namespace: dict, conn: sqlite3.Connection):
     window._credit_db_lock = threading.Lock()
     window._credit_save_seq = 0
     window._credit_applied_seq = 0
-    window._credit_saved_seq = 0
     window._credit_committed_seq = 0
     window._credit_marker_lock = threading.Lock()
     window._credit_opt_out_held = False
@@ -554,7 +553,6 @@ def check_worker_exception_settles_save() -> None:
     _send_all(ns)
     window._set_report_credit_choice = real_set
     assert window.report_credit_choice == (True, "Main Two")
-    assert window._credit_saved_seq == window._credit_save_seq, "counted as saved"
     QApplication.processEvents()
     ns["QMessageBox"].warning.assert_not_called()
 
@@ -568,7 +566,6 @@ def check_worker_exception_settles_save() -> None:
     _send_all(ns)
     ns["sqlite3"] = good_sqlite
     assert window._credit_opt_out_held, "the opt-out still holds"
-    assert window._credit_saved_seq != window._credit_save_seq
     QApplication.processEvents()
     ns["QMessageBox"].warning.assert_called_once()
 
@@ -1077,6 +1074,33 @@ def check_stuck_marker_fails_enable_save() -> None:
         assert window._load_report_credit() == (True, "Main A")
 
 
+def check_delayed_opt_out_preserves_committed_name() -> None:
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        conn = _db()
+        ns = _namespace(conn)
+        ns["DB_PATH"] = Path(tmp) / "rbc_map_data.db"
+        window = _window(ns, conn)
+        window._start_report_credit_save(False, "Main A")
+        window._start_report_credit_save(True, "Main B")
+        older, newer = ns["queued"]
+        marker = Path(tmp) / "report_credit_off"
+        marker.unlink()
+        marker.mkdir()  # SQLite can commit, but os.remove cannot clear this marker.
+        results = []
+        window.report_credit_saved.connect(lambda *args: results.append(args))
+
+        newer()
+        assert results == [(False, True, window._credit_save_seq)]
+        assert window._load_report_credit() == (False, "Main B")
+        older()
+        assert window._load_report_credit() == (False, "Main B"), "the committed name survives restart"
+        assert window._shown_report_credit() == (False, "Main B"), "the dialog keeps the newer name"
+        assert marker.is_dir()
+
+
 def check_unchecked_credit_saves_no_name() -> None:
     """Devin on #71: with credit unchecked the name box is only a prefill, so
     agreeing must not store that character and offer it next time."""
@@ -1337,6 +1361,7 @@ def main() -> None:
     check_batch_built_during_hold_stays_uncredited()
     check_failed_rename_does_not_block_send_during_newer_opt_out()
     check_stuck_marker_fails_enable_save()
+    check_delayed_opt_out_preserves_committed_name()
     check_unchecked_credit_saves_no_name()
     check_failed_credit_read_saves_the_off_it_shows()
     check_opt_out_without_storage_keeps_sharing_off()
