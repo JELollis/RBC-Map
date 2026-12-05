@@ -1,6 +1,7 @@
 """Regression checks for update-database validation and error propagation."""
 
 import ast
+import email.utils
 import gc
 import logging
 import os
@@ -318,6 +319,10 @@ def make_database(path: Path) -> None:
             CREATE TABLE shop_items (shop_name TEXT, item_name TEXT, base_price INTEGER,
                                      charisma_level_1 INTEGER, charisma_level_2 INTEGER, charisma_level_3 INTEGER);
             CREATE TABLE settings (setting_name TEXT PRIMARY KEY, setting_value TEXT);
+            CREATE TABLE columns (Name TEXT);
+            INSERT INTO columns VALUES ('A'), ('B'), ('C'), ('WCL'), ('Western City Limits');
+            CREATE TABLE rows (Name TEXT);
+            INSERT INTO rows VALUES ('1st'), ('2nd'), ('3rd'), ('4th'), ('NCL'), ('Northern City Limits');
             CREATE TABLE banks (Name TEXT, "Column" TEXT, "Row" TEXT);
             CREATE TABLE taverns (Name TEXT, "Column" TEXT, "Row" TEXT);
             CREATE TABLE transits (Name TEXT, "Column" TEXT, "Row" TEXT);
@@ -588,6 +593,29 @@ def mixed_valid_and_malformed_preserves_local_data(root: Path) -> None:
     assert_building_snapshot(db)
 
 
+def unusable_buildings_do_not_advance_watermark(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    revision = "2026-01-02 00:00:00 UTC"
+    bank = {"kind": "bank", "name": "New Bank", "column": "Western City Limits", "row": "Northern City Limits"}
+    transit = {"kind": "transit", "name": "Station", "column": "B", "row": "2nd"}
+    for invalid in ({"column": 1234}, {"column": "1234"}, {"row": "B"}, {"name": ["Station"]}):
+        app.update({
+            "shops": {}, "guilds": {}, "last_updated": revision,
+            "buildings": {"bank": bank, "transit": {**transit, **invalid}},
+        })
+        assert_building_snapshot(db)
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = 'locations_last_updated'").fetchone() is None
+
+    app.update({"shops": {}, "guilds": {}, "last_updated": revision, "buildings": {"bank": bank, "transit": transit}})
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT Name FROM banks").fetchall() == [("New Bank",)]
+        assert conn.execute("SELECT Name FROM transits").fetchall() == [("Station",)]
+        assert conn.execute("SELECT setting_value FROM settings WHERE setting_name = 'locations_last_updated'").fetchone() == (revision,)
+
+
 def assert_building_snapshot(db: Path, bank=("Existing banks", "A", "1st")) -> None:
     conn = sqlite3.connect(db)
     try:
@@ -659,8 +687,11 @@ def partial_mover_snapshot_preserves_missing_data(root: Path) -> None:
     assert_saved_state(("A", "1st"), ("B", "2nd", guild_move), old_timestamp, {"guilds_move_deadline": guild_move})
 
     FakeMap(db).update({"shops": {}, "last_updated": new_timestamp})
-    partial_schedules = {"shops_move_deadline": "", "guilds_move_deadline": guild_move}
-    assert_saved_state(("NA", "NA"), ("B", "2nd", guild_move), old_timestamp, partial_schedules)
+    partial_settings = {
+        "shops_move_deadline": "", "guilds_move_deadline": guild_move,
+        "locations_shops_revision": new_timestamp,
+    }
+    assert_saved_state(("NA", "NA"), ("B", "2nd", guild_move), old_timestamp, partial_settings)
 
     try:
         FakeMap(db).update({"guilds": {}, "shops": {"Bad entry": []}, "last_updated": new_timestamp})
@@ -668,11 +699,143 @@ def partial_mover_snapshot_preserves_missing_data(root: Path) -> None:
         assert "shops" in str(exc)
     else:
         raise AssertionError("malformed mover entry was accepted")
-    assert_saved_state(("NA", "NA"), ("B", "2nd", guild_move), old_timestamp, partial_schedules)
+    assert_saved_state(("NA", "NA"), ("B", "2nd", guild_move), old_timestamp, partial_settings)
 
+    # Both mover sections but no buildings section, or a malformed one: the
+    # cooldown skip would also skip the buildings, so the watermark waits.
     FakeMap(db).update({"shops": {}, "guilds": {}, "last_updated": new_timestamp})
-    assert_saved_state(("NA", "NA"), ("NA", "NA", None), new_timestamp,
-                       {"shops_move_deadline": "", "guilds_move_deadline": ""})
+    complete_settings = {
+        "shops_move_deadline": "", "guilds_move_deadline": "",
+        "locations_shops_revision": new_timestamp, "locations_guilds_revision": new_timestamp,
+    }
+    assert_saved_state(("NA", "NA"), ("NA", "NA", None), old_timestamp, complete_settings)
+    FakeMap(db).update({"shops": {}, "guilds": {}, "buildings": {"bad": []}, "last_updated": new_timestamp})
+    assert_saved_state(("NA", "NA"), ("NA", "NA", None), old_timestamp, complete_settings)
+
+    # A well-formed buildings section, even an empty one, is what the server
+    # holds at this timestamp, so the watermark advances.
+    FakeMap(db).update({"shops": {}, "guilds": {}, "buildings": {}, "last_updated": new_timestamp})
+    assert_saved_state(("NA", "NA"), ("NA", "NA", None), new_timestamp, complete_settings)
+
+
+def older_mover_snapshot_is_ignored(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    buildings = {"bank": {"kind": "bank", "name": "Server Bank", "column": "A", "row": "1st"}}
+    newer = "2026-01-02 12:01:00 UTC"
+    older = "2026-01-02 12:00:00 UTC"
+    FakeMap(db).update({
+        "shops": {"s": {"display": "Fresh Shop", "column": "C", "row": "3rd"}},
+        "guilds": {"g": {"display": "Fresh Guild", "column": "D", "row": "4th"}},
+        "buildings": buildings, "last_updated": newer,
+    })
+    # A delayed worker applies the snapshot scraped a minute earlier.
+    FakeMap(db).update({
+        "shops": {"s": {"display": "Fresh Shop", "column": "X", "row": "9th"}},
+        "guilds": {},
+        "buildings": buildings, "last_updated": older,
+    })
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("SELECT `Column`, Row FROM shops WHERE Name = 'Fresh Shop'").fetchone() == ("C", "3rd")
+        assert conn.execute("SELECT `Column`, Row FROM guilds WHERE Name = 'Fresh Guild'").fetchone() == ("D", "4th")
+        assert conn.execute(
+            "SELECT setting_value FROM settings WHERE setting_name = 'locations_last_updated'"
+        ).fetchone() == (newer,), "the watermark never moves back"
+    finally:
+        conn.close()
+    # Movers from a newer snapshot without usable buildings don't advance the
+    # complete-snapshot watermark, but a delayed complete snapshot that is
+    # older than them still can't overwrite them.
+    FakeMap(db).update({
+        "shops": {"s": {"display": "Fresh Shop", "column": "F", "row": "6th"}},
+        "guilds": {"g": {"display": "Fresh Guild", "column": "G", "row": "7th"}},
+        "last_updated": "2026-01-02 12:10:00 UTC",
+    })
+    FakeMap(db).update({
+        "shops": {"s": {"display": "Fresh Shop", "column": "Y", "row": "9th"}},
+        "guilds": {"g": {"display": "Fresh Guild", "column": "Y", "row": "9th"}},
+        "buildings": buildings, "last_updated": "2026-01-02 12:05:00 UTC",
+    })
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Fresh Shop'").fetchone() == ("F",)
+        assert conn.execute("SELECT `Column` FROM guilds WHERE Name = 'Fresh Guild'").fetchone() == ("G",)
+        assert conn.execute(
+            "SELECT setting_value FROM settings WHERE setting_name = 'locations_last_updated'"
+        ).fetchone() == (newer,), "only a complete snapshot moves the cooldown watermark"
+    finally:
+        conn.close()
+    newer = "2026-01-02 12:10:00 UTC"
+
+    # The same revision again (a replay) is still applied.
+    FakeMap(db).update({
+        "shops": {"s": {"display": "Fresh Shop", "column": "E", "row": "5th"}},
+        "guilds": {"g": {"display": "Fresh Guild", "column": "D", "row": "4th"}},
+        "buildings": buildings, "last_updated": newer,
+    })
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Fresh Shop'").fetchone() == ("E",)
+    finally:
+        conn.close()
+
+    # A snapshot with no usable timestamp can't be ordered against an applied
+    # revision, so it can't reset the movers either.
+    for undated in (None, "not a timestamp"):
+        feed = {
+            "shops": {"s": {"display": "Fresh Shop", "column": "Z", "row": "9th"}},
+            "guilds": {"g": {"display": "Fresh Guild", "column": "Z", "row": "9th"}},
+            "buildings": buildings,
+        }
+        if undated is not None:
+            feed["last_updated"] = undated
+        FakeMap(db).update(feed)
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Fresh Shop'").fetchone() == ("E",)
+        assert conn.execute("SELECT `Column` FROM guilds WHERE Name = 'Fresh Guild'").fetchone() == ("D",)
+    finally:
+        conn.close()
+
+    # A stored per-table revision stays a fence even if the local clock has
+    # since jumped back so that it now looks too far in the future.
+    ahead = (datetime.now(timezone.utc) + timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S UTC")
+    earlier = (datetime.now(timezone.utc) - timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S UTC")
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("DELETE FROM settings WHERE setting_name = 'locations_last_updated'")
+        for setting in ("locations_shops_revision", "locations_guilds_revision"):
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (setting_name, setting_value) VALUES (?, ?)", (setting, ahead)
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    FakeMap(db).update({
+        "shops": {"s": {"display": "Fresh Shop", "column": "Q", "row": "9th"}},
+        "guilds": {"g": {"display": "Fresh Guild", "column": "Q", "row": "9th"}},
+        "buildings": buildings, "last_updated": earlier,
+    })
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Fresh Shop'").fetchone() == ("E",), (
+            "a revision from before a clock jump still fences older snapshots")
+    finally:
+        conn.close()
+
+    # With no applied revision yet, an undated snapshot still fills the tables.
+    fresh = root / "fresh.db"
+    make_database(fresh)
+    FakeMap(fresh).update({
+        "shops": {"s": {"display": "First Shop", "column": "B", "row": "2nd"}},
+        "guilds": {}, "buildings": buildings,
+    })
+    conn = sqlite3.connect(fresh)
+    try:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'First Shop'").fetchone() == ("B",)
+    finally:
+        conn.close()
 
 
 def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
@@ -694,6 +857,7 @@ def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
         ]
         assert dict(conn.execute("SELECT * FROM settings")) == {
             "locations_buildings_last_updated": timestamp,
+            "locations_shops_revision": timestamp,
             "shops_move_deadline": "",
         }
 
@@ -708,6 +872,8 @@ def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
         assert dict(conn.execute("SELECT * FROM settings")) == {
             "locations_buildings_last_updated": timestamp,
             "locations_last_updated": timestamp,
+            "locations_guilds_revision": timestamp,
+            "locations_shops_revision": timestamp,
             "shops_move_deadline": "",
             "guilds_move_deadline": "",
         }
@@ -1091,11 +1257,12 @@ def corrected_building_revision_recovers_from_future_timestamp(root: Path) -> No
     make_database(db)
     app = FakeMap(db)
 
-    def apply_bank(name, revision):
+    def apply_bank(name, revision, **clock):
         app.update({
             "shops": {},
             "last_updated": revision,
             "buildings": {"bank": {"kind": "bank", "name": name, "column": "A", "row": "1st"}},
+            **clock,
         })
 
     future = "9999-01-01 00:00:00 UTC"
@@ -1112,9 +1279,31 @@ def corrected_building_revision_recovers_from_future_timestamp(root: Path) -> No
         # Simulate a future marker saved by an earlier build.
         conn.execute("INSERT OR REPLACE INTO settings VALUES ('locations_buildings_last_updated', ?)", (future,))
 
-    apply_bank("Corrected Bank", "2026-01-02 00:00:00 UTC")
+    apply_bank("Corrected Bank", "2026-01-02 00:00:00 UTC", _server_now="2026-01-02 00:01:00")
     apply_bank("Older Bank", "2026-01-01 00:00:00 UTC")
     assert_building_snapshot(db, ("Corrected Bank", "A", "1st"))
+
+
+def missing_server_date_preserves_building_revision(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    app.clock = datetime(2026, 1, 1, 12, 10)
+
+    def apply_bank(name, revision, **clock):
+        app.update({
+            "last_updated": revision,
+            "buildings": {"bank": {"kind": "bank", "name": name, "column": "A", "row": "1st"}},
+            **clock,
+        })
+
+    apply_bank("Fresh Bank", "2026-01-01 12:20:00 UTC", _server_now="2026-01-01 12:21:00")
+    for revision in ("2026-01-01 12:05:00 UTC", "2026-01-01 12:17:00 UTC", None):
+        apply_bank("Delayed Bank", revision)
+        assert_building_snapshot(db, ("Fresh Bank", "A", "1st"))
+    app.clock = datetime(2026, 1, 1, 12, 22)
+    apply_bank("New Bank", "2026-01-01 12:22:00 UTC")
+    assert_building_snapshot(db, ("New Bank", "A", "1st"))
 
 
 def replayed_future_snapshot_keeps_local_discoveries(root: Path) -> None:
@@ -1169,12 +1358,13 @@ def invalid_shared_timestamp_is_not_stored(root: Path) -> None:
             ).fetchone()
         return row[0] if row else None
 
+    buildings = {"bank": {"kind": "bank", "name": "Server Bank", "column": "A", "row": "1st"}}
     for bad in ("9999-01-01 00:00:00 UTC", "not a timestamp", 1767225600):
-        app.update({"shops": {}, "guilds": {}, "last_updated": bad})
+        app.update({"shops": {}, "guilds": {}, "buildings": buildings, "last_updated": bad})
         assert stored() is None, f"{bad!r} must not become the shared watermark"
 
     valid = "2026-01-02 00:00:00 UTC"
-    app.update({"shops": {}, "guilds": {}, "last_updated": valid})
+    app.update({"shops": {}, "guilds": {}, "buildings": buildings, "last_updated": valid})
     assert stored() == valid, "a valid timestamp is still recorded for cooldown suppression"
 
 
@@ -1203,6 +1393,283 @@ def timestamp_advanced_ignores_invalid_baseline(_root: Path) -> None:
     # Small clock skew still parses as valid.
     near = (datetime.now(timezone.utc) + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S UTC")
     assert ns["_parse_server_timestamp"](near) is not None
+
+
+def clock_step_does_not_drop_local_sightings(root: Path) -> None:
+    for label, local_hour, learned_at, expected in (
+        ("forward-step", 13, "12:05", "A"),
+        ("slow-pc", 11, "11:05", "A"),
+        ("older-on-both-clocks", 13, "11:55", "B"),
+    ):
+        db = root / f"{label}.db"
+        make_database(db)
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO shops (Name, `Column`, Row, learned_at) VALUES ('Known Shop', 'A', '1st', ?)",
+                (f"2026-01-01 {learned_at}:00",),
+            )
+        app = FakeMap(db)
+        app.clock = datetime(2026, 1, 1, local_hour, 10)
+        app.update({
+            "shops": {"shop": {"display": "Known Shop", "column": "B", "row": "2nd"}},
+            "last_updated": "2026-01-01 12:00:00 UTC",
+            "_server_now": "2026-01-01 12:10:00",
+            "_local_at_server_now": f"2026-01-01 {local_hour}:10:00",
+        })
+        with sqlite3.connect(db) as conn:
+            assert conn.execute(
+                "SELECT `Column` FROM shops WHERE Name = 'Known Shop'"
+            ).fetchone() == (expected,), label
+
+
+def server_clock_judges_server_timestamps(root: Path) -> None:
+    """Server timestamps are checked against the API's HTTP Date, not this PC."""
+    ns = load_server_timestamp_helpers({})
+    server_now = ns["_response_server_now"]
+
+    class Response:
+        def __init__(self, date=None, payload=None):
+            self.headers = {} if date is None else {"Date": date}
+            self._payload = payload
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self._payload
+
+    assert server_now(Response("Fri, 04 Dec 2026 17:42:00 GMT")) == datetime(2026, 12, 4, 17, 42, 0)
+    for bad in (None, "", "not a date", "Fri, 04 Dec 2026 17:42:00"):
+        assert server_now(Response(bad)) is None, bad
+    assert server_now(object()) is None
+    # A cached response keeps its original Date; its Age is added back.
+    aged = Response("Fri, 04 Dec 2026 17:42:00 GMT")
+    aged.headers["Age"] = "90"
+    assert server_now(aged) == datetime(2026, 12, 4, 17, 43, 30)
+    aged.headers["Age"] = "soon"
+    assert server_now(aged) == datetime(2026, 12, 4, 17, 42, 0), "an unusable Age is ignored"
+
+    # locations.json keeps the response's server time; a feed can't set it.
+    tree = ast.parse(MAIN.read_text(encoding="utf-8"))
+    fetch_nodes = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in ("_fetch_locations_json", "_fetch_location_update_v2")
+    ]
+    assert len(fetch_nodes) == 2
+    responses = []
+    ns.update({
+        "UPDATE_LOCATIONS_URL": "locations", "UPDATE_REFRESH_URL": "refresh",
+        "REFRESH_POLL_INTERVAL_SECONDS": 0, "logging": logging, "time": __import__("time"),
+        "requests": SimpleNamespace(get=lambda *a, **k: responses.pop(0), post=lambda *a, **k: responses.pop(0)),
+    })
+    exec(compile(ast.Module(body=fetch_nodes, type_ignores=[]), str(MAIN), "exec"), ns)
+    responses.append(Response("Fri, 04 Dec 2026 17:42:00 GMT", {"last_updated": "x", "_server_now": "1999-01-01 00:00:00"}))
+    fetched = ns["_fetch_locations_json"](5)
+    assert fetched["_server_now"] == "2026-12-04 17:42:00", fetched
+    responses.append(Response(None, {"last_updated": "x", "_server_now": "2099-01-01 00:00:00"}))
+    assert "_server_now" not in ns["_fetch_locations_json"](5), "a feed-supplied server time is dropped"
+
+    # The local clock is read when the request leaves, not after the body is
+    # decoded, so response delay can't push the local-sighting cutoff later.
+    real_datetime = ns["datetime"]
+    sent = {"done": False}
+
+    class SlowClock(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            moment = datetime(2026, 12, 4, 17, 42, 0, tzinfo=timezone.utc)
+            return moment + timedelta(seconds=10) if sent["done"] else moment
+
+    def slow_get(*_a, **_k):
+        sent["done"] = True
+        return Response("Fri, 04 Dec 2026 17:42:01 GMT", {"last_updated": "x"})
+
+    ns["datetime"], ns["requests"] = SlowClock, SimpleNamespace(get=slow_get)
+    try:
+        fetched = ns["_fetch_locations_json"](5)
+    finally:
+        ns["datetime"] = real_datetime
+        ns["requests"] = SimpleNamespace(get=lambda *a, **k: responses.pop(0), post=lambda *a, **k: responses.pop(0))
+    assert fetched["_local_at_server_now"] == "2026-12-04 17:42:00", fetched
+    assert ns["_snapshot_clock_offset"](fetched) == timedelta(seconds=1), "delay never makes the offset negative"
+
+    # A PC clock an hour slow would call this cooldown value "in the future"
+    # and treat it as untrusted; the server's Date says it is current, so it
+    # is ordered normally (newer than local, so it is fetched).
+    hour_ahead = (datetime.now(timezone.utc) + timedelta(hours=1)).replace(tzinfo=None)
+    server_value = hour_ahead.strftime("%Y-%m-%d %H:%M:%S UTC")
+    older_local = (hour_ahead - timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S UTC")
+    date_header = email.utils.format_datetime(hour_ahead.replace(tzinfo=timezone.utc), usegmt=True)
+    assert ns["_parse_server_timestamp"](server_value) is None, "the local clock would reject it"
+    assert ns["_parse_server_timestamp"](server_value, server_now(Response(date_header))) is not None
+    responses.extend([
+        Response(date_header, {"status": "cooldown", "last_updated": older_local}),
+    ])
+    assert ns["_fetch_location_update_v2"](5, "", 0, server_value) is None, (
+        "an older cooldown value is still recognised as older under server time")
+    assert not responses
+
+    # The database writer uses the snapshot's server time: with this PC an
+    # hour slow, a fresh snapshot still becomes the watermark.
+    db = root / "server-clock.db"
+    make_database(db)
+    buildings = {"bank": {"kind": "bank", "name": "Server Bank", "column": "A", "row": "1st"}}
+    FakeMap(db).update({
+        "shops": {"s": {"display": "Clock Shop", "column": "C", "row": "3rd"}}, "guilds": {},
+        "buildings": buildings, "last_updated": server_value,
+        "_server_now": hour_ahead.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute(
+            "SELECT setting_value FROM settings WHERE setting_name = 'locations_last_updated'"
+        ).fetchone() == (server_value,), "server time, not the slow PC clock, validates the snapshot"
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Clock Shop'").fetchone() == ("C",)
+    finally:
+        conn.close()
+
+    # A sighting made after the scrape keeps its square even though this PC's
+    # clock (an hour slow) stamped it earlier than the server's last_updated.
+    # The trusted snapshot still supplies the replacement move deadline.
+    pc_now = hour_ahead - timedelta(hours=1)
+    later_server = (hour_ahead + timedelta(minutes=20)).strftime("%Y-%m-%d %H:%M:%S UTC")
+    known_deadline = (pc_now + timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+    feed_deadline = (pc_now + timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute(
+            "UPDATE shops SET `Column` = 'K', Row = '7th', learned_at = ?, next_update = ? WHERE Name = 'Clock Shop'",
+            ((pc_now + timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S"), known_deadline),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    FakeMap(db).update({
+        "shops": {"s": {"display": "Clock Shop", "column": "NA", "row": "NA"}}, "guilds": {},
+        "shops_next_update": feed_deadline,
+        "buildings": buildings, "last_updated": later_server,
+        "_server_now": (hour_ahead + timedelta(minutes=40)).strftime("%Y-%m-%d %H:%M:%S"),
+        "_local_at_server_now": (pc_now + timedelta(minutes=40)).strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute(
+            "SELECT `Column`, Row, next_update FROM shops WHERE Name = 'Clock Shop'"
+        ).fetchone() == ("K", "7th", feed_deadline), (
+            "a newer sighting survives a slow PC clock and uses the trusted feed deadline"
+        )
+    finally:
+        conn.close()
+
+    # A revision that really is in the future (a bad bot clock) stops
+    # fencing once the server's own time shows it is ahead.
+    conn = sqlite3.connect(db)
+    try:
+        far = (hour_ahead + timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S UTC")
+        conn.execute("DELETE FROM settings WHERE setting_name = 'locations_last_updated'")
+        for setting in ("locations_shops_revision", "locations_guilds_revision"):
+            conn.execute("INSERT OR REPLACE INTO settings (setting_name, setting_value) VALUES (?, ?)", (setting, far))
+        conn.commit()
+    finally:
+        conn.close()
+    corrected = (hour_ahead + timedelta(minutes=50)).strftime("%Y-%m-%d %H:%M:%S UTC")
+    FakeMap(db).update({
+        "shops": {"s": {"display": "Clock Shop", "column": "M", "row": "8th"}}, "guilds": {},
+        "buildings": buildings, "last_updated": corrected,
+        "_server_now": (hour_ahead + timedelta(minutes=51)).strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Clock Shop'").fetchone() == ("M",), (
+            "a corrected snapshot replaces data fenced by a future revision")
+    finally:
+        conn.close()
+
+    # A delayed response carries an older Date than the one that accepted the
+    # stored revisions. It must not call those revisions future-dated and
+    # replace newer mover rows with its older snapshot.
+    delayed = root / "delayed-clock.db"
+    make_database(delayed)
+    newer_date = hour_ahead + timedelta(minutes=10)
+    FakeMap(delayed).update({
+        "shops": {"s": {"display": "Fresh Shop", "column": "F", "row": "5th"}}, "guilds": {},
+        "buildings": buildings, "last_updated": newer_date.strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "_server_now": newer_date.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    FakeMap(delayed).update({
+        "shops": {"s": {"display": "Fresh Shop", "column": "D", "row": "4th"}}, "guilds": {},
+        "buildings": buildings, "last_updated": hour_ahead.strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "_server_now": hour_ahead.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    conn = sqlite3.connect(delayed)
+    try:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Fresh Shop'").fetchone() == ("F",), (
+            "a delayed, older response does not replace newer rows")
+        assert conn.execute(
+            "SELECT setting_value FROM settings WHERE setting_name = 'locations_server_now_seen'"
+        ).fetchone() == (newer_date.strftime("%Y-%m-%d %H:%M:%S"),), "the latest server time is kept"
+    finally:
+        conn.close()
+
+    # A server whose clock ran a month ahead and was then corrected is not a
+    # delayed response: corrected snapshots replace the future-dated data.
+    ahead = hour_ahead + timedelta(days=30)
+    FakeMap(delayed).update({
+        "shops": {"s": {"display": "Fresh Shop", "column": "G", "row": "6th"}}, "guilds": {},
+        "buildings": buildings, "last_updated": ahead.strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "_server_now": ahead.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    fixed = newer_date + timedelta(minutes=10)
+    FakeMap(delayed).update({
+        "shops": {"s": {"display": "Fresh Shop", "column": "H", "row": "7th"}}, "guilds": {},
+        "buildings": buildings, "last_updated": fixed.strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "_server_now": fixed.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    conn = sqlite3.connect(delayed)
+    try:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Fresh Shop'").fetchone() == ("H",), (
+            "a corrected server clock recovers from future-dated data")
+        assert conn.execute(
+            "SELECT setting_value FROM settings WHERE setting_name = 'locations_server_now_seen'"
+        ).fetchone() == (fixed.strftime("%Y-%m-%d %H:%M:%S"),), "the corrected time replaces the latest seen"
+    finally:
+        conn.close()
+
+    # Upgrading from a build with only the shared watermark: an older
+    # snapshot is still ignored and a newer one applied, under server time.
+    legacy = root / "legacy-clock.db"
+    make_database(legacy)
+    watermark = (hour_ahead - timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S UTC")
+    conn = sqlite3.connect(legacy)
+    try:
+        conn.execute("INSERT INTO shops (Name, `Column`, Row) VALUES ('Legacy Shop', 'L', '1st')")
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (setting_name, setting_value) VALUES ('locations_last_updated', ?)",
+            (watermark,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    server_stamp = hour_ahead.strftime("%Y-%m-%d %H:%M:%S")
+    FakeMap(legacy).update({
+        "shops": {"s": {"display": "Legacy Shop", "column": "O", "row": "9th"}}, "guilds": {},
+        "buildings": buildings, "last_updated": (hour_ahead - timedelta(minutes=20)).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "_server_now": server_stamp,
+    })
+    conn = sqlite3.connect(legacy)
+    try:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Legacy Shop'").fetchone() == ("L",)
+    finally:
+        conn.close()
+    FakeMap(legacy).update({
+        "shops": {"s": {"display": "Legacy Shop", "column": "N", "row": "2nd"}}, "guilds": {},
+        "buildings": buildings, "last_updated": server_value, "_server_now": server_stamp,
+    })
+    conn = sqlite3.connect(legacy)
+    try:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Legacy Shop'").fetchone() == ("N",)
+    finally:
+        conn.close()
 
 
 def startup_close_waits_for_worker(_root: Path) -> None:
@@ -1278,6 +1745,7 @@ for case in (
     shop_viewer_displays_unknown_coordinates_as_blank,
     malformed_payload_is_reported,
     partial_mover_snapshot_preserves_missing_data,
+    older_mover_snapshot_is_ignored,
     repeated_partial_snapshot_preserves_new_buildings,
     rollback_writer_invalidates_buildings_revision,
     single_row_delete_keeps_buildings_revision,
@@ -1292,10 +1760,13 @@ for case in (
     feed_only_row_is_not_restored,
     stale_sighting_is_expired_before_retention,
     corrected_building_revision_recovers_from_future_timestamp,
+    missing_server_date_preserves_building_revision,
     replayed_future_snapshot_keeps_local_discoveries,
     untrusted_revision_never_becomes_a_watermark,
     invalid_shared_timestamp_is_not_stored,
     timestamp_advanced_ignores_invalid_baseline,
+    server_clock_judges_server_timestamps,
+    clock_step_does_not_drop_local_sightings,
     startup_close_waits_for_worker,
     manual_update_reports_database_failure,
     startup_worker_reports_database_failure,
@@ -1303,6 +1774,7 @@ for case in (
     empty_buildings_preserves_local_data,
     shop_only_buildings_preserve_local_data,
     mixed_valid_and_malformed_preserves_local_data,
+    unusable_buildings_do_not_advance_watermark,
     snapshot_handles_non_building_entries,
     valid_buildings_replace_snapshot,
 ):
