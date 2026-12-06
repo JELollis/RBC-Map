@@ -306,19 +306,21 @@ def check_learning(ns: dict) -> None:
 
     # A page sighting under an equivalent spelling, newer than the next feed,
     # is restored onto the feed's row rather than beside it.
-    feed_db.execute("INSERT INTO shops (Name, `Column`, Row, learned_at) "
-                    "VALUES ('Odd''s Emporium', 'Larch', '4th', '2026-12-02 12:09:00')")
-    feed_db.execute("UPDATE shops SET learned_at = '2026-12-02 12:08:00', `Column` = 'Oak', Row = '1st' "
-                    "WHERE Name = 'Odds Emporium'")
+    # Each keeps its own move time; the older one's must not win.
+    feed_db.execute("INSERT INTO shops (Name, `Column`, Row, learned_at, next_update) "
+                    "VALUES ('Odd''s Emporium', 'Larch', '4th', '2026-12-02 12:09:00', '2099-01-01 15:00:00')")
+    feed_db.execute("UPDATE shops SET learned_at = '2026-12-02 12:08:00', `Column` = 'Oak', Row = '1st', "
+                    "next_update = '2099-01-01 14:00:00' WHERE Name = 'Odds Emporium'")
     feed_db.commit()
     sync_ns["update_database_with_json"](window, {
         "shops": {"odds emporium": {"display": "Odds Emporium", "column": "Eagle", "row": "9th"}},
         "guilds": {},
         "last_updated": "2026-12-02 12:07:00 UTC",
     })
-    located = feed_db.execute("SELECT Name, `Column`, Row FROM shops WHERE Name LIKE 'Odd%Emporium' "
+    located = feed_db.execute("SELECT Name, `Column`, Row, next_update FROM shops WHERE Name LIKE 'Odd%Emporium' "
                               "AND `Column` <> 'NA'").fetchall()
-    assert located == [("Odds Emporium", "Larch", "4th")], ("one row keeps the newest sighting", located)
+    assert located == [("Odds Emporium", "Larch", "4th", "2099-01-01 15:00:00")], (
+        "one row keeps the newest sighting and its move time", located)
 
     # Two equivalent unlisted spellings in one feed, with neither stored yet,
     # share the first spelling's row.

@@ -9016,11 +9016,16 @@ class RBCCommunityMap(QMainWindow):
                     kind = "guild" if table == "guilds" else "shop"
                     # Restore each sighting to the row the feed resolved its
                     # name to, so "Odd's Emporium" seen on a page cannot sit
-                    # beside the feed's "Odds Emporium". Oldest first, so the
-                    # newest of equivalent sightings is the one kept
-                    # (CodeRabbit on #86).
-                    for name, col, row, known_next, learned_at in sorted(rows, key=lambda r: r[4] or ""):
-                        name = _feed_name(table, kind, name)
+                    # beside the feed's "Odds Emporium". Of equivalent
+                    # sightings only the newest is restored, coordinates and
+                    # deadline together (CodeRabbit on #86).
+                    newest = {}
+                    for sighting in rows:
+                        resolved = _feed_name(table, kind, sighting[0])
+                        kept = newest.get(resolved)
+                        if kept is None or (sighting[4] or "") >= (kept[4] or ""):
+                            newest[resolved] = (resolved, *sighting[1:])
+                    for name, col, row, known_next, learned_at in newest.values():
                         # The reset above replaced this sighting's deadline with
                         # the feed's. Restoring the coordinates alone would leave
                         # a row with no move time at all when the feed omits one,
