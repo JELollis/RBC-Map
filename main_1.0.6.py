@@ -3652,10 +3652,13 @@ def _fetch_location_update_v2(
     logging.info("%sScrape triggered; polling up to %ss for fresh data", log_prefix, poll_max_seconds)
     deadline = time.monotonic() + poll_max_seconds
 
+    baseline_revision = _parse_server_timestamp(baseline, server_now)
+
     def landed(snapshot) -> bool:
-        return _timestamp_advanced(
-            snapshot.get("last_updated"), baseline, _snapshot_server_now(snapshot) or server_now
-        )
+        revision = snapshot.get("last_updated")
+        candidate = _parse_server_timestamp(revision, _snapshot_server_now(snapshot))
+        return (revision != baseline and candidate is not None
+                and (baseline_revision is None or candidate > baseline_revision))
 
     latest = _fetch_locations_json(timeout)
     while not landed(latest) and time.monotonic() < deadline:
@@ -8860,21 +8863,36 @@ class RBCCommunityMap(QMainWindow):
                         """,
                         (response_now.strftime(SERVER_NOW_FORMAT),),
                     )
-                # A per-table revision was checked when it was written. With
-                # the server's time it is re-checked, so a revision that is
-                # really in the future (a bad bot clock) stops fencing once the
-                # server says so. Against only this PC's clock it is not: a
-                # clock that later jumps back must not drop the fence. (The
-                # shared watermark may come from an older build that stored a
-                # future value, so it is always checked.)
-                trusted_now = reference_now or (datetime.max - SERVER_TIMESTAMP_SKEW)
+                # Revisions this writer validated keep fencing even if a
+                # later response has an older Date. Store a receipt with the
+                # exact value so a legacy writer's replacement still needs
+                # validation. A receipt alone never fences a missing row.
+                unbounded_now = datetime.max - SERVER_TIMESTAMP_SKEW
+                trusted_now = reference_now or unbounded_now
+
+                def stored_fence(key, value, legacy_now):
+                    receipt = cursor.execute(
+                        "SELECT setting_value FROM settings WHERE setting_name = ?",
+                        (key + "_accepted",),
+                    ).fetchone()
+                    now = unbounded_now if receipt == (value,) else legacy_now
+                    return _parse_server_timestamp(value, now)
+
+                def record_revision(key, value, accepted=True):
+                    settings = [(key, value), (key + "_accepted", value if accepted else "")]
+                    cursor.executemany(
+                        "INSERT INTO settings (setting_name, setting_value) VALUES (?, ?) "
+                        "ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value",
+                        settings,
+                    )
+
                 for table in list(mover_sections):
                     applied = [
                         parsed for parsed in (
-                            _parse_server_timestamp(stored_revisions.get("locations_last_updated"), reference_now),
-                            _parse_server_timestamp(
-                                stored_revisions.get(MOVER_REVISION_SETTINGS[table]), now=trusted_now
-                            ),
+                            stored_fence("locations_last_updated",
+                                         stored_revisions.get("locations_last_updated"), reference_now),
+                            stored_fence(MOVER_REVISION_SETTINGS[table],
+                                         stored_revisions.get(MOVER_REVISION_SETTINGS[table]), trusted_now),
                         ) if parsed is not None
                     ]
                     if applied and (snapshot_time is None or snapshot_time < max(applied)):
@@ -9130,7 +9148,7 @@ class RBCCommunityMap(QMainWindow):
                     # Recheck the stored fence only with a usable server clock.
                     # Without one, a PC clock jump must not invalidate it.
                     last_building_revision = (
-                        _parse_server_timestamp(stored_revision[0], now=trusted_now)
+                        stored_fence("locations_buildings_last_updated", stored_revision[0], trusted_now)
                         if stored_revision else None
                     )
                     # The exact revision already applied is a replay, even when
@@ -9160,14 +9178,8 @@ class RBCCommunityMap(QMainWindow):
                         if replay_markers:
                             marker = (server_last_updated if building_revision is not None
                                       else UNTRUSTED_REVISION_PREFIX + server_last_updated)
-                            cursor.execute(
-                                """
-                                INSERT INTO settings (setting_name, setting_value)
-                                VALUES ('locations_buildings_last_updated', ?)
-                                ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
-                                """,
-                                (marker,),
-                            )
+                            record_revision("locations_buildings_last_updated", marker,
+                                            accepted=building_revision is not None)
                     elif not replayed:
                         revision_refused = True
                 elif server_buildings is not None:
@@ -9189,24 +9201,11 @@ class RBCCommunityMap(QMainWindow):
                 # unchanged server isn't downloaded on every cooldown.
                 if snapshot_time is not None:
                     for table in mover_sections:
-                        cursor.execute(
-                            """
-                            INSERT INTO settings (setting_name, setting_value) VALUES (?, ?)
-                            ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
-                            """,
-                            (MOVER_REVISION_SETTINGS[table], server_last_updated),
-                        )
+                        record_revision(MOVER_REVISION_SETTINGS[table], server_last_updated)
                 if (snapshot_time is not None and not revision_refused
                         and len(mover_sections) == len(MOVER_TABLES)
                         and isinstance(server_buildings, dict) and not malformed_buildings):
-                    cursor.execute(
-                        """
-                        INSERT INTO settings (setting_name, setting_value)
-                        VALUES ('locations_last_updated', ?)
-                        ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
-                        """,
-                        (server_last_updated,),
-                    )
+                    record_revision("locations_last_updated", server_last_updated)
 
                 # The in-memory map is behind the database from the moment this
                 # commits until a reload succeeds. Mark the reload owed before
