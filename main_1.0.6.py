@@ -10852,6 +10852,7 @@ class SetDestinationDialog(QDialog):
         logging.debug("SetDestinationDialog initialized")
 
         self._picker_reload_pending = False
+        self._picker_map_generation = None
         self._build_ui()
         self._setup_timers()
         if self._populate_all_dropdowns() is False:
@@ -10999,9 +11000,15 @@ class SetDestinationDialog(QDialog):
 
     def _refresh_pending_destination_choices(self) -> None:
         """Catch up after the parent's retry has published current mappings."""
-        if (not getattr(self, "_picker_reload_pending", False) or not self.parent
-                or getattr(self.parent, "_move_expiry_refresh_owed", False)):
+        if not self.parent:
             return
+        with MAP_DATA_LOCK:
+            generation = getattr(self.parent, "_map_data_generation", 0)
+            owed = getattr(self.parent, "_move_expiry_refresh_owed", False)
+            if owed or generation != getattr(self, "_picker_map_generation", None):
+                self._picker_reload_pending = True
+            if not getattr(self, "_picker_reload_pending", False) or owed:
+                return
         dropdowns = (
             self.recent_destinations_dropdown, self.tavern_dropdown, self.bank_dropdown,
             self.transit_dropdown, self.shop_dropdown, self.guild_dropdown, self.poi_dropdown,
@@ -11023,9 +11030,17 @@ class SetDestinationDialog(QDialog):
         except Exception:
             logging.exception("Could not refresh destination choices after map reload")
             return
-        self._picker_reload_pending = complete is False
+        with MAP_DATA_LOCK:
+            self._picker_reload_pending = (
+                complete is False or getattr(self.parent, "_move_expiry_refresh_owed", False)
+                or getattr(self.parent, "_map_data_generation", 0) != generation
+            )
+            if not self._picker_reload_pending:
+                self._picker_map_generation = generation
 
     def _populate_all_dropdowns(self) -> bool:
+        with MAP_DATA_LOCK:
+            generation = getattr(self.parent, "_map_data_generation", 0)
         recent_loaded = self.populate_recent_destinations()
 
         if not self.parent:
@@ -11064,7 +11079,13 @@ class SetDestinationDialog(QDialog):
 
         # Direction
         self.populate_dropdown(self.directional_dropdown, ["On", "East", "South", "Southeast"], placeholder=self.DEST_PLACEHOLDER)
-        return recent_loaded is not False
+        with MAP_DATA_LOCK:
+            current = (recent_loaded is not False
+                       and not getattr(p, "_move_expiry_refresh_owed", False)
+                       and getattr(p, "_map_data_generation", 0) == generation)
+            if current:
+                self._picker_map_generation = generation
+        return current
 
     def _get_bank_display_items(self, p) -> list[str]:
         """
@@ -11239,7 +11260,16 @@ class SetDestinationDialog(QDialog):
             self.show_error_dialog("No Character", "Please select a character first.")
             return
 
-        coords = self.get_selected_destination()
+        self._refresh_pending_destination_choices()
+        with MAP_DATA_LOCK:
+            stale = (getattr(self, "_picker_reload_pending", False)
+                     or getattr(self.parent, "_move_expiry_refresh_owed", False)
+                     or getattr(self.parent, "_map_data_generation", 0)
+                     != getattr(self, "_picker_map_generation", None))
+            coords = None if stale else self.get_selected_destination()
+        if stale:
+            self.show_error_dialog("Location Data Updating", "Location data is still updating. Please try again.")
+            return
         if not coords:
             self.show_error_dialog("No Destination", "Please select a valid destination.")
             return

@@ -608,13 +608,13 @@ def refused_refresh_populates_destination_choices(_root: Path) -> None:
     tree = ast.parse(MAIN.read_text(encoding="utf-8"))
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "SetDestinationDialog")
     wanted = {"update_combo_boxes", "_populate_all_dropdowns", "populate_dropdown", "_setup_timers",
-              "_refresh_pending_destination_choices"}
+              "_refresh_pending_destination_choices", "set_destination"}
     nodes = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in wanted]
     assert {n.name for n in nodes} == wanted
     status = Mock()
     status_dialog = Mock()
     ns = {
-        "logging": logging, "QComboBox": object,
+        "logging": logging, "QComboBox": object, "MAP_DATA_LOCK": threading.Lock(),
         "QDialog": lambda _parent: status_dialog,
         "QVBoxLayout": Mock(), "QLabel": lambda _text: status,
         "QApplication": Mock(), "QTimer": Mock(),
@@ -735,6 +735,60 @@ def refused_refresh_populates_destination_choices(_root: Path) -> None:
     ns["update_combo_boxes"](picker)
     assert picker._picker_reload_pending is False
 
+    # A worker commit after population but before retry completion must not
+    # mark the stale picker current or allow a stale destination to be saved.
+    populate = picker._populate_all_dropdowns
+    def overlapping_commit():
+        complete = populate()
+        parent._map_data_generation = 2
+        parent._move_expiry_refresh_owed = True
+        return complete
+    picker._populate_all_dropdowns = overlapping_commit
+    picker._picker_reload_pending = True
+    callbacks[1]()
+    assert picker._picker_reload_pending is True
+    parent.selected_character = {"id": 1}
+    parent.set_map_destination = Mock()
+    picker.get_selected_destination = lambda: parent.transits_coordinates["Later Station"]
+    picker.accept = Mock()
+    ns["set_destination"](picker)
+    parent.set_map_destination.assert_not_called()
+    picker.show_error_dialog.assert_called_with(
+        "Location Data Updating", "Location data is still updating. Please try again."
+    )
+    picker._populate_all_dropdowns = populate
+    parent.transits_coordinates["Later Station"] = (20, 21)
+    parent._move_expiry_refresh_owed = False
+    ns["set_destination"](picker)
+    parent.set_map_destination.assert_called_once_with(1, (20, 21))
+    assert picker._picker_reload_pending is False
+    assert picker._picker_map_generation == 2
+
+    # A commit after completion is detected even when the pending flag was
+    # clear and the parent has already completed its reload.
+    parent._map_data_generation = 4
+    parent.transits_coordinates["Newest Station"] = (22, 23)
+    callbacks[1]()
+    assert "Newest Station" in picker.transit_dropdown.items
+    assert picker._picker_map_generation == 4
+
+    # Even if the parent clears its debt during the rebuild, a changed
+    # generation requires another pass through the picker.
+    def overlapping_completed_reload():
+        complete = populate()
+        parent._map_data_generation = 6
+        parent.transits_coordinates["Last Station"] = (24, 25)
+        return complete
+    picker._populate_all_dropdowns = overlapping_completed_reload
+    picker._picker_reload_pending = True
+    callbacks[1]()
+    assert picker._picker_reload_pending is True
+    picker._populate_all_dropdowns = populate
+    callbacks[1]()
+    assert picker._picker_reload_pending is False
+    assert "Last Station" in picker.transit_dropdown.items
+    assert picker._picker_map_generation == 6
+
 
 def dialog_stops_before_success_path() -> None:
     source = MAIN.read_text(encoding="utf-8")
@@ -814,7 +868,7 @@ def recent_destinations_retry_after_read_failure(root: Path) -> None:
         return sqlite3.connect(path, **kwargs)
 
     ns = {
-        "logging": logging, "DB_PATH": db, "QComboBox": object,
+        "logging": logging, "DB_PATH": db, "QComboBox": object, "MAP_DATA_LOCK": threading.Lock(),
         "sqlite3": SimpleNamespace(connect=connect, Error=sqlite3.Error,
                                    OperationalError=sqlite3.OperationalError, Cursor=sqlite3.Cursor),
         "canonical_street_names_by_coordinate": lambda mapping: {value: name for name, value in mapping.items()},
