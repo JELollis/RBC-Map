@@ -1113,16 +1113,35 @@ def check_delayed_opt_out_preserves_committed_name() -> None:
             BEGIN SELECT RAISE(ABORT, 'could not enable credit'); END;
         """)
         window._start_report_credit_save(True, "Main B")
-        ns["queued"].pop()()
-        assert results[-1] == (False, True, window._credit_save_seq)
-        assert not marker.exists()
-        assert _window(ns, conn).report_credit_choice == (False, "Main B")
-
         good_sqlite = ns["sqlite3"]
         write_marker = window._write_report_credit_off_marker
         blocked = Mock(side_effect=sqlite3.OperationalError("database is read-only"))
+        no_marker = Mock(return_value=False)
+        finish = window._finish_report_credit_save
+        consent_before_finish = []
+        seq = window._credit_save_seq
+
+        def agree_before_finish(*args, **kwargs):
+            # The SQLite result is known, but applying it can wait for a POST.
+            ns["sqlite3"] = SimpleNamespace(connect=blocked, Error=sqlite3.Error)
+            window._write_report_credit_off_marker = no_marker
+            try:
+                consent_before_finish.append(window._apply_consent_credit(False, "Main B"))
+            finally:
+                ns["sqlite3"] = good_sqlite
+                window._write_report_credit_off_marker = write_marker
+            return finish(*args, **kwargs)
+
+        window._finish_report_credit_save = agree_before_finish
+        ns["queued"].pop()()
+        window._finish_report_credit_save = finish
+        assert consent_before_finish == [True], "credit is durably off before the worker acknowledges it"
+        assert window._credit_save_seq == seq and results[-1] == (False, True, seq)
+        assert not marker.exists()
+        assert _window(ns, conn).report_credit_choice == (False, "Main B")
+
         ns["sqlite3"] = SimpleNamespace(connect=blocked, Error=sqlite3.Error)
-        window._write_report_credit_off_marker = Mock(return_value=False)
+        window._write_report_credit_off_marker = no_marker
         assert window._apply_consent_credit(False, "Main B") is True, "durably off, so sharing can start"
         window._write_report_credit_off_marker.assert_not_called()
         blocked.assert_not_called()

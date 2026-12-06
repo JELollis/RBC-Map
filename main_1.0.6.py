@@ -9498,13 +9498,18 @@ class RBCCommunityMap(QMainWindow):
         # dialog showed must save it rather than resume sharing that credits
         # the older name the user never saw (Codex on #71).
         settled = self._shown_report_credit()
-        # A failed enable can leave its name committed with credit off and
-        # no marker. The latest save must be settled so a pending enable
-        # cannot turn credit on after we accept unchecked consent.
+        # An off commit is enough once the worker has left the database phase,
+        # even if applying the choice is still waiting for a report to finish.
+        # While the database lock is held, a staged off commit can still turn on.
         seq = self._credit_save_seq
-        if (not wanted[0] and not settled[0] and seq and seq == self._credit_applied_seq
-                and self._credit_commit == (seq, False)):
-            return True
+        if (not wanted[0] and seq and self._credit_commit == (seq, False)
+                and self._credit_db_lock.acquire(blocking=False)):
+            try:
+                if (self._credit_commit == (seq, False)
+                        and (seq != self._credit_applied_seq or not settled[0])):
+                    return True
+            finally:
+                self._credit_db_lock.release()
         unchanged = wanted == shown
         both_off = not wanted[0] and not shown[0]
         # An opt-out held only in memory (neither the database nor the marker
