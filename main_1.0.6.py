@@ -8648,6 +8648,36 @@ class RBCCommunityMap(QMainWindow):
                 shops_next = None if shops_next == "NA" else shops_next
                 server_last_updated = data.get("last_updated")
 
+                sync_clock = datetime.strptime(scrape_timestamp, "%Y-%m-%d %H:%M:%S")
+                snapshot_clock = _parse_server_timestamp(server_last_updated, sync_clock)
+                complete_mover_snapshot = len(mover_sections) == len(MOVER_TABLES)
+                if mover_sections and snapshot_clock is not None:
+                    revisions = dict(cursor.execute(
+                        "SELECT setting_name, setting_value FROM settings WHERE setting_name IN "
+                        "('locations_last_updated', 'locations_shops_last_updated', 'locations_guilds_last_updated')"
+                    ).fetchall())
+                    shared_clock = _parse_server_timestamp(revisions.get("locations_last_updated"), sync_clock)
+                    if shared_clock is not None and snapshot_clock <= shared_clock:
+                        mover_sections.clear()
+                        complete_mover_snapshot = False
+                    else:
+                        # A partial feed cannot advance the shared revision
+                        # used for fetches, but it can advance its own table.
+                        for table in tuple(mover_sections):
+                            revision_key = f"locations_{table}_last_updated"
+                            table_clock = _parse_server_timestamp(revisions.get(revision_key), sync_clock)
+                            if table_clock is not None and snapshot_clock <= table_clock:
+                                del mover_sections[table]
+                            if complete_mover_snapshot:
+                                if table_clock is None or table_clock <= snapshot_clock:
+                                    cursor.execute("DELETE FROM settings WHERE setting_name = ?", (revision_key,))
+                            elif table in mover_sections:
+                                cursor.execute(
+                                    "INSERT INTO settings (setting_name, setting_value) VALUES (?, ?) "
+                                    "ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value",
+                                    (revision_key, server_last_updated),
+                                )
+
                 # Locations learned in game after this snapshot was scraped are
                 # newer than it; re-apply them after the reset below (AUD-057).
                 # A sighting past its move time is expired before anything is
@@ -8656,9 +8686,6 @@ class RBCCommunityMap(QMainWindow):
                 # deadline and the expiry would never clear it (AUD-057).
                 expire_moved_locations(conn, scrape_timestamp)
                 learned_after_snapshot = {}
-                snapshot_clock = _parse_server_timestamp(
-                    server_last_updated, datetime.strptime(scrape_timestamp, "%Y-%m-%d %H:%M:%S")
-                )
                 # A missing, blank or untrusted timestamp cannot order local
                 # sightings, but retention still runs: the feed is treated as no
                 # newer than what this client has learned. Only rows this client
@@ -8892,8 +8919,7 @@ class RBCCommunityMap(QMainWindow):
                 # Partial snapshots cannot advance the shared mover watermark,
                 # and neither can an invalid or future timestamp, which would
                 # make every later cooldown look "not newer" and block recovery.
-                if (_parse_server_timestamp(server_last_updated) is not None
-                        and len(mover_sections) == len(MOVER_TABLES)):
+                if snapshot_clock is not None and complete_mover_snapshot:
                     cursor.execute(
                         """
                         INSERT INTO settings (setting_name, setting_value)
@@ -9451,10 +9477,8 @@ class RBCCommunityMap(QMainWindow):
     def _apply_consent_credit(self, enabled: bool, name: str) -> bool:
         """Save the credit choice from the opt-in dialog; True when sharing may start.
 
-        False only when the user unchecked credit and the opt-out could be
-        stored neither in the marker file nor in the database: turning sharing
-        on then would credit reports with the old name after a restart
-        (CodeRabbit on #71).
+        Keep sharing off if the previous name cannot be durably suppressed
+        while saving the new choice.
         """
         clean_name = clean_report_credit(name)
         wanted = (bool(enabled and clean_name), clean_name)
@@ -9465,6 +9489,7 @@ class RBCCommunityMap(QMainWindow):
         # was open leaves the older name settled, so accepting the name the
         # dialog showed must save it rather than resume sharing that credits
         # the older name the user never saw (Codex on #71).
+        pending = self._credit_save_seq != self._credit_applied_seq
         settled = self._shown_report_credit()
         unchanged = wanted == shown
         both_off = not wanted[0] and not shown[0]
@@ -9479,11 +9504,24 @@ class RBCCommunityMap(QMainWindow):
         # whatever each carries; saving then would store a name nobody chose
         # and later dialogs would offer it (Devin on #71).
         matches_settled = wanted == settled or (both_off and not settled[0])
-        if ((unchanged or both_off) and matches_settled
-                and not retry_unsaved_opt_out and not read_failed_off):
-            return True
-        self._start_report_credit_save(*wanted)
-        if not wanted[0] and not (marker and os.path.exists(marker)):
+        needs_save = not ((unchanged or both_off) and matches_settled
+                          and not retry_unsaved_opt_out and not read_failed_off)
+        if needs_save:
+            self._start_report_credit_save(*wanted)
+        if wanted[0] and (needs_save or pending):
+            with self._credit_marker_lock:
+                # A pending save suppresses live credit. Before enabling
+                # sharing, also suppress the old name on restart. A worker
+                # that has already committed this choice can clear the marker.
+                current = self.report_credit_choice
+                committed = self._credit_committed_seq == self._credit_save_seq
+                if not (committed and current == wanted) and (
+                    current[0] or pending or getattr(self, "_credit_read_failed", False)
+                ):
+                    if not (marker and os.path.exists(marker)) and not self._write_report_credit_off_marker():
+                        return False
+                    self._credit_opt_out_held = True
+        if needs_save and not wanted[0] and not (marker and os.path.exists(marker)):
             # The marker couldn't be written. Sharing is about to be saved as
             # on, so store the opt-out now too: a crash before the worker's
             # save must not restart with sharing on and the old credit on.

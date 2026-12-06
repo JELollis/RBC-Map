@@ -659,7 +659,10 @@ def partial_mover_snapshot_preserves_missing_data(root: Path) -> None:
     assert_saved_state(("A", "1st"), ("B", "2nd", guild_move), old_timestamp, {"guilds_move_deadline": guild_move})
 
     FakeMap(db).update({"shops": {}, "last_updated": new_timestamp})
-    partial_schedules = {"shops_move_deadline": "", "guilds_move_deadline": guild_move}
+    partial_schedules = {
+        "shops_move_deadline": "", "guilds_move_deadline": guild_move,
+        "locations_shops_last_updated": new_timestamp,
+    }
     assert_saved_state(("NA", "NA"), ("B", "2nd", guild_move), old_timestamp, partial_schedules)
 
     try:
@@ -673,6 +676,47 @@ def partial_mover_snapshot_preserves_missing_data(root: Path) -> None:
     FakeMap(db).update({"shops": {}, "guilds": {}, "last_updated": new_timestamp})
     assert_saved_state(("NA", "NA"), ("NA", "NA", None), new_timestamp,
                        {"shops_move_deadline": "", "guilds_move_deadline": ""})
+
+
+def stale_mover_snapshots_preserve_coordinates_and_deadlines(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    app.clock = datetime(2026, 1, 2, 4)
+    shared = "2026-01-02 03:20:00 UTC"
+    newer = "2026-01-02 03:30:00 UTC"
+
+    def snapshot(revision, col, deadline):
+        return {
+            "last_updated": revision,
+            "shops": {"Known Shop": {"column": col, "row": "1st"}},
+            "shops_next_update": deadline,
+        }
+
+    def assert_shop(col, deadline, watermark=shared):
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT `Column`, Row, next_update FROM shops").fetchall() == [
+                (col, "1st", deadline),
+            ]
+            settings = dict(conn.execute("SELECT * FROM settings"))
+            assert settings["shops_move_deadline"] == deadline
+            assert settings["locations_last_updated"] == watermark
+
+    app.update({**snapshot(shared, "A", "2026-01-02 09:40:00"), "guilds": {}})
+    for revision in ("2026-01-02 03:10:00 UTC", shared):
+        app.update({**snapshot(revision, "B", "2026-01-02 04:40:00"), "guilds": {}})
+        assert_shop("A", "2026-01-02 09:40:00")
+
+    app.update(snapshot(newer, "C", "2026-01-02 10:40:00"))
+    assert_shop("C", "2026-01-02 10:40:00")
+    between = "2026-01-02 03:25:00 UTC"
+    older = snapshot(between, "D", "2026-01-02 05:40:00")
+    app.update(older)
+    assert_shop("C", "2026-01-02 10:40:00")
+    app.update({**older, "guilds": {"Known Guild": {"column": "B", "row": "2nd"}}})
+    assert_shop("C", "2026-01-02 10:40:00", between)
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT `Column`, Row FROM guilds").fetchall() == [("B", "2nd")]
 
 
 def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
@@ -695,6 +739,7 @@ def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
         assert dict(conn.execute("SELECT * FROM settings")) == {
             "locations_buildings_last_updated": timestamp,
             "shops_move_deadline": "",
+            "locations_shops_last_updated": timestamp,
         }
 
     app.update({**partial, "guilds": {"Known Guild": {"column": "C", "row": "3rd"}}})
@@ -1278,6 +1323,7 @@ for case in (
     shop_viewer_displays_unknown_coordinates_as_blank,
     malformed_payload_is_reported,
     partial_mover_snapshot_preserves_missing_data,
+    stale_mover_snapshots_preserve_coordinates_and_deadlines,
     repeated_partial_snapshot_preserves_new_buildings,
     rollback_writer_invalidates_buildings_revision,
     single_row_delete_keeps_buildings_revision,
