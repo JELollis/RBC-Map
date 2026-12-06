@@ -14,18 +14,34 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.14"
           cache: pip
       - name: Install runtime dependencies
         run: python -m pip install -r requirements.txt
+      - name: Install Qt system libraries
+        # Loading the app imports QtGui and QtWebEngine, which need these
+        # shared libraries (same set the release build installs).
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libgbm1 libdrm2 libxkbcommon0 libxkbcommon-x11-0 libfontconfig1 \
+            libdbus-1-3 libnss3 libxcomposite1 libxdamage1 libxrandr2 libxtst6 libxkbfile1 \
+            libxshmfence1 libasound2t64
       - name: Compile Python source
         run: python -m compileall -q *.py tools
       - name: Check Unicode tokens
         run: python tools/check_unicode.py
+      - name: Check the help sources and exports
+        id: help_bundle
+        continue-on-error: true
+        timeout-minutes: 5
+        run: python tools/check_help_bundle.py
+      - name: Load the main module as at startup
+        run: python tools/check_module_import.py
       - name: Run startup and responsive-layout checks
         run: python tools/check_startup_layout.py
       - name: Run credential-store regression checks
@@ -34,14 +50,43 @@ jobs:
         run: python tools/check_auto_login.py
       - name: Run database update regression checks
         run: python tools/check_update_database.py
+      - name: Run minimap refresh regression checks
+        run: python tools/check_minimap_refresh.py
+      - name: Run compass route regression checks
+        run: python tools/check_compass_routes.py
+      - name: Run street-name regression checks
+        run: python tools/check_street_names.py
       - name: Run powers details regression checks
         run: python tools/check_powers_details.py
       - name: Run shopping list regression checks
         run: python tools/check_shopping_list.py
       - name: Run legacy migration regression checks
         run: python tools/check_legacy_migration.py
+      - name: Run barman tip and guild arrival regression checks
+        run: python tools/check_barman_tips.py
+      - name: Run move-time expiry regression checks
+        run: python tools/check_move_expiry.py
+      - name: Run location name regression checks
+        run: python tools/check_location_names.py
+      - name: Run reporter credit regression checks
+        run: python tools/check_report_credit.py
+      - name: Run audit hardening regression checks
+        run: python tools/check_audit_hardening.py
+      - name: Run audit hardening small regression checks
+        run: python tools/check_audit_hardening_small.py
+      - name: Run CSS profile regression checks
+        run: python tools/check_css_profiles.py
+      - name: Run release version checks
+        run: python tools/check_release_version.py
       - name: Verify release tree essentials
         run: |
-          test -f main_1.0.5.py
           test -d images
           test -f requirements.txt
+      # A broken help export is a documentation failure, and the steps above
+      # are what show whether code regressed with it. Keep the help check from
+      # hiding those results, but still fail the job when it fails.
+      - name: Fail when the help bundle check failed
+        if: steps.help_bundle.outcome != 'success'
+        run: |
+          echo "::error::tools/check_help_bundle.py did not pass; see its step above."
+          exit 1

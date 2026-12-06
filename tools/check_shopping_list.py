@@ -6,10 +6,11 @@ import ast
 import logging
 from types import SimpleNamespace
 from pathlib import Path
+from entry_point import main_path
 
 
 ROOT = Path(__file__).resolve().parent.parent
-MAIN = ROOT / "main_1.0.5.py"
+MAIN = main_path()
 
 PRICE_COLUMNS = ("base_price", "charisma_level_1", "charisma_level_2", "charisma_level_3")
 

@@ -12,13 +12,12 @@ Title=RBC Community Map Help
 RBC_Map_Help.html
 Linux_Installation.html
 images/Add Quantity.png
-images/CSS Customization 1.png
-images/CSS Customization 2.png
-images/CSS Customization 3.png
-images/CSS Customization 4.png
 images/Character List.png
 images/Compass Routes.png
 images/Confirmed Items.png
+images/Contribute Discovered Locations.png
+images/CSS Customization 1.png
+images/CSS Customization 2.png
 images/Damage Calculator.png
 images/Database Viewer.png
 images/File Menu.png
@@ -33,9 +32,9 @@ images/Main UI.png
 images/MenuBar.png
 images/Minimap Controls.png
 images/Minimap Theme Customization.png
-images/Minimap_Transit_route.png
-images/Minimap_Zoom_3.png
-images/Minimap_direct_route.png
+images/Minimap_Direct_Route.png
+images/Minimap_Transit_Route.png
+images/Minimap_zoom_3.png
 images/Powers Reference.png
 images/Remove Item.png
 images/Resources Menu.png

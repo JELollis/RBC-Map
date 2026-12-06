@@ -2,7 +2,7 @@
 
 Release history for the RBC Community Map application, oldest first.
 
-- **Current development version:** 1.0.5, `main_1.0.5.py` on the `dev` branch.
+- **Current development version:** 1.0.6, `main_1.0.6.py` on the `dev` branch.
 - **Latest stable release:** [1.0.5](#version-105--keyring-credentials-packaged-installers--fixes), with
   the release snapshot on the
   [`version/1.0.5`](https://github.com/JELollis/RBC-Map/tree/version/1.0.5) branch.
@@ -1114,3 +1114,200 @@ were never released separately; their changes ship here as 1.0.5.
   and refreshed the README and help documentation.
 - Show Power, Guild, and Cost captions once in the Powers Information details panel.
 - Populate catalog shop names even when the location feed supplies no shop coordinates.
+
+## Development fixes on `dev`
+
+- Newly learned shop, guild, and community-building locations refresh the
+  in-session minimap without loading saved credentials or requiring a manual
+  data update. Discovery refreshes reuse the active theme's cached
+  background textures instead of re-downloading them.
+- Automatic compass routes now recalculate as the player moves, including
+  after transit arrival, while manually selected overlay routes remain sticky.
+- Street selectors now follow canonical database ID order, hide duplicate full
+  city-limit aliases, and consistently display `NCL`/`WCL` at the map borders.
+- Legacy border-building rows using full city-limit aliases are normalized
+  instead of duplicated, and recent destinations continue to show their names.
+- Bank selector mappings and transit deduplication also use canonical border
+  labels, including cleanup of legacy alias-spelled duplicate rows.
+- Alias-aware transit and recent-history lookups now filter in SQLite instead
+  of scanning every table row for each remote-feed entry.
+- Added post-migration location indexes for building tables so those filtered
+  lookups remain efficient as community data grows and schema rebuilds cannot
+  leave the indexes missing until the next launch.
+- Power Reference now routes to the same guild square as the main destination
+  picker and records the destination in Recents. Battle Cloak uses the nearest
+  known Peacekeepers Mission square.
+- Adding a character clears the previous character's route during sign-in and
+  loads the new profile's saved destination after login. Characters without a
+  saved destination show **No Destination Set**.
+- Release builds now take their version from a single `RELEASE_VERSION`
+  setting in the release workflow. Package names, artifact names, the entry
+  point and the frozen self-checks all follow it, and a new
+  `tools/check_release_version.py` check fails if a hard-coded version is left
+  behind or the setting no longer matches `VERSION_NUMBER`. The regression
+  check scripts locate `main_<version>.py` through `tools/entry_point.py`, so
+  a version bump no longer breaks them.
+- The Windows installer's `.sha256` file now uses an LF line ending, matching
+  the Linux and macOS checksum files.
+- The bundled Fern theme now appears in the CSS dialog as an available
+  profile (not active by default). It is read from `css/fern.css`, so app
+  updates to the theme apply; editing and applying it saves your own copy.
+  Deleting it is permanent, and an existing profile named Fern is never
+  overwritten.
+- Stored CSS profiles keep their original rule order, so `@import` lines
+  (such as theme fonts) load again. CSS is injected into the game page as a
+  JSON string, so backticks or `${...}` in a theme can no longer break it.
+- Shop and guild locations are learned from a tavern barman's tip ("The
+  closest shop to here is …, right by … and …", "… is right next to … and …
+  today"). Only names already in the shop and guild lists are accepted, quotes
+  are matched loosely, and both streets must exist.
+- Standing on a hidden guild now records that guild's location, since guilds
+  are not drawn as map buildings the page learner can see.
+- Both are reported once per session, like other discovered locations, when
+  **Contribute Discovered Locations** is on.
+- Location reporting is now off until you opt in: before the first-start
+  prompt is answered, and if the saved choice can't be read, nothing is sent.
+  The first-start prompt and turning reporting on in Settings both show the
+  same terms, and Settings requires **I Agree**. The terms and README now say
+  that a report can show roughly where your character was, since a building
+  is reported where you find it.
+- The 15 guild names are seeded at startup, so barman tips and hidden guilds
+  are recognised before the first data sync. Tip matching ignores apostrophes,
+  and a page replayed with Back can no longer restore an older shop or guild
+  location learned earlier in the session.
+- If you opted in to location sharing under the earlier terms, sharing is
+  paused and the updated terms are shown once at startup; it resumes only if
+  you agree. Peacekeepers Missions are never moved by a barman tip.
+- "<name> stole N coins from you" now deducts the stolen coins; the coin
+  parser read the vampire's name as the amount and failed. A coin-parsing
+  failure also no longer stops locations being learned from the same page.
+- Pocket coins: a balance shown on the page is no longer adjusted again by
+  a theft, gift, find, deposit or withdrawal on the same page, and minimap
+  zoom or Back/Forward no longer change your coins: only freshly loaded
+  pages update them, so an older page can't overwrite your current balance.
+- Every coin event line on a page now counts: if you were robbed (or given
+  coins) several times while idle, each one is applied, not just the first.
+- Shop and guild locations are cleared when their scheduled move time passes
+  (at launch if it passed while the app was closed, and by a timer while it
+  runs), so the map no longer shows pre-move locations. Peacekeepers Missions
+  are not affected.
+- Shop and guild locations you find in game (map, barman tip, or standing on
+  a guild) are time-stamped. A data update keeps any you found after the
+  update's snapshot was taken, instead of resetting them.
+- Local sightings also survive equal-second snapshot timestamps. Power Reference
+  waits for an owed expiry reload before saving a moving guild's destination.
+- Setting a guild destination from Power Reference first applies any move
+  whose time has passed and any map reload still owed, so an expired guild
+  square is never saved.
+- Locations are stored under their real names. The location feed, the
+  community data and the bot's building seed spelled some places differently
+  (for example "Bakers Tavern" for "Baker's Tavern", "Scrolls ‘n’ Stuff" for
+  "Scrolls 'n' Stuff", "Ace Porn" for "Ace Pawn"), which put duplicate
+  entries in the dropdowns and left one copy without a location. Every
+  spelling now resolves to the real name, existing duplicates are merged at
+  startup (keeping the copy that knows a location), and learning from the map
+  or a barman tip only updates a location. Building names are also read with
+  the page's own spacing, which had produced "D 'dary Manor".
+- Location dropdowns sort alphabetically ignoring case, so lowercase names
+  and newly learned locations appear in order. Street dropdowns keep their
+  order: ABC streets as they appear on the map, numbered streets by number.
+- New opt-in reporter credit, chosen in the same dialog where you agree to
+  share discovered locations (the first-start prompt, or Settings →
+  "Contribute Discovered Locations"). It is its own optional checkbox, so
+  agreeing to share never turns it on. When it is on, the locations you
+  share are credited to the character you choose:
+  one of your saved characters or a typed name, so a thrall that sits in a
+  bar collecting tips can credit your main. The name is sent as the report's
+  credit, which the update bot already stores and publishes with the
+  location. Credit is off by default and is sent only while Contribute
+  Discovered Locations is on. The sharing terms now say a character name is
+  included only with this option on.
+  If you already share, sharing pauses once after the update and the dialog
+  is shown again with the new credit option; it resumes only if you agree.
+- Turning off Contribute Discovered Locations now holds after a restart even
+  when the setting can't be saved to the database (for example while it is
+  locked): the opt-out is kept in a small file beside the database, and if
+  that fails too, the app says the setting may turn back on at restart.
+- Discovered-location reports are now retried instead of being lost for the
+  rest of the session: a sighting only counts as sent after the server
+  accepts it, and connection failures, server errors (5xx) and rate limiting
+  (429) release it for the next sighting while permanent rejections (other
+  4xx) stay suppressed. Sightings queued while reporting is off stay
+  reportable once it is turned on.
+- Bumped the version to 1.0.6; the entry point is now `main_1.0.6.py`.
+- The Database Viewer no longer shows stored passwords or session-cookie
+  values; those cells read "•••••• (hidden)".
+- Minimap textures from a theme are only downloaded over https, only when the
+  server sends an image, and only up to 4 MB.
+- One malformed entry in the community-buildings feed is now skipped on its
+  own instead of discarding the whole merge.
+- Deleting a character now also removes its coin balance, destinations,
+  recent destinations and last-active record, so no orphaned rows remain in
+  the database.
+- The Log Viewer only opens and deletes files inside the log folder; a crafted
+  list entry can no longer read or delete files elsewhere.
+- Closing the app during its startup data refresh now waits for the worker to stop before exiting.
+- Partial refreshes preserve shop or guild data the server omitted. The shared freshness timestamp advances only when both datasets are present.
+- A malformed or future server timestamp is no longer stored as the freshness timestamp, and one stored by an earlier build no longer stops a corrected update from downloading.
+- The PDF, Word and EPUB help no longer contain dead links. Splitting the
+  guide into one topic per section had turned 35 cross-section references into
+  links to a page that is never generated, so they did nothing when clicked;
+  the exports are rebuilt and those references are now plain text there,
+  because a section no longer has a page of its own to link to. The compiled
+  CHM keeps its links. A new `tools/check_help_bundle.py` check now runs in
+  CI and verifies the help sources, the `.hhp`/`.hhc` topic lists and the
+  four exported files.
+- Agreeing to share discovered locations with a renamed reporter credit no
+  longer credits reports to the previous name when the rename cannot be
+  saved; credit turns off instead (reports are shared without a name until
+  a credit is saved), with a warning that says so. If turning credit off
+  can't be recorded either, it stays off only for this session, and the
+  previous name may return after a restart; the warning says so too.
+- An untrusted, future-dated server timestamp is no longer used as the cutoff
+  for keeping locations learned in game, so those sightings survive the
+  refresh instead of being cleared by it.
+- Merging duplicate sightings no longer clears the stored building revision,
+  so a refresh at the same revision keeps the buildings learned in game. A
+  snapshot that replaces the building tables still clears it, including one
+  written by an older build.
+- The Damage Calculator's shop list no longer fails when an item row has no
+  shop name.
+- A refresh now expires shop and guild sightings whose move time has passed
+  before it restores locations learned in game, so pre-move coordinates are
+  not restored with a fresh deadline. Locations from an earlier feed copy are
+  no longer treated as in-game sightings when the server timestamp cannot be
+  trusted.
+- A database created by the previous build replaces its building-revision
+  triggers on the next update, so existing installs get the same protection
+  as a fresh one.
+- A shop or guild found in game after its move time no longer keeps that
+  passed move time through a refresh, so it expires with the feed's next
+  schedule instead of staying on the map.
+- A shop or guild refresh that is older than the data already stored (for
+  example a slow startup update finishing after a manual Update Data) no
+  longer resets locations to the older data. Shops and guilds each remember
+  the update they last applied, so this holds even after an update that
+  carried no building list.
+- The freshness timestamp now advances only when the update also carried a
+  well-formed building list, so a later update at the same timestamp still
+  refreshes stale buildings.
+- A feed spelling of a shop or guild that differs from the stored name (and
+  isn't a listed real name) now updates the stored row, so the location and
+  the shop's inventory stay under one name. A newer in-game sighting under
+  such a spelling is kept on that same row, so the place is not shown twice.
+- If redrawing the map after a discovery fails, the redraw is retried within
+  a minute instead of waiting for a manual update.
+- A manual Direct/Transit choice now applies only to the character and
+  destination it was made for, and compass routes start from your character
+  even after moving the minimap view with the map controls; the nearest-place
+  lines and the info panel measure from your character too.
+- Coin balances from a page are no longer written to a different character
+  when you switch characters while the page is loading, or when you select a
+  character while the first page is still loading.
+- The README now notes that a custom stylesheet loading resources from other
+  sites makes requests to them, like the Fern theme.
+- Arriving on a hidden guild at the northern city limits is now learned at
+  every minimap zoom, not only at zoom 3.
+- Map data timestamps are now checked against the server's clock (the time
+  it reports with each download) instead of this PC's clock, so a PC clock
+  that is wrong can no longer make fresh shop and guild data look invalid.

@@ -11,18 +11,25 @@ permissions:
 
 env:
   PYTHON_VERSION: "3.13"
-  RELEASE_VERSION: "1.0.5"
-  RBC_MAP_VERSION: "1.0.5"
+  RELEASE_VERSION: "1.0.6"
 
 jobs:
-  windows:
+  # Signing is split from building (CodeRabbit, PR 82): the jobs that install
+  # build dependencies, run Nuitka, run the frozen app's self-checks and run
+  # NSIS have no id-token permission and no access to the windows-release
+  # environment. Only the two signing jobs can request the Azure OIDC token,
+  # and they run no repository code or dependencies: each downloads exactly
+  # one file, signs it, verifies the signature and uploads it.
+  windows-build:
     runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: Install runtime and build dependencies
@@ -48,11 +55,11 @@ jobs:
           --include-module=keyring.backends.Windows
           --include-module=keyring.backends.chainer
           --include-package=win32ctypes
-          main_1.0.5.py
+          main_${{ env.RELEASE_VERSION }}.py
       - name: Verify Windows bundle layout
         shell: pwsh
         run: |
-          $dist = "build/windows/main_1.0.5.dist"
+          $dist = "build/windows/main_${{ env.RELEASE_VERSION }}.dist"
           if (-not (Test-Path "$dist/RBC Community Map.exe")) { throw "Nuitka executable missing" }
           foreach ($path in @("images", "css", "docs/help")) {
             if (-not (Test-Path "$dist/$path")) { throw "Bundle path missing: $path" }
@@ -70,9 +77,121 @@ jobs:
           $negProcess = Start-Process -FilePath $exe -ArgumentList "--self-check-gui=negative" -PassThru
           if (-not $negProcess.WaitForExit(60000)) { Stop-Process -Id $negProcess.Id -Force; throw "Negative render self-check timed out" }
           if ($negProcess.ExitCode -ne 0) { throw "Negative render self-check failed ($($negProcess.ExitCode))" }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-dist-unsigned
+          path: build/windows/main_${{ env.RELEASE_VERSION }}.dist
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-app-unsigned
+          path: build/windows/main_${{ env.RELEASE_VERSION }}.dist/RBC Community Map.exe
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: error
+
+  windows-sign-app:
+    needs: windows-build
+    runs-on: windows-latest
+    environment: windows-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check Windows signing configuration
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+        run: |
+          $missing = @(
+            'AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID',
+            'AZURE_SIGNING_ENDPOINT', 'AZURE_SIGNING_ACCOUNT', 'AZURE_SIGNING_PROFILE'
+          ) | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) }
+          if ($missing) { throw "Configure windows-release environment settings: $($missing -join ', ')" }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-app-unsigned
+          path: build/windows-sign
+      - name: Accept only the application executable
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem -Recurse -File build/windows-sign)
+          if ($files.Count -ne 1 -or $files[0].Name -ne 'RBC Community Map.exe') {
+            throw "Expected only 'RBC Community Map.exe' to sign, got: $($files.Name -join ', ')"
+          }
+      - name: Azure login
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign Windows application
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}/build/windows-sign/RBC Community Map.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Verify application signature
+        shell: pwsh
+        env:
+          SIGNED_FILE: build/windows-sign/RBC Community Map.exe
+        run: |
+          $signature = Get-AuthenticodeSignature -LiteralPath $env:SIGNED_FILE
+          if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
+            throw "Expected a valid timestamped signature on '$env:SIGNED_FILE': $($signature.StatusMessage)"
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-app-signed
+          path: build/windows-sign/RBC Community Map.exe
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: error
+
+  windows-installer:
+    needs: windows-sign-app
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-dist-unsigned
+          path: build/windows/main_${{ env.RELEASE_VERSION }}.dist
+      # Overwrites the unsigned executable with the signed one.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-app-signed
+          path: build/windows/main_${{ env.RELEASE_VERSION }}.dist
+      - name: Verify bundled application signature
+        shell: pwsh
+        env:
+          SIGNED_FILE: build/windows/main_${{ env.RELEASE_VERSION }}.dist/RBC Community Map.exe
+        run: |
+          $signature = Get-AuthenticodeSignature -LiteralPath $env:SIGNED_FILE
+          if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
+            throw "Expected a valid timestamped signature on '$env:SIGNED_FILE': $($signature.StatusMessage)"
+          }
+          $hash = (Get-FileHash -LiteralPath $env:SIGNED_FILE -Algorithm SHA256).Hash
+          "SIGNED_APP_SHA256=$hash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Install NSIS
         run: choco install nsis --yes --no-progress
-      - name: Build unsigned NSIS installer
+      - name: Build NSIS installer
         shell: pwsh
         run: |
           $makensisPath = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
@@ -80,33 +199,114 @@ jobs:
             $makensisPath = @("$env:ProgramFiles\NSIS\makensis.exe", "${env:ProgramFiles(x86)}\NSIS\makensis.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $makensisPath) { throw "NSIS compiler not found after installation" }
-          & $makensisPath /DVERSION=${{ env.RELEASE_VERSION }} /DDIST="${{ github.workspace }}\build\windows\main_1.0.5.dist" "tools/packaging/RBC Community Map.nsi"
+          & $makensisPath /DVERSION=${{ env.RELEASE_VERSION }} /DDIST="${{ github.workspace }}\build\windows\main_${{ env.RELEASE_VERSION }}.dist" "tools/packaging/RBC Community Map.nsi"
           if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
+      # Packaging must not have changed the signed executable it bundled.
+      - name: Re-verify bundled application after packaging
+        shell: pwsh
+        env:
+          SIGNED_FILE: build/windows/main_${{ env.RELEASE_VERSION }}.dist/RBC Community Map.exe
+        run: |
+          $signature = Get-AuthenticodeSignature -LiteralPath $env:SIGNED_FILE
+          if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
+            throw "Signature on '$env:SIGNED_FILE' is no longer valid after packaging: $($signature.StatusMessage)"
+          }
+          $hash = (Get-FileHash -LiteralPath $env:SIGNED_FILE -Algorithm SHA256).Hash
+          if ($hash -ne $env:SIGNED_APP_SHA256) { throw "'$env:SIGNED_FILE' changed during packaging" }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-installer-unsigned
+          path: tools/packaging/RBC-Map-Installer-${{ env.RELEASE_VERSION }}.exe
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: error
+
+  windows:
+    needs: windows-installer
+    runs-on: windows-latest
+    environment: windows-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check Windows signing configuration
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+        run: |
+          $missing = @(
+            'AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID',
+            'AZURE_SIGNING_ENDPOINT', 'AZURE_SIGNING_ACCOUNT', 'AZURE_SIGNING_PROFILE'
+          ) | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) }
+          if ($missing) { throw "Configure windows-release environment settings: $($missing -join ', ')" }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-installer-unsigned
+          path: build/windows-sign
+      - name: Accept only the installer
+        shell: pwsh
+        run: |
+          $expected = "RBC-Map-Installer-${{ env.RELEASE_VERSION }}.exe"
+          $files = @(Get-ChildItem -Recurse -File build/windows-sign)
+          if ($files.Count -ne 1 -or $files[0].Name -ne $expected) {
+            throw "Expected only '$expected' to sign, got: $($files.Name -join ', ')"
+          }
+      - name: Azure login
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign Windows installer
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}/build/windows-sign/RBC-Map-Installer-${{ env.RELEASE_VERSION }}.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Verify installer signature
+        shell: pwsh
+        env:
+          SIGNED_FILE: build/windows-sign/RBC-Map-Installer-${{ env.RELEASE_VERSION }}.exe
+        run: |
+          $signature = Get-AuthenticodeSignature -LiteralPath $env:SIGNED_FILE
+          if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
+            throw "Expected a valid timestamped signature on '$env:SIGNED_FILE': $($signature.StatusMessage)"
+          }
       - name: Hash Windows installer
         shell: pwsh
         run: |
           $artifactDir = "build/windows-artifacts"
           New-Item -ItemType Directory -Force $artifactDir | Out-Null
           Set-Content "$artifactDir/BUILD-SHA.txt" "${{ github.sha }}"
-          $installer = "tools/packaging/RBC-Map-Installer-${{ env.RELEASE_VERSION }}.exe"
+          $installer = "build/windows-sign/RBC-Map-Installer-${{ env.RELEASE_VERSION }}.exe"
           Copy-Item $installer $artifactDir
           Push-Location $artifactDir
           $hash = (Get-FileHash (Split-Path $installer -Leaf) -Algorithm SHA256).Hash.ToLower()
-          "$hash  $(Split-Path $installer -Leaf)" | Out-File "RBC-Map-Installer-${{ env.RELEASE_VERSION }}.exe.sha256" -Encoding ascii
+          $line = "$hash  $(Split-Path $installer -Leaf)`n"
+          [System.IO.File]::WriteAllText("$PWD/RBC-Map-Installer-${{ env.RELEASE_VERSION }}.exe.sha256", $line, [System.Text.UTF8Encoding]::new($false))
           Pop-Location
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: RBC-Map-windows-1.0.5
+          name: RBC-Map-windows-${{ env.RELEASE_VERSION }}
           path: build/windows-artifacts/*
 
   deb:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: Install runtime and build dependencies
@@ -122,7 +322,7 @@ jobs:
           check=build/rbc-map-self-check.txt
           timeout 180 dbus-run-session -- sh -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ dist/'RBC-Map'/'RBC Community Map' --self-check="$check"
           test -s "$check"
-          grep -Fx 'version=1.0.5' "$check"
+          grep -Fx 'version=${{ env.RELEASE_VERSION }}' "$check"
           test "$(grep -Ec '^resource_(images|css|help)=True:' "$check")" -eq 3
           grep -E '^keyring_entry_points=.*(SecretService|libsecret|chainer)' "$check"
       - name: Assemble deb package
@@ -144,7 +344,7 @@ jobs:
           EOF
           cat > "$root/DEBIAN/control" <<'EOF'
           Package: rbc-map
-          Version: 1.0.5
+          Version: ${{ env.RELEASE_VERSION }}
           Section: games
           Priority: optional
           Architecture: amd64
@@ -153,13 +353,13 @@ jobs:
           Maintainer: RBC Community Map Team <rbc-map@users.noreply.github.com>
           Description: RBC Community Map desktop application
           EOF
-          dpkg-deb --build --root-owner-group "$root" build/RBC-Map-1.0.5-amd64.deb
-          sudo apt-get install -y ./build/RBC-Map-1.0.5-amd64.deb
+          dpkg-deb --build --root-owner-group "$root" build/RBC-Map-${{ env.RELEASE_VERSION }}-amd64.deb
+          sudo apt-get install -y ./build/RBC-Map-${{ env.RELEASE_VERSION }}-amd64.deb
           artifact_dir=build/deb/artifacts
           mkdir -p "$artifact_dir"
           printf '%s\n' '${{ github.sha }}' > "$artifact_dir/BUILD-SHA.txt"
-          cp build/RBC-Map-1.0.5-amd64.deb "$artifact_dir/"
-          (cd "$artifact_dir" && sha256sum RBC-Map-1.0.5-amd64.deb > RBC-Map-1.0.5-amd64.deb.sha256)
+          cp build/RBC-Map-${{ env.RELEASE_VERSION }}-amd64.deb "$artifact_dir/"
+          (cd "$artifact_dir" && sha256sum RBC-Map-${{ env.RELEASE_VERSION }}-amd64.deb > RBC-Map-${{ env.RELEASE_VERSION }}-amd64.deb.sha256)
           command -v rbc-map
           timeout 180 dbus-run-session -- sh -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ rbc-map --self-check="$artifact_dir/installed-self-check.txt"
           grep -E '^keyring_backend=keyring\.(backends\.(SecretService\.Keyring|chainer\.ChainerBackend))' "$artifact_dir/installed-self-check.txt"
@@ -172,9 +372,9 @@ jobs:
             --mount "type=bind,source=$PWD/build/deb/artifacts,target=/package,readonly" \
             --env DEBIAN_FRONTEND=noninteractive ubuntu:24.04 sh -s <<'NOBLE'
           set -eu
-          (cd /package && sha256sum --check RBC-Map-1.0.5-amd64.deb.sha256)
+          (cd /package && sha256sum --check RBC-Map-${{ env.RELEASE_VERSION }}-amd64.deb.sha256)
           apt-get update
-          apt-get install -y --no-install-recommends /package/RBC-Map-1.0.5-amd64.deb
+          apt-get install -y --no-install-recommends /package/RBC-Map-${{ env.RELEASE_VERSION }}-amd64.deb
 
           # Verify the install before test dependencies can supply missing libraries.
           bundle=/opt/rbc-map
@@ -203,9 +403,9 @@ jobs:
           runuser -u smoke -- timeout 180 dbus-run-session -- sh -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ \
             xvfb-run -a env QT_QPA_PLATFORM=xcb rbc-map --self-check-gui
           NOBLE
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: RBC-Map-deb-1.0.5
+          name: RBC-Map-deb-${{ env.RELEASE_VERSION }}
           path: build/deb/artifacts/*
 
   macos:
@@ -220,11 +420,11 @@ jobs:
           - runner: macos-15-intel
             arch: x86_64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: Install runtime and build dependencies
@@ -238,7 +438,7 @@ jobs:
           test "$(lipo -archs "$executable")" = "${{ matrix.arch }}"
           "$executable" --self-check="$check"
           test -s "$check"
-          grep -Fx 'version=1.0.5' "$check"
+          grep -Fx 'version=${{ env.RELEASE_VERSION }}' "$check"
           test "$(grep -Ec '^resource_(images|css|help)=True:' "$check")" -eq 3
           grep -E '^keyring_entry_points=.*macOS' "$check"
           perl -e 'alarm 180; exec @ARGV' "dist/RBC Community Map.app/Contents/MacOS/RBC Community Map" --self-check-gui
@@ -248,22 +448,22 @@ jobs:
           mkdir -p build/dmg
           cp -a "dist/RBC Community Map.app" build/dmg/
           ln -s /Applications build/dmg/Applications
-          hdiutil create -volname "RBC Community Map 1.0.5" -srcfolder build/dmg -ov -format UDZO build/RBC-Map-1.0.5-macos-${{ matrix.arch }}.dmg
+          hdiutil create -volname "RBC Community Map ${{ env.RELEASE_VERSION }}" -srcfolder build/dmg -ov -format UDZO build/RBC-Map-${{ env.RELEASE_VERSION }}-macos-${{ matrix.arch }}.dmg
           artifact_dir=build/macos/artifacts
           mkdir -p "$artifact_dir"
           printf '%s\n' '${{ github.sha }}' > "$artifact_dir/BUILD-SHA.txt"
-          cp build/RBC-Map-1.0.5-macos-${{ matrix.arch }}.dmg "$artifact_dir/"
-          (cd "$artifact_dir" && shasum -a 256 RBC-Map-1.0.5-macos-${{ matrix.arch }}.dmg > RBC-Map-1.0.5-macos-${{ matrix.arch }}.dmg.sha256)
-      - uses: actions/upload-artifact@v4
+          cp build/RBC-Map-${{ env.RELEASE_VERSION }}-macos-${{ matrix.arch }}.dmg "$artifact_dir/"
+          (cd "$artifact_dir" && shasum -a 256 RBC-Map-${{ env.RELEASE_VERSION }}-macos-${{ matrix.arch }}.dmg > RBC-Map-${{ env.RELEASE_VERSION }}-macos-${{ matrix.arch }}.dmg.sha256)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: RBC-Map-macos-1.0.5-${{ matrix.arch }}
+          name: RBC-Map-macos-${{ env.RELEASE_VERSION }}-${{ matrix.arch }}
           path: build/macos/artifacts/*
 
   rpm:
     runs-on: ubuntu-latest
     container: fedora:42
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
@@ -276,7 +476,7 @@ jobs:
           check=build/rbc-map-self-check.txt
           timeout 180 dbus-run-session -- sh -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ dist/'RBC-Map'/'RBC Community Map' --self-check="$check"
           test -s "$check"
-          grep -Fx 'version=1.0.5' "$check"
+          grep -Fx 'version=${{ env.RELEASE_VERSION }}' "$check"
           test "$(grep -Ec '^resource_(images|css|help)=True:' "$check")" -eq 3
           grep -E '^keyring_entry_points=.*(SecretService|libsecret|chainer)' "$check"
       - name: Assemble RPM
@@ -296,10 +496,10 @@ jobs:
           Icon=rbc-map
           Categories=Game;
           EOF
-          tar -C build/rpm/root -czf ~/rpmbuild/SOURCES/rbc-map-1.0.5.tar.gz .
+          tar -C build/rpm/root -czf ~/rpmbuild/SOURCES/rbc-map-${{ env.RELEASE_VERSION }}.tar.gz .
           cat > ~/rpmbuild/SPECS/rbc-map.spec <<'EOF'
           Name: rbc-map
-          Version: 1.0.5
+          Version: ${{ env.RELEASE_VERSION }}
           Release: 1%{?dist}
           %global debug_package %{nil}
           %global __os_install_post %{nil}
@@ -311,7 +511,7 @@ jobs:
           RBC Community Map desktop application.
           %prep
           %setup -q -c -T
-          tar -xzf %{_sourcedir}/rbc-map-1.0.5.tar.gz
+          tar -xzf %{_sourcedir}/rbc-map-${{ env.RELEASE_VERSION }}.tar.gz
           %install
           mkdir -p %{buildroot}
           cp -a opt usr %{buildroot}/
@@ -328,23 +528,23 @@ jobs:
           mkdir -p "$artifact_dir"
           printf '%s\n' '${{ github.sha }}' > "$artifact_dir/BUILD-SHA.txt"
           cp build/*.rpm "$artifact_dir/"
-          (cd "$artifact_dir" && sha256sum ./*.rpm > RBC-Map-1.0.5-rpm.sha256)
+          (cd "$artifact_dir" && sha256sum ./*.rpm > RBC-Map-${{ env.RELEASE_VERSION }}-rpm.sha256)
           command -v rbc-map
           timeout 180 dbus-run-session -- sh -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ rbc-map --self-check="$artifact_dir/installed-self-check.txt"
           grep -E '^keyring_backend=keyring\.(backends\.(SecretService\.Keyring|chainer\.ChainerBackend))' "$artifact_dir/installed-self-check.txt"
           timeout 180 dbus-run-session -- sh -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec env QT_QPA_PLATFORM=offscreen "$@"' _ rbc-map --self-check-gui=load
           timeout 180 dbus-run-session -- sh -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec xvfb-run -a env QT_QPA_PLATFORM=xcb "$@"' _ rbc-map --self-check-gui
           timeout 60 rbc-map --self-check-gui=negative
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: RBC-Map-rpm-1.0.5
+          name: RBC-Map-rpm-${{ env.RELEASE_VERSION }}
           path: build/rpm/artifacts/*
 
   arch:
     runs-on: ubuntu-latest
     container: archlinux:base
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
@@ -366,7 +566,7 @@ jobs:
           install -o builder -m 600 /dev/null "$check"
           runuser -u builder -- timeout 180 dbus-run-session -- sh -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ dist/'RBC-Map'/'RBC Community Map' --self-check="$check"
           test -s "$check"
-          grep -Fx 'version=1.0.5' "$check"
+          grep -Fx 'version=${{ env.RELEASE_VERSION }}' "$check"
           test "$(grep -Ec '^resource_(images|css|help)=True:' "$check")" -eq 3
           grep -E '^keyring_entry_points=.*(SecretService|libsecret|chainer)' "$check"
       - name: Build Arch package
@@ -377,7 +577,7 @@ jobs:
           install -m 644 tools/packaging/rbc-map.png build/arch/rbc-map.png
           cat > build/arch/PKGBUILD <<'EOF'
           pkgname=rbc-map
-          pkgver=1.0.5
+          pkgver=${{ env.RELEASE_VERSION }}
           pkgrel=1
           pkgdesc='RBC Community Map desktop application'
           arch=('x86_64')
@@ -401,7 +601,7 @@ jobs:
           mkdir -p "$artifact_dir"
           printf '%s\n' '${{ github.sha }}' > "$artifact_dir/BUILD-SHA.txt"
           cp build/arch/*.pkg.tar.zst "$artifact_dir/"
-          (cd "$artifact_dir" && sha256sum ./*.pkg.tar.zst > RBC-Map-1.0.5-arch.sha256)
+          (cd "$artifact_dir" && sha256sum ./*.pkg.tar.zst > RBC-Map-${{ env.RELEASE_VERSION }}-arch.sha256)
           command -v rbc-map
           install -o builder -m 600 /dev/null "$artifact_dir/installed-self-check.txt"
           runuser -u builder -- timeout 180 dbus-run-session -- sh -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ rbc-map --self-check="$artifact_dir/installed-self-check.txt"
@@ -409,7 +609,7 @@ jobs:
           runuser -u builder -- timeout 180 dbus-run-session -- sh -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec env QT_QPA_PLATFORM=offscreen "$@"' _ rbc-map --self-check-gui=load
           runuser -u builder -- timeout 180 dbus-run-session -- sh -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec xvfb-run -a env QT_QPA_PLATFORM=xcb "$@"' _ rbc-map --self-check-gui
           runuser -u builder -- timeout 60 rbc-map --self-check-gui=negative
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: RBC-Map-arch-1.0.5
+          name: RBC-Map-arch-${{ env.RELEASE_VERSION }}
           path: build/arch/artifacts/*

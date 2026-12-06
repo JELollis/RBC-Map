@@ -1,10 +1,10 @@
-"""Regression check for the pre-1.0.0 data migration in main_1.0.5.py.
+"""Regression check for the pre-1.0.0 data migration in main_<version>.py.
 
 Extracts ``_count_characters`` and ``migrate_legacy_data`` from the main
 script without importing it (importing would start the Qt app), then runs
 them against temporary folders.
 
-Usage: python tools/check_legacy_migration.py [path/to/main_1.0.5.py]
+Usage: python tools/check_legacy_migration.py [path/to/main_<version>.py]
 Exits non-zero on the first failure.
 """
 import ast
@@ -16,9 +16,10 @@ import stat
 import sys
 import tempfile
 from pathlib import Path
+from entry_point import main_path
 
 ROOT = Path(__file__).resolve().parent.parent
-MAIN = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "main_1.0.5.py"
+MAIN = Path(sys.argv[1]) if len(sys.argv) > 1 else main_path()
 WANTED = {"_connect_read_only", "_count_characters", "_mark_migration_done",
           "_copy_if_absent", "migrate_legacy_data", "remove_persistent_browser_cookies",
           "_legacy_sessions_dirs", "_secure_data_permissions"}

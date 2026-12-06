@@ -11,7 +11,17 @@ from PyInstaller.utils.hooks import copy_metadata
 
 
 ROOT = Path(SPECPATH).parent.parent
-VERSION = os.environ.get("RBC_MAP_VERSION", "1.0.5")
+# Release builds set RELEASE_VERSION; local builds may set RBC_MAP_VERSION or
+# fall back to the single main_<version>.py entry point.
+VERSION = os.environ.get("RELEASE_VERSION") or os.environ.get("RBC_MAP_VERSION")
+if not VERSION:
+    entry_points = sorted(ROOT.glob("main_*.py"))
+    if len(entry_points) != 1:
+        raise SystemExit(f"Set RELEASE_VERSION; expected one main_<version>.py, found {len(entry_points)}")
+    VERSION = entry_points[0].stem.removeprefix("main_")
+ENTRY_POINT = ROOT / f"main_{VERSION}.py"
+if not ENTRY_POINT.is_file():
+    raise SystemExit(f"Entry point for version {VERSION} not found: {ENTRY_POINT.name}")
 datas = [
     (str(ROOT / "images"), "images"),
     (str(ROOT / "css"), "css"),
@@ -30,7 +40,7 @@ hiddenimports = [
 ]
 
 a = Analysis(
-    [str(ROOT / "main_1.0.5.py")],
+    [str(ENTRY_POINT)],
     pathex=[str(ROOT)],
     binaries=[],
     datas=datas,

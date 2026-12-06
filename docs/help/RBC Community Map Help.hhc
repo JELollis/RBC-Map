@@ -8,20 +8,130 @@
 </OBJECT>
 <UL>
   <LI> <OBJECT type="text/sitemap">
-    <param name="Name" value="RBC Community Map Help">
-    <param name="Local" value="RBC_Map_Help.html">
+    <param name="Name" value="Overview">
+    <param name="Local" value="RBC_Map_Help.html#Overview">
   </OBJECT>
   <LI> <OBJECT type="text/sitemap">
-    <param name="Name" value="What's New in 1.0.5">
-    <param name="Local" value="RBC_Map_Help.html#Version_1_0_5">
+    <param name="Name" value="What's New in 1.0.6">
+    <param name="Local" value="RBC_Map_Help.html#Version_1_0_6">
   </OBJECT>
   <LI> <OBJECT type="text/sitemap">
-    <param name="Name" value="Linux installation">
+    <param name="Name" value="Linux Installation and Troubleshooting">
     <param name="Local" value="Linux_Installation.html">
   </OBJECT>
   <LI> <OBJECT type="text/sitemap">
-    <param name="Name" value="Reporting an Issue">
-    <param name="Local" value="RBC_Map_Help.html#Reporting_an_Issue">
+    <param name="Name" value="Main Interface Overview">
+    <param name="Local" value="RBC_Map_Help.html#UI_Overview">
   </OBJECT>
+  <UL>
+    <LI> <OBJECT type="text/sitemap">
+      <param name="Name" value="Identifying UI Parts">
+      <param name="Local" value="RBC_Map_Help.html#Identifying_UI_Parts">
+    </OBJECT>
+  </UL>
+  <LI> <OBJECT type="text/sitemap">
+    <param name="Name" value="Menu Items">
+    <param name="Local" value="RBC_Map_Help.html#MenuItems">
+  </OBJECT>
+  <UL>
+    <LI> <OBJECT type="text/sitemap">
+      <param name="Name" value="File Menu">
+      <param name="Local" value="RBC_Map_Help.html#FileMenu">
+    </OBJECT>
+    <LI> <OBJECT type="text/sitemap">
+      <param name="Name" value="Settings Menu">
+      <param name="Local" value="RBC_Map_Help.html#SettingsMenu">
+    </OBJECT>
+    <UL>
+      <LI> <OBJECT type="text/sitemap">
+        <param name="Name" value="Theme Customization">
+        <param name="Local" value="RBC_Map_Help.html#Theme_Customization">
+      </OBJECT>
+      <LI> <OBJECT type="text/sitemap">
+        <param name="Name" value="CSS Customization">
+        <param name="Local" value="RBC_Map_Help.html#CSS_Customization">
+      </OBJECT>
+      <LI> <OBJECT type="text/sitemap">
+        <param name="Name" value="Sharing Locations and Reporter Credit">
+        <param name="Local" value="RBC_Map_Help.html#Sharing_Locations">
+      </OBJECT>
+    </UL>
+    <LI> <OBJECT type="text/sitemap">
+      <param name="Name" value="Tools Menu">
+      <param name="Local" value="RBC_Map_Help.html#ToolsMenu">
+    </OBJECT>
+    <UL>
+      <LI> <OBJECT type="text/sitemap">
+        <param name="Name" value="Database Viewer">
+        <param name="Local" value="RBC_Map_Help.html#DatabaseViewer">
+      </OBJECT>
+      <LI> <OBJECT type="text/sitemap">
+        <param name="Name" value="Powers Reference">
+        <param name="Local" value="RBC_Map_Help.html#PowerReference">
+      </OBJECT>
+      <LI> <OBJECT type="text/sitemap">
+        <param name="Name" value="Shopping List Generator">
+        <param name="Local" value="RBC_Map_Help.html#ShoppingList">
+      </OBJECT>
+      <LI> <OBJECT type="text/sitemap">
+        <param name="Name" value="Damage Calculator">
+        <param name="Local" value="RBC_Map_Help.html#Damage_Calculator">
+      </OBJECT>
+      <LI> <OBJECT type="text/sitemap">
+        <param name="Name" value="Log Viewer">
+        <param name="Local" value="RBC_Map_Help.html#LogViewer">
+      </OBJECT>
+    </UL>
+    <LI> <OBJECT type="text/sitemap">
+      <param name="Name" value="Resources Menu">
+      <param name="Local" value="RBC_Map_Help.html#ResourcesMenu">
+    </OBJECT>
+    <LI> <OBJECT type="text/sitemap">
+      <param name="Name" value="Help Menu">
+      <param name="Local" value="RBC_Map_Help.html#HelpMenu">
+    </OBJECT>
+    <UL>
+      <LI> <OBJECT type="text/sitemap">
+        <param name="Name" value="Reporting an Issue">
+        <param name="Local" value="RBC_Map_Help.html#Reporting_an_Issue">
+      </OBJECT>
+    </UL>
+  </UL>
+  <LI> <OBJECT type="text/sitemap">
+    <param name="Name" value="Minimap and Information Bars">
+    <param name="Local" value="RBC_Map_Help.html#Minimap_and_Information_Bars">
+  </OBJECT>
+  <UL>
+    <LI> <OBJECT type="text/sitemap">
+      <param name="Name" value="Minimap Controls">
+      <param name="Local" value="RBC_Map_Help.html#MinimapControls">
+    </OBJECT>
+    <LI> <OBJECT type="text/sitemap">
+      <param name="Name" value="Navigating the Minimap">
+      <param name="Local" value="RBC_Map_Help.html#Navigating_the_Minimap">
+    </OBJECT>
+    <LI> <OBJECT type="text/sitemap">
+      <param name="Name" value="Set Destination">
+      <param name="Local" value="RBC_Map_Help.html#SetDestination">
+    </OBJECT>
+    <LI> <OBJECT type="text/sitemap">
+      <param name="Name" value="Information Bars">
+      <param name="Local" value="RBC_Map_Help.html#InfoBars">
+    </OBJECT>
+    <LI> <OBJECT type="text/sitemap">
+      <param name="Name" value="Compass Routes">
+      <param name="Local" value="RBC_Map_Help.html#Compass_Routes">
+    </OBJECT>
+  </UL>
+  <LI> <OBJECT type="text/sitemap">
+    <param name="Name" value="Character Management">
+    <param name="Local" value="RBC_Map_Help.html#Character_Management">
+  </OBJECT>
+  <UL>
+    <LI> <OBJECT type="text/sitemap">
+      <param name="Name" value="Adding, Modifying, and Removing Characters">
+      <param name="Local" value="RBC_Map_Help.html#Adding_Modifying_and_Removing_Characters">
+    </OBJECT>
+  </UL>
 </UL>
 </BODY></HTML>
