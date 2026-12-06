@@ -16,7 +16,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -99,6 +99,7 @@ def _window(namespace: dict, conn: sqlite3.Connection):
     window._credit_save_seq = 0
     window._credit_applied_seq = 0
     window._credit_commit = (0, False)
+    window._credit_failed_activation_seq = 0
     window._credit_marker_lock = threading.Lock()
     window._credit_opt_out_held = False
     window._credit_pending_choice = (False, "")
@@ -1112,42 +1113,46 @@ def check_delayed_opt_out_preserves_committed_name() -> None:
             WHEN NEW.setting_name = 'report_credit_enabled' AND NEW.setting_value = '1'
             BEGIN SELECT RAISE(ABORT, 'could not enable credit'); END;
         """)
-        window._start_report_credit_save(True, "Main B")
-        good_sqlite = ns["sqlite3"]
-        write_marker = window._write_report_credit_off_marker
-        blocked = Mock(side_effect=sqlite3.OperationalError("database is read-only"))
-        no_marker = Mock(return_value=False)
-        finish = window._finish_report_credit_save
-        consent_before_finish = []
-        seq = window._credit_save_seq
-
-        def agree_before_finish(*args, **kwargs):
-            # The SQLite result is known, but applying it can wait for a POST.
-            ns["sqlite3"] = SimpleNamespace(connect=blocked, Error=sqlite3.Error)
-            window._write_report_credit_off_marker = no_marker
-            try:
-                consent_before_finish.append(window._apply_consent_credit(False, "Main B"))
-            finally:
-                ns["sqlite3"] = good_sqlite
-                window._write_report_credit_off_marker = write_marker
-            return finish(*args, **kwargs)
-
-        window._finish_report_credit_save = agree_before_finish
-        ns["queued"].pop()()
-        window._finish_report_credit_save = finish
-        assert consent_before_finish == [True], "credit is durably off before the worker acknowledges it"
-        assert window._credit_save_seq == seq and results[-1] == (False, True, seq)
+        assert window.save_report_credit(True, "Main B") is False
         assert not marker.exists()
         assert _window(ns, conn).report_credit_choice == (False, "Main B")
+        # Exercise the consent worker too. Its failed activation has already
+        # recorded credit off, even if neither fallback write is available.
+        assert window._write_report_credit_off_marker()
+        window._start_report_credit_save(True, "Main B")
+        seq = window._credit_save_seq
+        finish = window._finish_report_credit_save
 
-        ns["sqlite3"] = SimpleNamespace(connect=blocked, Error=sqlite3.Error)
-        window._write_report_credit_off_marker = no_marker
-        assert window._apply_consent_credit(False, "Main B") is True, "durably off, so sharing can start"
-        window._write_report_credit_off_marker.assert_not_called()
-        blocked.assert_not_called()
-        assert not ns["queued"] and window._shown_report_credit() == (False, "Main B")
-        window._write_report_credit_off_marker = write_marker
-        ns["sqlite3"] = good_sqlite
+        consent_results = []
+
+        def consent_before_ack(*args, **kwargs):
+            assert not marker.exists()
+            assert window._credit_applied_seq != seq
+            with (
+                patch.object(window, "_write_report_credit_off_marker", return_value=False) as write_marker,
+                patch.object(window, "_save_credit_off_now", return_value=False) as write_db,
+            ):
+                consent_results.append(window._apply_consent_credit(False, "Main B"))
+                write_marker.assert_not_called()
+                write_db.assert_not_called()
+            return finish(*args, **kwargs)
+
+        with patch.object(window, "_finish_report_credit_save", side_effect=consent_before_ack):
+            ns["queued"].pop()()
+        assert consent_results == [True]
+        assert window._credit_save_seq == seq and results[-1] == (False, True, seq)
+        assert not marker.exists()
+        assert window._credit_opt_out_held
+        assert _window(ns, conn).report_credit_choice == (False, "Main B")
+        with (
+            patch.object(window, "_write_report_credit_off_marker", return_value=False) as write_marker,
+            patch.object(window, "_save_credit_off_now", return_value=False) as write_db,
+        ):
+            assert window._apply_consent_credit(False, "Main B")
+            write_marker.assert_not_called()
+            write_db.assert_not_called()
+        assert not ns["queued"], "a committed opt-out needs no new save"
+        assert window._shown_report_credit() == (False, "Main B")
 
         conn.execute("DROP TRIGGER reject_credit_enable")
         assert window.save_report_credit(True, "Main B") is True
