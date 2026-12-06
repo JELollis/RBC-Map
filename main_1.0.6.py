@@ -9352,6 +9352,10 @@ class RBCCommunityMap(QMainWindow):
             # Activation is finished and SQLite holds credit off. A report
             # in flight can still delay applying the result in memory.
             self._credit_failed_activation_seq = seq
+        elif seq is None:
+            # A direct save replaced what SQLite held for that activation, so
+            # a later opt-out must be saved again (CWE-359, CodeRabbit on #85).
+            self._credit_failed_activation_seq = 0
         return self._finish_report_credit_save(committed_enabled, name, seq,
                                                hold_off=enabled and not committed_enabled)
 
@@ -9499,7 +9503,10 @@ class RBCCommunityMap(QMainWindow):
         self._consent_dialog_credit = None
         seq = self._credit_save_seq
         if not wanted[0] and seq > 0 and self._credit_failed_activation_seq == seq:
-            return True  # SQLite already holds credit off for this failed activation.
+            # SQLite already holds credit off for this failed activation. Show
+            # the unchecked answer until the worker applies it (CodeRabbit on #85).
+            self._credit_pending_choice = (False, self._credit_pending_choice[1])
+            return True
         marker = self._report_credit_off_marker()
         # What is actually in effect now. A rename that failed while the dialog
         # was open leaves the older name settled, so accepting the name the

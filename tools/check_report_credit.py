@@ -1135,6 +1135,7 @@ def check_delayed_opt_out_preserves_committed_name() -> None:
                 consent_results.append(window._apply_consent_credit(False, "Main B"))
                 write_marker.assert_not_called()
                 write_db.assert_not_called()
+            assert window._shown_report_credit() == (False, "Main B"), "the dialog keeps the unchecked answer"
             return finish(*args, **kwargs)
 
         with patch.object(window, "_finish_report_credit_save", side_effect=consent_before_ack):
@@ -1157,6 +1158,11 @@ def check_delayed_opt_out_preserves_committed_name() -> None:
         conn.execute("DROP TRIGGER reject_credit_enable")
         assert window.save_report_credit(True, "Main B") is True
         assert _window(ns, conn).report_credit_choice == (True, "Main B")
+        # That direct save replaced the failed activation's stored opt-out, so
+        # an unchecked answer now has to save credit off again.
+        assert window._apply_consent_credit(False, "Main B")
+        ns["queued"].pop()()
+        assert _window(ns, conn).report_credit_choice == (False, "Main B")
 
 
 def check_unchecked_credit_saves_no_name() -> None:
