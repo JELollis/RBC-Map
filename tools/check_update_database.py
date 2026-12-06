@@ -1353,6 +1353,39 @@ def missing_server_date_preserves_building_revision(root: Path) -> None:
     assert_building_snapshot(db, ("New Bank", "A", "1st"))
 
 
+def undated_buildings_respect_revision_across_clock_correction(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+
+    def apply_bank(name, server_now, **revision):
+        app.update({
+            "_server_now": server_now,
+            "buildings": {"bank": {"kind": "bank", "name": name, "column": "A", "row": "1st"}},
+            **revision,
+        })
+
+    apply_bank("Initial Bank", "2026-01-02 12:00:00")
+    assert_building_snapshot(db, ("Initial Bank", "A", "1st"))
+    accepted = "2026-01-02 12:05:00 UTC"
+    apply_bank("Dated Bank", "2026-01-02 12:10:00", last_updated=accepted)
+    for revision in ({}, {"last_updated": "invalid"}, {"last_updated": "2026-01-02 13:00:00 UTC"}):
+        apply_bank("Unordered Bank", "2026-01-02 12:15:00", **revision)
+        assert_building_snapshot(db, ("Dated Bank", "A", "1st"))
+        with sqlite3.connect(db) as conn:
+            assert conn.execute(
+                "SELECT setting_value FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
+            ).fetchone() == (accepted,)
+
+    # An older response Date cannot distinguish a delayed response from a
+    # clock correction, so an accepted revision keeps fencing both responses.
+    apply_bank("Undated Bank", "2026-01-02 10:00:00")
+    apply_bank("Older Bank", "2026-01-02 10:05:00", last_updated="2026-01-02 10:04:00 UTC")
+    assert_building_snapshot(db, ("Dated Bank", "A", "1st"))
+    apply_bank("New Bank", "2026-01-02 12:15:00", last_updated="2026-01-02 12:14:00 UTC")
+    assert_building_snapshot(db, ("New Bank", "A", "1st"))
+
+
 def replayed_future_snapshot_keeps_local_discoveries(root: Path) -> None:
     db = root / "map.db"
     make_database(db)
@@ -1467,6 +1500,29 @@ def clock_step_does_not_drop_local_sightings(root: Path) -> None:
             assert conn.execute(
                 "SELECT `Column` FROM shops WHERE Name = 'Known Shop'"
             ).fetchone() == (expected,), label
+
+
+def incoming_revision_uses_response_clock(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+
+    def apply(column, scraped, response_time):
+        app.update({
+            "shops": {"shop": {"display": "Clock Shop", "column": column, "row": "1st"}},
+            "guilds": {}, "buildings": {},
+            "last_updated": f"2026-01-02 {scraped}:00 UTC",
+            "_server_now": f"2026-01-02 {response_time}:00",
+        })
+
+    apply("A", "12:00", "12:30")
+    apply("B", "12:25", "12:10")  # Future relative to this response, but not to 12:30.
+    apply("C", "12:12", "12:13")  # Valid revision must still be accepted.
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Clock Shop'").fetchone() == ("C",)
+    finally:
+        conn.close()
 
 
 def first_date_cannot_invalidate_applied_revisions(root: Path) -> None:
@@ -1894,10 +1950,12 @@ for case in (
     stale_sighting_is_expired_before_retention,
     corrected_building_revision_recovers_from_future_timestamp,
     missing_server_date_preserves_building_revision,
+    undated_buildings_respect_revision_across_clock_correction,
     replayed_future_snapshot_keeps_local_discoveries,
     untrusted_revision_never_becomes_a_watermark,
     invalid_shared_timestamp_is_not_stored,
     timestamp_advanced_ignores_invalid_baseline,
+    incoming_revision_uses_response_clock,
     server_clock_judges_server_timestamps,
     clock_step_does_not_drop_local_sightings,
     first_date_cannot_invalidate_applied_revisions,
