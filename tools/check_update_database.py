@@ -1422,6 +1422,29 @@ def clock_step_does_not_drop_local_sightings(root: Path) -> None:
             ).fetchone() == (expected,), label
 
 
+def incoming_revision_uses_response_clock(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+
+    def apply(column, scraped, response_time):
+        app.update({
+            "shops": {"shop": {"display": "Clock Shop", "column": column, "row": "1st"}},
+            "guilds": {}, "buildings": {},
+            "last_updated": f"2026-01-02 {scraped}:00 UTC",
+            "_server_now": f"2026-01-02 {response_time}:00",
+        })
+
+    apply("A", "12:00", "12:30")
+    apply("B", "12:25", "12:10")  # Future relative to this response, but not to 12:30.
+    apply("C", "12:12", "12:13")  # Valid revision must still be accepted.
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Clock Shop'").fetchone() == ("C",)
+    finally:
+        conn.close()
+
+
 def server_clock_judges_server_timestamps(root: Path) -> None:
     """Server timestamps are checked against the API's HTTP Date, not this PC."""
     ns = load_server_timestamp_helpers({})
@@ -1765,6 +1788,7 @@ for case in (
     untrusted_revision_never_becomes_a_watermark,
     invalid_shared_timestamp_is_not_stored,
     timestamp_advanced_ignores_invalid_baseline,
+    incoming_revision_uses_response_clock,
     server_clock_judges_server_timestamps,
     clock_step_does_not_drop_local_sightings,
     startup_close_waits_for_worker,

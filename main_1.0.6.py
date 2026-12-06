@@ -8854,7 +8854,9 @@ class RBCCommunityMap(QMainWindow):
                     seen_now = None
                 reference_now = (max(response_now, seen_now) if response_now and seen_now
                                  else response_now)
-                snapshot_time = _parse_server_timestamp(data.get("last_updated"), reference_now)
+                # The higher reference protects stored revisions from delayed responses.
+                # An incoming revision must still be plausible for its own response.
+                snapshot_time = _parse_server_timestamp(data.get("last_updated"), response_now)
                 if response_now is not None and (seen_now is None or response_now > seen_now):
                     cursor.execute(
                         """
@@ -9061,8 +9063,8 @@ class RBCCommunityMap(QMainWindow):
                                 "VALUES (?, ?, ?, ?, ?, ?)",
                                 (name, col, row, remembered, scrape_timestamp, learned_at),
                             )
-                    if rows:
-                        logging.info("Kept %d %s location(s) learned after the snapshot", len(rows), table)
+                    if newest:
+                        logging.info("Kept %d %s location(s) learned after the snapshot", len(newest), table)
 
                 # Row writes invalidate a default left by an older writer.
                 # Publish this sync's default only after all its row writes.
