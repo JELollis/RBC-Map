@@ -17,9 +17,30 @@ run ref. Local builds are for recipe validation only.
 
 ## Windows release signing
 
-The Windows release job signs the application before packaging and signs the
-NSIS installer after packaging. Both signatures must be valid and timestamped
-before the job generates the installer's SHA-256 checksum and uploads it.
+The Windows release is built and signed in four jobs, so that code from the
+build never runs where the signing identity is available:
+
+- `windows-build` installs the build dependencies, runs Nuitka and the frozen
+  app's self-checks. It has no `id-token` permission.
+- `windows-sign-app` (environment `windows-release`) downloads only
+  `RBC Community Map.exe`, signs it and verifies the signature.
+- `windows-installer` puts the signed executable back into the bundle, checks
+  its signature and runs NSIS. It has no `id-token` permission.
+- `windows` (environment `windows-release`) downloads only the installer,
+  signs it, verifies the signature, then generates the installer's SHA-256
+  checksum and uploads the release artifact.
+
+Both signatures must be valid and timestamped before the artifact is uploaded.
+If the `windows-release` environment requires reviewers, a release run asks
+for approval twice, once for each signing job.
+Every intermediate artifact (the unsigned build outputs, the signed executable
+and the unsigned installer) is kept for 30 days,
+the longest an environment approval can wait, so an approval given late still
+finds its input. If a run outlives them anyway, start a new Release build run;
+re-running only the signing job cannot bring back an expired artifact.
+Each intermediate upload overwrites an artifact of the same name, so a failed
+job can be re-run in the same run even if an earlier attempt uploaded part of
+its output.
 
 1. In the Azure Artifact Signing account, create a **Public Trust** certificate
    profile linked to the approved individual identity.
@@ -38,6 +59,7 @@ before the job generates the installer's SHA-256 checksum and uploads it.
    variables `AZURE_SIGNING_ENDPOINT` (the account's regional signing URL),
    `AZURE_SIGNING_ACCOUNT`, and `AZURE_SIGNING_PROFILE`.
 6. After the workflow is on a permitted ref, dispatch **Release builds** and
-   check that **Verify Windows signatures** passes in the Windows job.
+   check that **Verify application signature** and **Verify installer
+   signature** pass in the two signing jobs.
 
 See [Microsoft's GitHub Actions OIDC setup](https://github.com/Azure/artifact-signing-action/blob/main/docs/OIDC.md).

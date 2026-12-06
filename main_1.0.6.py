@@ -155,7 +155,7 @@ from datetime import datetime, timedelta, timezone
 from importlib import metadata as importlib_metadata
 from pathlib import Path
 from threading import Event, Lock, RLock, Thread
-from typing import TYPE_CHECKING, Tuple, Type, TypeVar, cast
+from typing import TYPE_CHECKING, Literal, Tuple, Type, TypeVar, cast
 from urllib.parse import urlparse
 
 import PySide6.QtGui  # kept for dynamic access
@@ -1202,7 +1202,8 @@ if TYPE_CHECKING:
 
         def apply_custom_css(self, css: str) -> None: ...
         def calculate_ap_cost(self, start, end) -> int: ...
-        def set_map_destination(self, character_id: int, coords: tuple[int, int]) -> None: ...
+        def set_map_destination(self, character_id: int, coords: tuple[int, int], *,
+                                expected_map_generation: int | None = None) -> bool: ...
         def switch_css_profile(self, profile_name: str) -> None: ...
         def update_minimap(self) -> None: ...
 
@@ -3479,12 +3480,6 @@ def _fetch_locations_json(timeout: int) -> dict:
 # "Now" is the API server's clock (its HTTP Date header) when a response
 # carried one, otherwise this machine's clock.
 SERVER_TIMESTAMP_SKEW = timedelta(minutes=5)
-# A response whose Date is this far behind the latest one seen is the server
-# correcting its clock, not a delayed response (see update_database_with_json).
-# Accepted trade-off: Date alone can't tell a smaller correction from a
-# delayed response, so after the server's clock is set back by less than this,
-# mover updates wait until it passes the latest time seen (at most this long).
-SERVER_CLOCK_CORRECTION = timedelta(hours=1)
 # Snapshot key holding the server's UTC time from the response's Date header.
 # The bot's feed never sets it; _fetch_locations_json drops any it does send.
 SERVER_NOW_KEY = "_server_now"
@@ -3595,21 +3590,22 @@ def _fetch_location_update_v2(
     log_prefix: str,
     poll_max_seconds: float,
     known_timestamp: str | None = None,
-) -> dict | None:
+) -> dict | None | Literal[False]:
     """Tokenless refresh flow: trigger via /refresh, then poll for fresh data.
 
     Asks the API to refresh (cooldown-gated, no token round-trip). If the API
     reports it actually triggered a scrape, poll locations.json until its
     ``last_updated`` field advances past the pre-trigger value, so we return
     genuinely fresh data instead of guessing with a fixed sleep.
+    If response timestamps cannot establish an advance, keep polling until
+    the deadline and return the latest available snapshot.
 
     If the API reports it is cooling down, the bot scraped recently but not
     necessarily since our last write. We compare the server's ``last_updated``
     against ``known_timestamp`` (what we last stored locally): only pull the
     JSON down when the server copy is strictly newer, so a cooldown response
     for data we already hold does not rewrite the DB (and its last_scraped)
-    with unchanged rows. When the server is not newer we return ``None`` to
-    tell the caller there is nothing to update.
+    with unchanged rows. An older usable revision is reported as refused.
 
     Any other status is treated as a failure rather than silently accepting
     whatever is on disk (which would rewrite last_scraped and make stale data
@@ -3619,7 +3615,7 @@ def _fetch_location_update_v2(
     callers on the UI thread pass a small budget to stay responsive.
 
     Returns the parsed locations JSON, or ``None`` when a cooldown response
-    shows the local copy is already current.
+    has no update, or ``False`` if its revision is older.
     """
     logging.info("%sRequesting map refresh...", log_prefix)
     resp = requests.post(UPDATE_REFRESH_URL, timeout=timeout)
@@ -3641,6 +3637,11 @@ def _fetch_location_update_v2(
                 log_prefix, baseline, known_timestamp,
             )
             return _fetch_locations_json(timeout)
+        if baseline and known_timestamp and baseline != known_timestamp:
+            # Both timestamps parsed above: an unusable differing value would
+            # have triggered a fetch. The server is strictly behind our copy.
+            logging.warning("%sOlder cooldown revision (%s < %s)", log_prefix, baseline, known_timestamp)
+            return False
         logging.info(
             "%sCooldown and local data already current (server=%s, local=%s); skipping fetch",
             log_prefix, baseline, known_timestamp,
@@ -3654,10 +3655,17 @@ def _fetch_location_update_v2(
     logging.info("%sScrape triggered; polling up to %ss for fresh data", log_prefix, poll_max_seconds)
     deadline = time.monotonic() + poll_max_seconds
 
+    baseline_revision = _parse_server_timestamp(baseline, server_now) if server_now is not None else None
+
     def landed(snapshot) -> bool:
-        return _timestamp_advanced(
-            snapshot.get("last_updated"), baseline, _snapshot_server_now(snapshot) or server_now
-        )
+        snapshot_now = _snapshot_server_now(snapshot)
+        if snapshot_now is None:
+            return False
+        # Without a POST Date, use the GET's server time as a fallback.
+        # A slow PC clock must not turn a known baseline into a missing one.
+        previous = baseline_revision if server_now is not None else _parse_server_timestamp(baseline, snapshot_now)
+        candidate = _parse_server_timestamp(snapshot.get("last_updated"), snapshot_now)
+        return previous is not None and candidate is not None and candidate > previous
 
     latest = _fetch_locations_json(timeout)
     while not landed(latest) and time.monotonic() < deadline:
@@ -3700,7 +3708,7 @@ def fetch_location_update(
     log_prefix: str = "",
     poll_max_seconds: float = REFRESH_POLL_MAX_SECONDS,
     known_timestamp: str | None = None,
-) -> dict | None:
+) -> dict | None | Literal[False]:
     """Refresh locations.json from the bot and return it parsed.
 
     Prefers the tokenless /refresh endpoint (:func:`_fetch_location_update_v2`),
@@ -3724,7 +3732,7 @@ def fetch_location_update(
 
     Returns:
         The parsed locations JSON as a dict, or ``None`` when a cooldown
-        response shows the local copy is already current (nothing to update).
+        response has no update. An older cooldown revision returns ``False``.
         The legacy fallback path always returns a dict.
 
     Raises:
@@ -3777,11 +3785,15 @@ class StartupUpdateWorker(QObject):
             if thread.isInterruptionRequested():
                 self.finished.emit(False, "Startup update canceled")
                 return
+            ok = True
             if data is None:
                 logging.info("[Startup] Local data already current; no update needed")
                 msg = "Data already up to date"
+            elif data is False or not self.app.update_database_with_json(data):
+                ok = False
+                msg = "Location update incomplete: kept newer saved locations. Retry after a newer scrape."
+                logging.warning("[Startup] %s", msg)
             else:
-                self.app.update_database_with_json(data)
                 logging.info("[Startup] Database updated with fresh bot data")
                 msg = "Initial data update completed"
 
@@ -3794,7 +3806,7 @@ class StartupUpdateWorker(QObject):
                 except Exception as exc:
                     logging.warning("[Startup] Community buildings merge failed: %s", exc)
 
-            self.finished.emit(True, msg)
+            self.finished.emit(ok, msg)
 
         except requests.RequestException as exc:
             logging.warning(
@@ -4250,8 +4262,8 @@ class RBCCommunityMap(QMainWindow):
         try:
             # Reload building/coordinate mappings so freshly written locations and
             # crowdsourced buildings appear without a restart (runs on UI thread).
-            if ok:
-                self._reload_owed_map()  # stays owed (and is retried) unless current
+            # Even a refused locations snapshot can accompany new community buildings.
+            self._reload_owed_map()  # stays owed (and is retried) unless current
             # The sync may carry a new move time; re-arm the expiry timer.
             self.expire_moved_locations_now()
         except Exception as e:
@@ -6440,16 +6452,27 @@ class RBCCommunityMap(QMainWindow):
             self.selected_character = None
             logging.warning("No characters available to set as default.")
 
-    def set_map_destination(self, character_id: int, coords: tuple[int, int]) -> None:
+    def set_map_destination(self, character_id: int, coords: tuple[int, int], *,
+                            expected_map_generation: int | None = None) -> bool:
         """Save a destination and refresh the route shown on the main map."""
+        statement = """
+            INSERT OR REPLACE INTO destinations (character_id, col, row, timestamp)
+            VALUES (?, ?, ?, datetime('now'))
+        """
         with sqlite3.connect(DB_PATH) as conn:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO destinations (character_id, col, row, timestamp)
-                VALUES (?, ?, ?, datetime('now'))
-                """,
-                (character_id, *coords),
-            )
+            if expected_map_generation is None:
+                conn.execute(statement, (character_id, *coords))
+            else:
+                # Match the map writer's lock order: reserve SQLite first,
+                # then validate and commit under the map generation lock.
+                conn.execute("BEGIN IMMEDIATE")
+                with MAP_DATA_LOCK:
+                    if (getattr(self, "_move_expiry_refresh_owed", False)
+                            or getattr(self, "_map_data_generation", 0) != expected_map_generation):
+                        conn.rollback()
+                        return False
+                    conn.execute(statement, (character_id, *coords))
+                    conn.commit()
 
         self.selected_route_label = None
         self.manual_route_selection = False
@@ -6458,6 +6481,7 @@ class RBCCommunityMap(QMainWindow):
         self.destination = tuple(coords)
         self.update_minimap()
         logging.info("Set destination for character %s to %s", character_id, coords)
+        return True
 
     def load_last_destination_for_character(self, character_id: int) -> None:
         """Load the last destination from the destinations table."""
@@ -6565,11 +6589,15 @@ class RBCCommunityMap(QMainWindow):
         coin changes are applied only while that character is still selected.
         """
         try:
-            # Extract coordinates for the minimap
-            x_coord, y_coord = self.extract_coordinates_from_html(html)
+            # The 3x3 page anchor is one cell above and left of the player.
+            # Larger minimaps can shift their viewport anchor at the city limits.
+            x_coord, y_coord = self.extract_coordinates_from_html(html, zoom_level=3)
             if x_coord is not None and y_coord is not None:
-                # Set character coordinates directly
-                self.character_x, self.character_y = x_coord, y_coord
+                self.character_square = (x_coord + 1, y_coord + 1)
+                self.character_x, self.character_y = (
+                    (x_coord, y_coord) if self.zoom_level == 3
+                    else self.extract_coordinates_from_html(html)
+                )
                 logging.debug(f"Set character coordinates to x={self.character_x}, y={self.character_y}")
 
                 # Update the minimap center based on new coordinates
@@ -8249,13 +8277,6 @@ class RBCCommunityMap(QMainWindow):
 
         self.column_start = self.character_x - zoom_offset
         self.row_start = self.character_y - zoom_offset
-        # The character's square in map coordinates. Routes start here; the
-        # viewport (column_start/row_start) can move with the map controls
-        # while the character stands still.
-        self.character_square = (
-            self.column_start + self.zoom_level // 2,
-            self.row_start + self.zoom_level // 2,
-        )
 
         logging.debug(f"Recentered minimap: x={self.character_x}, y={self.character_y}, col_start={self.column_start}, row_start={self.row_start}")
         self.update_minimap()
@@ -8769,6 +8790,7 @@ class RBCCommunityMap(QMainWindow):
         Returns:
             bool: True when the refresh and local merge succeed; otherwise False.
         """
+        self._update_data_reload_attempted = False
         try:
             # Runs on the UI thread, so cap both the legacy blind wait and the
             # v2 poll budget to ~5s; a slow scrape must not freeze the window
@@ -8779,17 +8801,20 @@ class RBCCommunityMap(QMainWindow):
                 known_timestamp=self.get_locations_last_updated(),
             )
 
-            if data is not None:
-                self.update_database_with_json(data)
-            else:
+            ok = data is None or (data is not False and self.update_database_with_json(data))
+            if data is None:
                 logging.info("Update Data: local data already current; nothing to update")
 
             # Crowdsourced non-mover buildings are independent of the locations
             # cooldown, so always pull them; then refresh the map in one pass.
             self.fetch_and_merge_community_buildings(timeout=5)
+            self._update_data_reload_attempted = True
             self._reload_owed_map()  # stays owed (and is retried) unless current
             self.expire_moved_locations_now()  # re-arm for the new move time
-            return True
+            if not ok:
+                QMessageBox.warning(self, "Location update incomplete",
+                                    "Kept newer saved locations. Retry Update Data after a newer scrape.")
+            return ok
 
         except requests.exceptions.RequestException as e:
             logging.error(f"Update error: {e}")
@@ -8800,12 +8825,14 @@ class RBCCommunityMap(QMainWindow):
             QMessageBox.critical(self, "Error", str(e))
             return False
 
-    def update_database_with_json(self, data):
+    def update_database_with_json(self, data) -> bool:
         """
         Updates the local shops and guilds tables based on the JSON structure from the bot,
-        while preserving Peacekeeper's Missions.
+        while preserving Peacekeeper's Missions. Returns False if a revision guard
+        refused any section; independent accepted changes are still committed.
         """
         try:
+            revision_refused = False
             mover_sections = {}
             for table in MOVER_TABLES:
                 if table not in data:
@@ -8843,19 +8870,10 @@ class RBCCommunityMap(QMainWindow):
                 # A delayed response carries an older Date than the one that
                 # accepted the stored revisions. Judged against that older
                 # time they could look future-dated and stop fencing, so use
-                # the latest server time seen; only a newer server time may
-                # call a stored revision future-dated. A Date far behind the
-                # latest seen is not a delay but the server correcting a clock
-                # that ran ahead: that time is used and replaces the latest
-                # seen, so corrected snapshots can recover.
+                # the latest server time seen to check stored revisions. A
+                # Date gap alone cannot distinguish a delay from a clock reset.
                 seen_now = _snapshot_server_now(stored_revisions, "locations_server_now_seen")
-                if (response_now is not None and seen_now is not None
-                        and response_now < seen_now - SERVER_CLOCK_CORRECTION):
-                    seen_now = None
-                reference_now = (max(response_now, seen_now) if response_now and seen_now
-                                 else response_now)
-                # The higher reference protects stored revisions from delayed responses.
-                # An incoming revision must still be plausible for its own response.
+                reference_now = max((now for now in (response_now, seen_now) if now is not None), default=None)
                 snapshot_time = _parse_server_timestamp(data.get("last_updated"), response_now)
                 if response_now is not None and (seen_now is None or response_now > seen_now):
                     cursor.execute(
@@ -8866,21 +8884,36 @@ class RBCCommunityMap(QMainWindow):
                         """,
                         (response_now.strftime(SERVER_NOW_FORMAT),),
                     )
-                # A per-table revision was checked when it was written. With
-                # the server's time it is re-checked, so a revision that is
-                # really in the future (a bad bot clock) stops fencing once the
-                # server says so. Against only this PC's clock it is not: a
-                # clock that later jumps back must not drop the fence. (The
-                # shared watermark may come from an older build that stored a
-                # future value, so it is always checked.)
-                trusted_now = reference_now or (datetime.max - SERVER_TIMESTAMP_SKEW)
+                # Revisions this writer validated keep fencing even if a
+                # later response has an older Date. Store a receipt with the
+                # exact value so a legacy writer's replacement still needs
+                # validation. A receipt alone never fences a missing row.
+                unbounded_now = datetime.max - SERVER_TIMESTAMP_SKEW
+                trusted_now = reference_now or unbounded_now
+
+                def stored_fence(key, value, legacy_now):
+                    receipt = cursor.execute(
+                        "SELECT setting_value FROM settings WHERE setting_name = ?",
+                        (key + "_accepted",),
+                    ).fetchone()
+                    now = unbounded_now if receipt == (value,) else legacy_now
+                    return _parse_server_timestamp(value, now)
+
+                def record_revision(key, value, accepted=True):
+                    settings = [(key, value), (key + "_accepted", value if accepted else "")]
+                    cursor.executemany(
+                        "INSERT INTO settings (setting_name, setting_value) VALUES (?, ?) "
+                        "ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value",
+                        settings,
+                    )
+
                 for table in list(mover_sections):
                     applied = [
                         parsed for parsed in (
-                            _parse_server_timestamp(stored_revisions.get("locations_last_updated"), reference_now),
-                            _parse_server_timestamp(
-                                stored_revisions.get(MOVER_REVISION_SETTINGS[table]), now=trusted_now
-                            ),
+                            stored_fence("locations_last_updated",
+                                         stored_revisions.get("locations_last_updated"), reference_now),
+                            stored_fence(MOVER_REVISION_SETTINGS[table],
+                                         stored_revisions.get(MOVER_REVISION_SETTINGS[table]), trusted_now),
                         ) if parsed is not None
                     ]
                     if applied and (snapshot_time is None or snapshot_time < max(applied)):
@@ -8888,6 +8921,7 @@ class RBCCommunityMap(QMainWindow):
                             "Ignoring %s locations from an older or undated snapshot (%r)",
                             table, data.get("last_updated"),
                         )
+                        revision_refused = True
                         del mover_sections[table]
 
                 scrape_timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
@@ -9091,7 +9125,7 @@ class RBCCommunityMap(QMainWindow):
                             malformed_buildings = True
                             continue
                         kind = entry.get("kind")
-                        if not isinstance(kind, str):
+                        if not isinstance(kind, str) or not kind.strip():
                             malformed_buildings = True
                             continue
                         building_meta = BUILDING_CLASS_MAP.get(kind)
@@ -9135,7 +9169,7 @@ class RBCCommunityMap(QMainWindow):
                     # Recheck the stored fence only with a usable server clock.
                     # Without one, a PC clock jump must not invalidate it.
                     last_building_revision = (
-                        _parse_server_timestamp(stored_revision[0], now=trusted_now)
+                        stored_fence("locations_buildings_last_updated", stored_revision[0], trusted_now)
                         if stored_revision else None
                     )
                     # The exact revision already applied is a replay, even when
@@ -9165,14 +9199,10 @@ class RBCCommunityMap(QMainWindow):
                         if replay_markers:
                             marker = (server_last_updated if building_revision is not None
                                       else UNTRUSTED_REVISION_PREFIX + server_last_updated)
-                            cursor.execute(
-                                """
-                                INSERT INTO settings (setting_name, setting_value)
-                                VALUES ('locations_buildings_last_updated', ?)
-                                ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
-                                """,
-                                (marker,),
-                            )
+                            record_revision("locations_buildings_last_updated", marker,
+                                            accepted=building_revision is not None)
+                    elif not replayed:
+                        revision_refused = True
                 elif server_buildings is not None:
                     logging.warning(
                         "Ignoring incomplete building snapshot; preserving local building data"
@@ -9192,24 +9222,11 @@ class RBCCommunityMap(QMainWindow):
                 # unchanged server isn't downloaded on every cooldown.
                 if snapshot_time is not None:
                     for table in mover_sections:
-                        cursor.execute(
-                            """
-                            INSERT INTO settings (setting_name, setting_value) VALUES (?, ?)
-                            ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
-                            """,
-                            (MOVER_REVISION_SETTINGS[table], server_last_updated),
-                        )
-                if (snapshot_time is not None
+                        record_revision(MOVER_REVISION_SETTINGS[table], server_last_updated)
+                if (snapshot_time is not None and not revision_refused
                         and len(mover_sections) == len(MOVER_TABLES)
                         and isinstance(server_buildings, dict) and not malformed_buildings):
-                    cursor.execute(
-                        """
-                        INSERT INTO settings (setting_name, setting_value)
-                        VALUES ('locations_last_updated', ?)
-                        ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
-                        """,
-                        (server_last_updated,),
-                    )
+                    record_revision("locations_last_updated", server_last_updated)
 
                 # The in-memory map is behind the database from the moment this
                 # commits until a reload succeeds. Mark the reload owed before
@@ -9220,17 +9237,18 @@ class RBCCommunityMap(QMainWindow):
                 # the old rows, can't settle the debt (AUD-057). The lock is held
                 # across the commit, so no reload can settle the debt between
                 # the bumps while the old rows are still the committed ones.
-                # MAP_DATA_LOCK is a leaf lock: nothing that takes it touches
-                # SQLite while holding it, so taking it inside this write
-                # transaction can't deadlock; a UI reload at most waits for the
-                # commit.
+                # Acquire SQLite before MAP_DATA_LOCK, as destination saves do.
+                # No code waits for a SQLite transaction while holding this
+                # lock, so a UI reload at most waits for the commit.
                 with MAP_DATA_LOCK:
                     self._move_expiry_refresh_owed = True
                     self._map_data_generation = getattr(self, "_map_data_generation", 0) + 1
                     conn.commit()
                     self._map_data_generation += 1
                     self._move_expiry_refresh_owed = True
-                logging.info(f"Database updated with {len(data.get('guilds', {}))} guilds and {len(data.get('shops', {}))} shops.")
+                if revision_refused:
+                    logging.warning("Location revision %r was refused for one or more sections", server_last_updated)
+                return not revision_refused
 
         except Exception as e:
             logging.error(f"Error updating database: {e}")
@@ -10845,9 +10863,12 @@ class SetDestinationDialog(QDialog):
 
         logging.debug("SetDestinationDialog initialized")
 
+        self._picker_reload_pending = False
+        self._picker_map_generation = None
         self._build_ui()
         self._setup_timers()
-        self._populate_all_dropdowns()
+        if self._populate_all_dropdowns() is False:
+            self._picker_reload_pending = True
 
         if self.color_mappings:
             apply_theme_to_widget(self, self.color_mappings)
@@ -10963,6 +10984,7 @@ class SetDestinationDialog(QDialog):
 
         self.countdown_timer = QTimer(self)
         self.countdown_timer.timeout.connect(self.update_countdown_labels)
+        self.countdown_timer.timeout.connect(self._refresh_pending_destination_choices)
         self.countdown_timer.start(1000)
 
         self.load_next_move_times()
@@ -10988,15 +11010,62 @@ class SetDestinationDialog(QDialog):
     # Dropdown Population
     # =====================================================
 
-    def _populate_all_dropdowns(self) -> None:
-        self.populate_recent_destinations()
+    def _refresh_pending_destination_choices(self) -> None:
+        """Catch up after the parent's retry has published current mappings."""
+        if not self.parent:
+            return
+        with MAP_DATA_LOCK:
+            generation = getattr(self.parent, "_map_data_generation", 0)
+            owed = getattr(self.parent, "_move_expiry_refresh_owed", False)
+            if owed or generation != getattr(self, "_picker_map_generation", None):
+                self._picker_reload_pending = True
+            if not getattr(self, "_picker_reload_pending", False) or owed:
+                return
+        dropdowns = (
+            self.recent_destinations_dropdown, self.tavern_dropdown, self.bank_dropdown,
+            self.transit_dropdown, self.shop_dropdown, self.guild_dropdown, self.poi_dropdown,
+            self.user_building_dropdown, self.columns_dropdown, self.rows_dropdown,
+            self.directional_dropdown,
+        )
+        selections = [(box, box.currentText(), box.currentData()) for box in dropdowns]
+        try:
+            complete = self._populate_all_dropdowns()
+            for box, label, data in selections:
+                # Qt can compare Python tuple userData by object identity.
+                # Match the coordinates by value after rebuilding the list.
+                index = (next((i for i in range(box.count()) if box.itemData(i) == data), -1)
+                         if data is not None else box.findText(label))
+                if index >= 0:
+                    box.setCurrentIndex(index)
+                elif box is self.recent_destinations_dropdown and isinstance(data, tuple) and len(data) == 2:
+                    # Keep an explicitly supplied or selected coordinate even
+                    # if it is not in the freshly read history.
+                    box.addItem(label, data)
+                    box.setCurrentIndex(box.count() - 1)
+                else:
+                    box.setEditText(label)
+        except Exception:
+            logging.exception("Could not refresh destination choices after map reload")
+            return
+        with MAP_DATA_LOCK:
+            self._picker_reload_pending = (
+                complete is False or getattr(self.parent, "_move_expiry_refresh_owed", False)
+                or getattr(self.parent, "_map_data_generation", 0) != generation
+            )
+            if not self._picker_reload_pending:
+                self._picker_map_generation = generation
+
+    def _populate_all_dropdowns(self) -> bool:
+        with MAP_DATA_LOCK:
+            generation = getattr(self.parent, "_map_data_generation", 0)
+        recent_loaded = self.populate_recent_destinations()
 
         if not self.parent:
             # still populate direction so dialog UI is usable in fallback
             self.populate_dropdown(self.directional_dropdown, ["On", "East", "South", "Southeast"], placeholder=self.DEST_PLACEHOLDER)
             self.populate_dropdown(self.columns_dropdown, [], placeholder=self.DEST_PLACEHOLDER)
             self.populate_dropdown(self.rows_dropdown, [], placeholder=self.DEST_PLACEHOLDER)
-            return
+            return recent_loaded is not False
 
         p = self.parent
 
@@ -11027,6 +11096,12 @@ class SetDestinationDialog(QDialog):
 
         # Direction
         self.populate_dropdown(self.directional_dropdown, ["On", "East", "South", "Southeast"], placeholder=self.DEST_PLACEHOLDER)
+        with MAP_DATA_LOCK:
+            current = (not getattr(p, "_move_expiry_refresh_owed", False)
+                       and getattr(p, "_map_data_generation", 0) == generation)
+            if current:
+                self._picker_map_generation = generation
+        return current and recent_loaded is not False
 
     def _get_bank_display_items(self, p) -> list[str]:
         """
@@ -11082,23 +11157,27 @@ class SetDestinationDialog(QDialog):
         # ABC streets keep map order, numbered streets keep ID order.
         dropdown.addItems(sorted(values, key=str.casefold) if sort_items else values)
 
-    def populate_recent_destinations(self) -> None:
+    def populate_recent_destinations(self) -> bool:
         """
         Populate recent destinations for the currently selected character.
         Attaches (col,row) as userData so currentData() works.
         """
-        self.recent_destinations_dropdown.clear()
-        self.recent_destinations_dropdown.addItem(self.RECENT_PLACEHOLDER)
-
         if not self.parent or not getattr(self.parent, "selected_character", None):
-            return
+            self.recent_destinations_dropdown.clear()
+            self.recent_destinations_dropdown.addItem(self.RECENT_PLACEHOLDER)
+            return True
 
         character_id = self.parent.selected_character.get("id")
         if not character_id:
-            return
+            self.recent_destinations_dropdown.clear()
+            self.recent_destinations_dropdown.addItem(self.RECENT_PLACEHOLDER)
+            return True
 
         try:
-            with sqlite3.connect(DB_PATH) as conn:
+            destinations = []
+            # This runs on a UI timer while a read is owed. A locked database
+            # should leave the picker responsive and be retried on the next tick.
+            with sqlite3.connect(DB_PATH, timeout=0.1) as conn:
                 cursor = conn.cursor()
                 cursor.execute(
                     """
@@ -11126,11 +11205,19 @@ class SetDestinationDialog(QDialog):
                     if building:
                         display += f" - {building}"
 
-                    # ✅ Attach coords as userData
-                    self.recent_destinations_dropdown.addItem(display, (col, row))
+                    destinations.append((display, (col, row)))
 
         except sqlite3.Error as e:
             logging.error(f"Failed to load recent destinations: {e}")
+            if self.recent_destinations_dropdown.count() == 0:
+                self.recent_destinations_dropdown.addItem(self.RECENT_PLACEHOLDER)
+            return False
+
+        self.recent_destinations_dropdown.clear()
+        self.recent_destinations_dropdown.addItem(self.RECENT_PLACEHOLDER)
+        for display, coords in destinations:
+            self.recent_destinations_dropdown.addItem(display, coords)
+        return True
 
     def _get_building_name(self, cursor: sqlite3.Cursor, col: str, row: str) -> str | None:
         col = canonical_street_label(col)
@@ -11153,8 +11240,10 @@ class SetDestinationDialog(QDialog):
                         and canonical_street_label(stored_row) == row
                     ):
                         return name
-            except sqlite3.Error:
-                continue
+            except sqlite3.OperationalError as e:
+                if str(e).startswith("no such table:"):
+                    continue
+                raise
         return None
 
     # =====================================================
@@ -11187,7 +11276,15 @@ class SetDestinationDialog(QDialog):
             self.show_error_dialog("No Character", "Please select a character first.")
             return
 
-        coords = self.get_selected_destination()
+        self._refresh_pending_destination_choices()
+        with MAP_DATA_LOCK:
+            generation = getattr(self.parent, "_map_data_generation", 0)
+            stale = (getattr(self.parent, "_move_expiry_refresh_owed", False)
+                     or generation != getattr(self, "_picker_map_generation", None))
+            coords = None if stale else self.get_selected_destination()
+        if stale:
+            self.show_error_dialog("Location Data Updating", "Location data is still updating. Please try again.")
+            return
         if not coords:
             self.show_error_dialog("No Destination", "Please select a valid destination.")
             return
@@ -11195,7 +11292,10 @@ class SetDestinationDialog(QDialog):
         character_id = self.parent.selected_character["id"]
 
         try:
-            self.parent.set_map_destination(character_id, coords)
+            if self.parent.set_map_destination(character_id, coords, expected_map_generation=generation) is False:
+                self._picker_reload_pending = True
+                self.show_error_dialog("Location Data Updating", "Location data is still updating. Please try again.")
+                return
             self.accept()
 
         except sqlite3.Error as e:
@@ -11306,6 +11406,13 @@ class SetDestinationDialog(QDialog):
         try:
             # Step 1: Trigger update
             if not self.parent.update_data():
+                # A refused snapshot may still have merged independent
+                # buildings or accepted some mover sections.
+                if getattr(self.parent, "_update_data_reload_attempted", False):
+                    complete = self._populate_all_dropdowns()
+                    self._picker_reload_pending = complete is False or bool(
+                        getattr(self.parent, "_move_expiry_refresh_owed", False)
+                    )
                 status_label.setText("❌ Update failed.")
                 QApplication.processEvents()
                 QTimer.singleShot(2000, status_dialog.accept)
@@ -11347,7 +11454,10 @@ class SetDestinationDialog(QDialog):
             # Step 3: Populate UI dropdowns
             status_label.setText("Step 3: Populating dropdowns...")
             QApplication.processEvents()
-            self._populate_all_dropdowns()
+            complete = self._populate_all_dropdowns()
+            self._picker_reload_pending = complete is False or bool(
+                getattr(self.parent, "_move_expiry_refresh_owed", False)
+            )
 
             self.parent.update_minimap()
 

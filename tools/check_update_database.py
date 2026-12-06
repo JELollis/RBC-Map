@@ -359,7 +359,7 @@ class FakeMap:
         namespace["DB_PATH"] = self.db_path
         if self.clock is not None:
             namespace["datetime"] = frozen_datetime(self.clock)
-        method(self, data)
+        return method(self, data)
 
     def _upsert_building(self, cursor, kind, name, column, row):
         table = {
@@ -515,6 +515,281 @@ def manual_update_reports_database_failure(root: Path) -> None:
     assert FakeMessageBox.critical_calls, "manual failure should show an error"
 
 
+def refresh_reports_refused_revisions(_root: Path) -> None:
+    from unittest.mock import Mock
+
+    manual, manual_ns = load_function("update_data")
+    startup, startup_ns = load_startup_run()
+    manual_ns["QMessageBox"] = Mock()
+    worker = Mock(REQUEST_TIMEOUT=10)
+    startup_ns["QThread"] = Mock()
+    startup_ns["QThread"].currentThread.return_value.isInterruptionRequested.return_value = False
+    for payload, expected in (({}, False), (False, False), (None, True)):
+        app = worker.app = Mock()
+        app.update_database_with_json.return_value = False
+        manual_ns["fetch_location_update"] = startup_ns["fetch_location_update"] = lambda **kwargs: payload
+        assert manual(app) is expected
+        startup(worker)
+        ok, message = worker.finished.emit.call_args.args
+        assert ok is expected
+        if not expected:
+            assert "kept newer" in message
+            manual_ns["QMessageBox"].warning.assert_called_once()
+        manual_ns["QMessageBox"].reset_mock()
+        assert app.update_database_with_json.call_count == (2 if isinstance(payload, dict) else 0)
+        assert app.fetch_and_merge_community_buildings.call_count == 2
+
+
+
+def refused_refresh_populates_destination_choices(_root: Path) -> None:
+    """A refused feed can still merge independent buildings and mover rows."""
+    from unittest.mock import Mock
+
+    update_data, update_ns = load_function("update_data")
+    update_ns["fetch_location_update"] = lambda **kwargs: {"shops": {}, "guilds": {}}
+    update_ns["QMessageBox"] = Mock()
+
+    class Combo:
+        def __init__(self):
+            self.items = []
+            self.text = ""
+
+        def clear(self):
+            self.items.clear()
+            self.text = ""
+
+        def addItem(self, item):
+            self.items.append(item)
+            if len(self.items) == 1:
+                self.text = item
+
+        def addItems(self, items):
+            self.items.extend(items)
+
+        def currentText(self):
+            return self.text
+
+        def currentData(self):
+            return None
+
+        def count(self):
+            return len(self.items)
+
+        def itemData(self, index):
+            return None
+
+        def findText(self, text):
+            return self.items.index(text) if text in self.items else -1
+
+        def setCurrentIndex(self, index):
+            self.text = self.items[index]
+
+        def setEditText(self, text):
+            self.text = text
+
+    parent = SimpleNamespace(
+        get_locations_last_updated=lambda: None,
+        update_database_with_json=Mock(return_value=False),
+        fetch_and_merge_community_buildings=Mock(return_value=1),
+        expire_moved_locations_now=Mock(),
+        taverns_coordinates={}, transits_coordinates={}, shops_coordinates={},
+        guilds_coordinates={}, places_of_interest_coordinates={}, user_buildings_coordinates={},
+        columns={}, rows={}, update_minimap=Mock(),
+    )
+
+    def reload_map():
+        parent.transits_coordinates["New Station"] = (2, 3)
+        parent.shops_coordinates["Accepted Shop"] = (4, 5)
+        return True
+
+    parent._reload_owed_map = Mock(side_effect=reload_map)
+    parent.update_data = lambda: update_data(parent)
+
+    tree = ast.parse(MAIN.read_text(encoding="utf-8"))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "SetDestinationDialog")
+    wanted = {"update_combo_boxes", "_populate_all_dropdowns", "populate_dropdown", "_setup_timers",
+              "_refresh_pending_destination_choices", "set_destination"}
+    nodes = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in wanted]
+    assert {n.name for n in nodes} == wanted
+    status = Mock()
+    status_dialog = Mock()
+    ns = {
+        "logging": logging, "QComboBox": object, "MAP_DATA_LOCK": threading.Lock(),
+        "QDialog": lambda _parent: status_dialog,
+        "QVBoxLayout": Mock(), "QLabel": lambda _text: status,
+        "QApplication": Mock(), "QTimer": Mock(),
+        "Qt": SimpleNamespace(Window=1, WindowTitleHint=2, WindowCloseButtonHint=4),
+        "visible_street_names": lambda names: list(names),
+    }
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MAIN), "exec"), ns)
+    picker = SimpleNamespace(
+        parent=parent, DEST_PLACEHOLDER="Select a destination",
+        populate_recent_destinations=Mock(), _get_bank_display_items=lambda _p: [],
+        show_error_dialog=Mock(),
+    )
+    for name in ("recent_destinations", "tavern", "transit", "shop", "guild", "poi", "user_building",
+                 "bank", "columns", "rows", "directional"):
+        setattr(picker, f"{name}_dropdown", Combo())
+    picker.populate_dropdown = ns["populate_dropdown"].__get__(picker)
+    picker._populate_all_dropdowns = ns["_populate_all_dropdowns"].__get__(picker)
+    picker._refresh_pending_destination_choices = ns["_refresh_pending_destination_choices"].__get__(picker)
+    picker.update_countdown_labels = Mock()
+    picker.update_last_updated_label = Mock()
+    picker.load_next_move_times = Mock()
+    last_updated_timer, countdown_timer = Mock(), Mock()
+    ns["QTimer"].side_effect = [last_updated_timer, countdown_timer]
+    ns["_setup_timers"](picker)
+    callbacks = [call.args[0] for call in countdown_timer.timeout.connect.call_args_list]
+    assert picker._refresh_pending_destination_choices in callbacks
+    ns["update_combo_boxes"](picker)
+
+    assert picker.transit_dropdown.items == ["Select a destination", "New Station"]
+    assert picker.shop_dropdown.items == ["Select a destination", "Accepted Shop"]
+    update_ns["QMessageBox"].warning.assert_called_once()
+    status.setText.assert_called_with("❌ Update failed.")
+    parent.fetch_and_merge_community_buildings.assert_called_once()
+    parent._reload_owed_map.assert_called_once()
+    parent.update_minimap.assert_not_called()
+    picker.show_error_dialog.assert_not_called()
+
+    # Reload may update mappings but report a redraw failure. Publish the
+    # loaded choices even though the map reload remains owed.
+    def reload_without_redraw():
+        parent.transits_coordinates["Second Station"] = (6, 7)
+        parent._move_expiry_refresh_owed = True
+        return False
+    parent._reload_owed_map.side_effect = reload_without_redraw
+    ns["update_combo_boxes"](picker)
+    assert picker.transit_dropdown.items == ["Select a destination", "New Station", "Second Station"]
+    assert update_ns["QMessageBox"].warning.call_count == 2
+    assert parent._reload_owed_map.call_count == 2
+    assert picker._picker_reload_pending is True
+
+    def failed_database_read():
+        parent._move_expiry_refresh_owed = True
+        return False
+    parent._reload_owed_map.side_effect = failed_database_read
+    ns["update_combo_boxes"](picker)
+    assert picker.transit_dropdown.items == ["Select a destination", "New Station", "Second Station"]
+    assert parent._reload_owed_map.call_count == 3
+    assert update_ns["QMessageBox"].warning.call_count == 3
+    # A later failed read can leave mappings stale; while the reload is owed,
+    # polling the dialog must not claim the retry has completed.
+    picker.transit_dropdown.setEditText("Current selection")
+    callbacks[1]()
+    assert picker._picker_reload_pending is True
+    # The existing parent retry eventually publishes fresh maps.
+    parent.transits_coordinates["Recovered Station"] = (8, 9)
+    parent.shops_coordinates["Recovered Shop"] = (10, 11)
+    parent._move_expiry_refresh_owed = False
+    callbacks[1]()
+    assert picker.transit_dropdown.items == [
+        "Select a destination", "New Station", "Recovered Station", "Second Station",
+    ]
+    assert picker.shop_dropdown.items == ["Select a destination", "Accepted Shop", "Recovered Shop"]
+    assert picker.transit_dropdown.currentText() == "Current selection"
+    assert picker._picker_reload_pending is False
+
+    # A network failure before any reload leaves the current selection alone.
+    def network_failure(**_kwargs):
+        raise FakeRequests.RequestException("offline")
+    update_ns["fetch_location_update"] = network_failure
+    ns["update_combo_boxes"](picker)
+    assert picker.transit_dropdown.currentText() == "Current selection"
+    status.setText.assert_called_with("❌ Update failed.")
+    update_ns["QMessageBox"].critical.assert_called_once()
+    assert parent._reload_owed_map.call_count == 3
+
+    # A successful merge can still leave the parent's map reload owed. The
+    # narrower picker read succeeds, but the other mappings remain stale.
+    db = _root / "picker-success.db"
+    with sqlite3.connect(db) as conn:
+        conn.executescript("""
+            CREATE TABLE columns (ID INTEGER, Name TEXT, Coordinate INTEGER);
+            CREATE TABLE rows (ID INTEGER, Name TEXT, Coordinate INTEGER);
+            CREATE TABLE shops (Name TEXT, Column TEXT, Row TEXT);
+            CREATE TABLE guilds (Name TEXT, Column TEXT, Row TEXT);
+        """)
+    ns.update(sqlite3=sqlite3, DB_PATH=db)
+    parent.update_data = lambda: True
+    parent._move_expiry_refresh_owed = True
+    picker._picker_reload_pending = False
+    ns["update_combo_boxes"](picker)
+    status.setText.assert_called_with("✅ Update complete.")
+    assert picker._picker_reload_pending is True
+    picker.transit_dropdown.setEditText("Current selection")
+    callbacks[1]()
+    assert picker._picker_reload_pending is True
+    parent.transits_coordinates["Later Station"] = (12, 13)
+    parent._move_expiry_refresh_owed = False
+    callbacks[1]()
+    assert "Later Station" in picker.transit_dropdown.items
+    assert picker.transit_dropdown.currentText() == "Current selection"
+    assert picker._picker_reload_pending is False
+    # A failed recent read still keeps the picker pending even without a
+    # parent reload debt; a later successful refresh settles it.
+    picker.populate_recent_destinations.return_value = False
+    ns["update_combo_boxes"](picker)
+    assert picker._picker_reload_pending is True
+    picker.populate_recent_destinations.return_value = True
+    ns["update_combo_boxes"](picker)
+    assert picker._picker_reload_pending is False
+
+    # A worker commit after population but before retry completion must not
+    # mark the stale picker current or allow a stale destination to be saved.
+    populate = picker._populate_all_dropdowns
+    def overlapping_commit():
+        complete = populate()
+        parent._map_data_generation = 2
+        parent._move_expiry_refresh_owed = True
+        return complete
+    picker._populate_all_dropdowns = overlapping_commit
+    picker._picker_reload_pending = True
+    callbacks[1]()
+    assert picker._picker_reload_pending is True
+    parent.selected_character = {"id": 1}
+    parent.set_map_destination = Mock()
+    picker.get_selected_destination = lambda: parent.transits_coordinates["Later Station"]
+    picker.accept = Mock()
+    ns["set_destination"](picker)
+    parent.set_map_destination.assert_not_called()
+    picker.show_error_dialog.assert_called_with(
+        "Location Data Updating", "Location data is still updating. Please try again."
+    )
+    picker._populate_all_dropdowns = populate
+    parent.transits_coordinates["Later Station"] = (20, 21)
+    parent._move_expiry_refresh_owed = False
+    ns["set_destination"](picker)
+    parent.set_map_destination.assert_called_once_with(1, (20, 21), expected_map_generation=2)
+    assert picker._picker_reload_pending is False
+    assert picker._picker_map_generation == 2
+
+    # A commit after completion is detected even when the pending flag was
+    # clear and the parent has already completed its reload.
+    parent._map_data_generation = 4
+    parent.transits_coordinates["Newest Station"] = (22, 23)
+    callbacks[1]()
+    assert "Newest Station" in picker.transit_dropdown.items
+    assert picker._picker_map_generation == 4
+
+    # Even if the parent clears its debt during the rebuild, a changed
+    # generation requires another pass through the picker.
+    def overlapping_completed_reload():
+        complete = populate()
+        parent._map_data_generation = 6
+        parent.transits_coordinates["Last Station"] = (24, 25)
+        return complete
+    picker._populate_all_dropdowns = overlapping_completed_reload
+    picker._picker_reload_pending = True
+    callbacks[1]()
+    assert picker._picker_reload_pending is True
+    picker._populate_all_dropdowns = populate
+    callbacks[1]()
+    assert picker._picker_reload_pending is False
+    assert "Last Station" in picker.transit_dropdown.items
+    assert picker._picker_map_generation == 6
+
+
 def dialog_stops_before_success_path() -> None:
     source = MAIN.read_text(encoding="utf-8")
     guard = "if not self.parent.update_data():"
@@ -522,6 +797,278 @@ def dialog_stops_before_success_path() -> None:
     guard_start = source.index(guard)
     step_two = source.index("# Step 2: Reload from DB", guard_start)
     assert "return" in source[guard_start:step_two]
+
+
+def recent_destinations_retry_after_read_failure(root: Path) -> None:
+    """Keep recent items and retry when the picker cannot read them."""
+    from unittest.mock import Mock
+    db = root / "recent.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE recent_destinations (character_id INTEGER, col INTEGER, row INTEGER, timestamp TEXT)")
+        conn.executemany("INSERT INTO recent_destinations VALUES (1, ?, ?, ?)", [
+            (2, 2, "2026-01-01"), (4, 4, "2026-01-02"),
+        ])
+
+    class Combo:
+        def __init__(self):
+            self.items = []
+            self.index = -1
+            self.text = ""
+
+        def clear(self):
+            self.items.clear()
+            self.index = -1
+            self.text = ""
+
+        def addItem(self, text, data=None):
+            self.items.append((text, data))
+            if self.index == -1:
+                self.setCurrentIndex(0)
+
+        def addItems(self, items):
+            for item in items:
+                self.addItem(item)
+
+        def count(self):
+            return len(self.items)
+
+        def currentText(self):
+            return self.text
+
+        def currentData(self):
+            return self.items[self.index][1] if self.index >= 0 else None
+
+        def itemData(self, index):
+            return self.items[index][1]
+
+        def findData(self, data):
+            return next((i for i, item in enumerate(self.items) if item[1] == data), -1)
+
+        def findText(self, text):
+            return next((i for i, item in enumerate(self.items) if item[0] == text), -1)
+
+        def setCurrentIndex(self, index):
+            self.index = index
+            self.text = self.items[index][0]
+
+        def setEditText(self, text):
+            self.index = -1
+            self.text = text
+
+    tree = ast.parse(MAIN.read_text(encoding="utf-8"))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "SetDestinationDialog")
+    wanted = {"_refresh_pending_destination_choices", "_populate_all_dropdowns", "populate_dropdown",
+              "populate_recent_destinations", "_get_building_name", "get_selected_destination",
+              "set_destination", "set_external_destination"}
+    nodes = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in wanted]
+    assert {n.name for n in nodes} == wanted
+    locked = [True]
+
+    def connect(path, **kwargs):
+        if locked[0]:
+            raise sqlite3.OperationalError("database is locked")
+        return sqlite3.connect(path, **kwargs)
+
+    ns = {
+        "logging": logging, "DB_PATH": db, "QComboBox": object, "MAP_DATA_LOCK": threading.Lock(),
+        "sqlite3": SimpleNamespace(connect=connect, Error=sqlite3.Error,
+                                   OperationalError=sqlite3.OperationalError, Cursor=sqlite3.Cursor),
+        "canonical_street_names_by_coordinate": lambda mapping: {value: name for name, value in mapping.items()},
+        "canonical_street_label": lambda value: value, "street_aliases": lambda value: [value],
+        "visible_street_names": lambda names: list(names),
+    }
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MAIN), "exec"), ns)
+    parent = SimpleNamespace(
+        selected_character={"id": 1}, _move_expiry_refresh_owed=False,
+        columns={"Old": 2, "New": 4}, rows={"Old": 2, "New": 4},
+        taverns_coordinates={}, transits_coordinates={"Station": (2, 2)},
+        shops_coordinates={}, guilds_coordinates={}, places_of_interest_coordinates={}, user_buildings_coordinates={},
+    )
+    picker = SimpleNamespace(parent=parent, _picker_reload_pending=True,
+                             RECENT_PLACEHOLDER="Recent", DEST_PLACEHOLDER="Choose",
+                             _get_bank_display_items=lambda _p: [], show_error_dialog=Mock(), accept=Mock())
+    parent.set_map_destination = Mock(return_value=True)
+    for name in ("recent_destinations", "tavern", "transit", "shop", "guild", "poi", "user_building",
+                 "bank", "columns", "rows", "directional"):
+        setattr(picker, f"{name}_dropdown", Combo())
+    for name in wanted:
+        setattr(picker, name, ns[name].__get__(picker))
+    picker.recent_destinations_dropdown.addItem("Recent")
+    picker.recent_destinations_dropdown.addItem("Old & Old", (2, 2))
+    picker.recent_destinations_dropdown.setCurrentIndex(1)
+    picker._refresh_pending_destination_choices()
+    assert picker._picker_reload_pending is True
+    assert picker.recent_destinations_dropdown.items == [("Recent", None), ("Old & Old", (2, 2))]
+    assert picker.recent_destinations_dropdown.currentData() == (2, 2)
+
+    # A history read failure must not block a current named map location.
+    picker.recent_destinations_dropdown.setCurrentIndex(0)
+    picker.transit_dropdown.setCurrentIndex(1)
+    picker.set_destination()
+    parent.set_map_destination.assert_called_once_with(1, (2, 2), expected_map_generation=0)
+    assert picker._picker_reload_pending is True
+    picker.transit_dropdown.setCurrentIndex(0)
+    picker.recent_destinations_dropdown.setCurrentIndex(1)
+    parent.set_map_destination.reset_mock()
+
+    # A failed building-name lookup must also retain the previous list.
+    locked[0] = False
+    original_lookup = picker._get_building_name
+    def fail_lookup(*_args):
+        raise sqlite3.OperationalError("database is locked")
+    picker._get_building_name = fail_lookup
+    picker._refresh_pending_destination_choices()
+    assert picker._picker_reload_pending is True
+    assert picker.recent_destinations_dropdown.currentData() == (2, 2)
+    picker._get_building_name = original_lookup
+
+    picker._refresh_pending_destination_choices()
+    assert picker._picker_reload_pending is False
+    assert picker.recent_destinations_dropdown.items == [
+        ("Recent", None), ("New & New", (4, 4)), ("Old & Old", (2, 2)),
+    ]
+    assert picker.recent_destinations_dropdown.currentData() == (2, 2)
+    assert picker.transit_dropdown.items == [("Choose", None), ("Station", None)]
+
+    # Supplied coordinates survive a generation-triggered rebuild even when
+    # they are absent from recent history.
+    parent._map_data_generation = 2
+    picker.set_external_destination(24, 25, "External")
+    parent.set_map_destination.assert_called_once_with(1, (24, 25), expected_map_generation=2)
+    parent.set_map_destination.reset_mock()
+    picker.accept.reset_mock()
+
+    # A pending map reload blocks the save but preserves the explicit item
+    # for the next attempt once the parent has caught up.
+    parent._move_expiry_refresh_owed = True
+    picker.set_external_destination(26, 27, "Later")
+    parent.set_map_destination.assert_not_called()
+    parent._move_expiry_refresh_owed = False
+    parent._map_data_generation = 4
+    picker.set_destination()
+    parent.set_map_destination.assert_called_once_with(1, (26, 27), expected_map_generation=4)
+
+    # A generation change discovered by the write must leave the dialog open.
+    parent.set_map_destination.reset_mock(return_value=True)
+    parent.set_map_destination.return_value = False
+    picker.accept.reset_mock()
+    picker.set_destination()
+    picker.accept.assert_not_called()
+    assert picker._picker_reload_pending is True
+
+    # Missing optional tables are skipped; actual database failures propagate.
+    class LockedCursor:
+        def execute(self, *_args):
+            raise sqlite3.OperationalError("database is locked")
+    try:
+        picker._get_building_name(LockedCursor(), "Old", "Old")
+    except sqlite3.OperationalError:
+        pass
+    else:
+        raise AssertionError("building lookup swallowed a database failure")
+
+
+def destination_save_respects_map_generation(root: Path) -> None:
+    """A concurrent map commit must not publish a stale destination."""
+    from unittest.mock import Mock
+
+    db = root / "destination-generation.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE destinations (character_id INTEGER PRIMARY KEY, col INTEGER, row INTEGER, timestamp TEXT)")
+        conn.execute("INSERT INTO destinations VALUES (1, 1, 1, '')")
+    tree = ast.parse(MAIN.read_text(encoding="utf-8"))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "RBCCommunityMap")
+    method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "set_map_destination")
+    lock = threading.Lock()
+    writer_begun = threading.Event()
+
+    def connect(path):
+        conn = sqlite3.connect(path)
+        conn.set_trace_callback(lambda sql: writer_begun.set() if sql == "BEGIN IMMEDIATE" else None)
+        return conn
+
+    ns = {"DB_PATH": db, "sqlite3": SimpleNamespace(connect=connect), "MAP_DATA_LOCK": lock, "logging": logging}
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(MAIN), "exec"), ns)
+    window = SimpleNamespace(_map_data_generation=2, _move_expiry_refresh_owed=False,
+                             save_to_recent_destinations=Mock(), update_minimap=Mock())
+    assert ns["set_map_destination"](window, 1, (2, 3), expected_map_generation=0) is False
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT col, row FROM destinations WHERE character_id=1").fetchone() == (1, 1)
+    window.save_to_recent_destinations.assert_not_called()
+    assert ns["set_map_destination"](window, 1, (2, 3), expected_map_generation=2) is True
+    assert window.destination == (2, 3)
+
+    # The background writer holds SQLite before taking MAP_DATA_LOCK. The
+    # destination writer must do the same or these two threads deadlock.
+    writer_begun.clear()
+    db_reserved = threading.Event()
+    outcomes = []
+    def map_writer():
+        with sqlite3.connect(db) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            db_reserved.set()
+            assert writer_begun.wait(3), "destination writer did not attempt its SQLite transaction"
+            with lock:
+                window._map_data_generation = 4
+                window._move_expiry_refresh_owed = True
+                conn.commit()
+    worker = threading.Thread(target=map_writer, daemon=True)
+    worker.start()
+    assert db_reserved.wait(3)
+    saver = threading.Thread(target=lambda: outcomes.append(
+        ns["set_map_destination"](window, 1, (8, 9), expected_map_generation=2)), daemon=True)
+    saver.start()
+    worker.join(3)
+    saver.join(3)
+    assert not worker.is_alive() and not saver.is_alive(), "map and destination writes must not deadlock"
+    assert outcomes == [False]
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT col, row FROM destinations WHERE character_id=1").fetchone() == (2, 3)
+
+
+def recent_destinations_retry_with_qt(_root: Path) -> None:
+    # Qt's QVariant comparisons can differ from Python tuple equality. Run
+    # the same behavioral regression against real editable combo boxes.
+    probe = """
+import ast
+import sys
+import tempfile
+from pathlib import Path
+from PySide6.QtWidgets import QApplication, QComboBox
+
+app = QApplication([])
+class QtCombo(QComboBox):
+    def __init__(self):
+        super().__init__()
+        self.setEditable(True)
+    @property
+    def items(self):
+        return [(self.itemText(i), self.itemData(i)) for i in range(self.count())]
+
+path = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(path.parent))
+tree = ast.parse(path.read_text(encoding="utf-8"))
+end = next(i for i, node in enumerate(tree.body) if isinstance(node, ast.For))
+for node in tree.body[:end]:
+    if isinstance(node, ast.FunctionDef) and node.name == "recent_destinations_retry_after_read_failure":
+        node.body = [
+            ast.copy_location(ast.Assign(targets=[ast.Name(id="Combo", ctx=ast.Store())],
+                                         value=ast.Name(id="QtCombo", ctx=ast.Load())), item)
+            if isinstance(item, ast.ClassDef) and item.name == "Combo" else item
+            for item in node.body
+        ]
+module = ast.fix_missing_locations(ast.Module(body=tree.body[:end], type_ignores=[]))
+ns = {"__file__": str(path), "QtCombo": QtCombo}
+exec(compile(module, str(path), "exec"), ns)
+with tempfile.TemporaryDirectory() as directory:
+    ns["recent_destinations_retry_after_read_failure"](Path(directory))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", probe, str(Path(__file__))],
+        env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+        capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 0, f"Qt recent destination check failed: {result.stderr}"
 
 
 def startup_worker_reports_database_failure(root: Path) -> None:
@@ -600,7 +1147,8 @@ def unusable_buildings_do_not_advance_watermark(root: Path) -> None:
     revision = "2026-01-02 00:00:00 UTC"
     bank = {"kind": "bank", "name": "New Bank", "column": "Western City Limits", "row": "Northern City Limits"}
     transit = {"kind": "transit", "name": "Station", "column": "B", "row": "2nd"}
-    for invalid in ({"column": 1234}, {"column": "1234"}, {"row": "B"}, {"name": ["Station"]}):
+    for invalid in ({"column": 1234}, {"column": "1234"}, {"row": "B"}, {"name": ["Station"]},
+                    {"kind": ""}, {"kind": "  "}):
         app.update({
             "shops": {}, "guilds": {}, "last_updated": revision,
             "buildings": {"bank": bank, "transit": {**transit, **invalid}},
@@ -690,6 +1238,7 @@ def partial_mover_snapshot_preserves_missing_data(root: Path) -> None:
     partial_settings = {
         "shops_move_deadline": "", "guilds_move_deadline": guild_move,
         "locations_shops_revision": new_timestamp,
+        "locations_shops_revision_accepted": new_timestamp,
     }
     assert_saved_state(("NA", "NA"), ("B", "2nd", guild_move), old_timestamp, partial_settings)
 
@@ -707,6 +1256,7 @@ def partial_mover_snapshot_preserves_missing_data(root: Path) -> None:
     complete_settings = {
         "shops_move_deadline": "", "guilds_move_deadline": "",
         "locations_shops_revision": new_timestamp, "locations_guilds_revision": new_timestamp,
+        "locations_shops_revision_accepted": new_timestamp, "locations_guilds_revision_accepted": new_timestamp,
     }
     assert_saved_state(("NA", "NA"), ("NA", "NA", None), old_timestamp, complete_settings)
     FakeMap(db).update({"shops": {}, "guilds": {}, "buildings": {"bad": []}, "last_updated": new_timestamp})
@@ -715,7 +1265,9 @@ def partial_mover_snapshot_preserves_missing_data(root: Path) -> None:
     # A well-formed buildings section, even an empty one, is what the server
     # holds at this timestamp, so the watermark advances.
     FakeMap(db).update({"shops": {}, "guilds": {}, "buildings": {}, "last_updated": new_timestamp})
-    assert_saved_state(("NA", "NA"), ("NA", "NA", None), new_timestamp, complete_settings)
+    assert_saved_state(("NA", "NA"), ("NA", "NA", None), new_timestamp, {
+        **complete_settings, "locations_last_updated_accepted": new_timestamp,
+    })
 
 
 def older_mover_snapshot_is_ignored(root: Path) -> None:
@@ -857,7 +1409,9 @@ def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
         ]
         assert dict(conn.execute("SELECT * FROM settings")) == {
             "locations_buildings_last_updated": timestamp,
+            "locations_buildings_last_updated_accepted": timestamp,
             "locations_shops_revision": timestamp,
+            "locations_shops_revision_accepted": timestamp,
             "shops_move_deadline": "",
         }
 
@@ -871,9 +1425,13 @@ def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
         )
         assert dict(conn.execute("SELECT * FROM settings")) == {
             "locations_buildings_last_updated": timestamp,
+            "locations_buildings_last_updated_accepted": timestamp,
             "locations_last_updated": timestamp,
+            "locations_last_updated_accepted": timestamp,
             "locations_guilds_revision": timestamp,
+            "locations_guilds_revision_accepted": timestamp,
             "locations_shops_revision": timestamp,
+            "locations_shops_revision_accepted": timestamp,
             "shops_move_deadline": "",
             "guilds_move_deadline": "",
         }
@@ -1301,12 +1859,23 @@ def missing_server_date_preserves_building_revision(root: Path) -> None:
     for revision in ("2026-01-01 12:05:00 UTC", "2026-01-01 12:17:00 UTC", None):
         apply_bank("Delayed Bank", revision)
         assert_building_snapshot(db, ("Fresh Bank", "A", "1st"))
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO banks VALUES ('Local Bank', 'B', '2nd')")
+    for revision in (None, "invalid", "2026-01-01 12:35:00 UTC"):
+        apply_bank("Undated Bank", revision, _server_now="2026-01-01 12:22:00")
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT Name FROM banks ORDER BY Name").fetchall() == [
+                ("Fresh Bank",), ("Local Bank",),
+            ]
+            assert dict(conn.execute("SELECT * FROM settings"))["locations_buildings_last_updated"] == (
+                "2026-01-01 12:20:00 UTC"
+            )
     app.clock = datetime(2026, 1, 1, 12, 22)
     apply_bank("New Bank", "2026-01-01 12:22:00 UTC")
     assert_building_snapshot(db, ("New Bank", "A", "1st"))
 
 
-def undated_buildings_respect_revision_until_clock_correction(root: Path) -> None:
+def undated_buildings_respect_revision_across_clock_correction(root: Path) -> None:
     db = root / "map.db"
     make_database(db)
     app = FakeMap(db)
@@ -1330,10 +1899,12 @@ def undated_buildings_respect_revision_until_clock_correction(root: Path) -> Non
                 "SELECT setting_value FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
             ).fetchone() == (accepted,)
 
-    # The server clock moved back far enough to invalidate the old fence.
-    apply_bank("Corrected Bank", "2026-01-02 10:00:00")
-    assert_building_snapshot(db, ("Corrected Bank", "A", "1st"))
-    apply_bank("New Bank", "2026-01-02 10:05:00", last_updated="2026-01-02 10:04:00 UTC")
+    # An older response Date cannot distinguish a delayed response from a
+    # clock correction, so an accepted revision keeps fencing both responses.
+    apply_bank("Undated Bank", "2026-01-02 10:00:00")
+    apply_bank("Older Bank", "2026-01-02 10:05:00", last_updated="2026-01-02 10:04:00 UTC")
+    assert_building_snapshot(db, ("Dated Bank", "A", "1st"))
+    apply_bank("New Bank", "2026-01-02 12:15:00", last_updated="2026-01-02 12:14:00 UTC")
     assert_building_snapshot(db, ("New Bank", "A", "1st"))
 
 
@@ -1476,6 +2047,38 @@ def incoming_revision_uses_response_clock(root: Path) -> None:
         conn.close()
 
 
+def first_date_cannot_invalidate_applied_revisions(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    app.clock = datetime(2026, 1, 1, 12, 10)
+
+    def refresh(minute, column, bank, **clock):
+        return app.update({
+            "last_updated": f"2026-01-01 12:{minute:02}:00 UTC",
+            "shops": {"shop": {"display": "Clock Shop", "column": column, "row": "2nd"}},
+            "guilds": {},
+            "buildings": {"bank": {"kind": "bank", "name": bank, "column": column, "row": "2nd"}},
+            **clock,
+        })
+
+    assert refresh(10, "A", "Existing Bank") is True
+    assert refresh(0, "B", "Stale Bank", _server_now="2026-01-01 12:00:00") is False
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Clock Shop'").fetchone() == ("A",)
+        assert conn.execute("SELECT Name FROM banks").fetchall() == [("Existing Bank",)]
+        assert dict(conn.execute("SELECT * FROM settings"))["locations_last_updated"] == (
+            "2026-01-01 12:10:00 UTC"
+        )
+    assert refresh(11, "C", "Fresh Bank", _server_now="2026-01-01 12:11:00") is True
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Clock Shop'").fetchone() == ("C",)
+        assert conn.execute("SELECT Name FROM banks").fetchall() == [("Fresh Bank",)]
+        assert dict(conn.execute("SELECT * FROM settings"))["locations_last_updated"] == (
+            "2026-01-01 12:11:00 UTC"
+        )
+
+
 def server_clock_judges_server_timestamps(root: Path) -> None:
     """Server timestamps are checked against the API's HTTP Date, not this PC."""
     ns = load_server_timestamp_helpers({})
@@ -1523,6 +2126,48 @@ def server_clock_judges_server_timestamps(root: Path) -> None:
     responses.append(Response(None, {"last_updated": "x", "_server_now": "2099-01-01 00:00:00"}))
     assert "_server_now" not in ns["_fetch_locations_json"](5), "a feed-supplied server time is dropped"
 
+    # A cached GET has an older Date than the POST. Neither an older valid
+    # revision nor one that is ahead of its own Date means the scrape landed.
+    post_date = "Fri, 04 Dec 2026 12:10:00 GMT"
+    old_date = "Fri, 04 Dec 2026 12:00:00 GMT"
+    advanced = "2026-12-04 12:11:00 UTC"
+    responses.extend([
+        Response(post_date, {"last_updated": "2026-12-04 12:10:00 UTC", "status": "triggered"}),
+        Response(old_date, {"last_updated": "2026-12-04 12:00:00 UTC"}),
+        Response(old_date, {"last_updated": advanced}),
+        Response("Fri, 04 Dec 2026 12:11:00 GMT", {"last_updated": advanced}),
+    ])
+    assert ns["_fetch_location_update_v2"](5, "", 30)["last_updated"] == advanced
+    assert not responses, "poll until a newer, valid GET revision arrives"
+
+    # The PC is an hour slow and the POST has no Date. An older GET dated
+    # after the baseline still must not end polling.
+    real_datetime, real_time = ns["datetime"], ns["time"]
+    ns["datetime"] = frozen_datetime(datetime(2026, 12, 4, 11, 10))
+    try:
+        responses.extend([
+            Response(None, {"last_updated": "2026-12-04 12:10:00 UTC", "status": "triggered"}),
+            Response("Fri, 04 Dec 2026 12:11:00 GMT", {"last_updated": "2026-12-04 12:00:00 UTC"}),
+            Response("Fri, 04 Dec 2026 12:11:00 GMT", {"last_updated": advanced}),
+        ])
+        assert ns["_fetch_location_update_v2"](5, "", 30)["last_updated"] == advanced
+        assert not responses
+
+        # Without a usable GET clock, a newer-looking value can't end
+        # polling early. The timeout still returns the last downloaded data.
+        ticks = iter((0, 1, 2))
+        ns["time"] = SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda _: None)
+        fallback = "2026-12-04 11:02:00 UTC"
+        responses.extend([
+            Response(None, {"last_updated": "2026-12-04 11:00:00 UTC", "status": "triggered"}),
+            Response(None, {"last_updated": "2026-12-04 11:01:00 UTC"}),
+            Response(None, {"last_updated": fallback}),
+        ])
+        assert ns["_fetch_location_update_v2"](5, "", 2)["last_updated"] == fallback
+        assert not responses
+    finally:
+        ns["datetime"], ns["time"] = real_datetime, real_time
+
     # The local clock is read when the request leaves, not after the body is
     # decoded, so response delay can't push the local-sighting cutoff later.
     real_datetime = ns["datetime"]
@@ -1559,7 +2204,7 @@ def server_clock_judges_server_timestamps(root: Path) -> None:
     responses.extend([
         Response(date_header, {"status": "cooldown", "last_updated": older_local}),
     ])
-    assert ns["_fetch_location_update_v2"](5, "", 0, server_value) is None, (
+    assert ns["_fetch_location_update_v2"](5, "", 0, server_value) is False, (
         "an older cooldown value is still recognised as older under server time")
     assert not responses
 
@@ -1665,29 +2310,41 @@ def server_clock_judges_server_timestamps(root: Path) -> None:
     finally:
         conn.close()
 
-    # A server whose clock ran a month ahead and was then corrected is not a
-    # delayed response: corrected snapshots replace the future-dated data.
-    ahead = hour_ahead + timedelta(days=30)
-    FakeMap(delayed).update({
-        "shops": {"s": {"display": "Fresh Shop", "column": "G", "row": "6th"}}, "guilds": {},
-        "buildings": buildings, "last_updated": ahead.strftime("%Y-%m-%d %H:%M:%S UTC"),
-        "_server_now": ahead.strftime("%Y-%m-%d %H:%M:%S"),
-    })
-    fixed = newer_date + timedelta(minutes=10)
-    FakeMap(delayed).update({
-        "shops": {"s": {"display": "Fresh Shop", "column": "H", "row": "7th"}}, "guilds": {},
-        "buildings": buildings, "last_updated": fixed.strftime("%Y-%m-%d %H:%M:%S UTC"),
-        "_server_now": fixed.strftime("%Y-%m-%d %H:%M:%S"),
-    })
-    conn = sqlite3.connect(delayed)
-    try:
-        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Fresh Shop'").fetchone() == ("H",), (
-            "a corrected server clock recovers from future-dated data")
-        assert conn.execute(
-            "SELECT setting_value FROM settings WHERE setting_name = 'locations_server_now_seen'"
-        ).fetchone() == (fixed.strftime("%Y-%m-%d %H:%M:%S"),), "the corrected time replaces the latest seen"
-    finally:
-        conn.close()
+    # A large gap still doesn't prove a reset. Nor can a delayed response
+    # borrow the newer clock to validate a revision ahead of its own Date.
+    long_delayed = newer_date - timedelta(minutes=75)
+    future_for_response = newer_date + timedelta(minutes=2)
+    for date, revision in ((long_delayed, long_delayed), (hour_ahead, future_for_response)):
+        accepted = FakeMap(delayed).update({
+            "shops": {"s": {"display": "Fresh Shop", "column": "H", "row": "7th"}}, "guilds": {},
+            "buildings": {"bank": {**buildings["bank"], "name": "Delayed Bank"}},
+            "last_updated": revision.strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "_server_now": date.strftime("%Y-%m-%d %H:%M:%S"),
+        })
+        assert accepted is False
+        with sqlite3.connect(delayed) as conn:
+            assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Fresh Shop'").fetchone() == ("F",)
+            assert conn.execute("SELECT Name FROM banks").fetchall() == [("Server Bank",)]
+            settings = dict(conn.execute("SELECT * FROM settings"))
+            assert settings["locations_server_now_seen"] == newer_date.strftime("%Y-%m-%d %H:%M:%S")
+            for key in ("locations_last_updated", "locations_shops_revision", "locations_buildings_last_updated"):
+                assert settings[key] == newer_date.strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    # A fresh scrape from the corrected clock is safe once it passes the
+    # pre-reset revisions; no client-side reset is needed.
+    recovered = newer_date + timedelta(seconds=1)
+    assert FakeMap(delayed).update({
+        "shops": {"s": {"display": "Fresh Shop", "column": "R", "row": "2nd"}}, "guilds": {},
+        "buildings": {"bank": {**buildings["bank"], "name": "Recovered Bank"}},
+        "last_updated": recovered.strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "_server_now": recovered.strftime("%Y-%m-%d %H:%M:%S"),
+    }) is True
+    with sqlite3.connect(delayed) as conn:
+        assert conn.execute("SELECT `Column` FROM shops WHERE Name = 'Fresh Shop'").fetchone() == ("R",)
+        assert conn.execute("SELECT Name FROM banks").fetchall() == [("Recovered Bank",)]
+        assert dict(conn.execute("SELECT * FROM settings"))["locations_last_updated"] == (
+            recovered.strftime("%Y-%m-%d %H:%M:%S UTC")
+        )
 
     # Upgrading from a build with only the shared watermark: an older
     # snapshot is still ignored and a newer one applied, under server time.
@@ -1815,7 +2472,7 @@ for case in (
     stale_sighting_is_expired_before_retention,
     corrected_building_revision_recovers_from_future_timestamp,
     missing_server_date_preserves_building_revision,
-    undated_buildings_respect_revision_until_clock_correction,
+    undated_buildings_respect_revision_across_clock_correction,
     replayed_future_snapshot_keeps_local_discoveries,
     untrusted_revision_never_becomes_a_watermark,
     invalid_shared_timestamp_is_not_stored,
@@ -1823,8 +2480,14 @@ for case in (
     incoming_revision_uses_response_clock,
     server_clock_judges_server_timestamps,
     clock_step_does_not_drop_local_sightings,
+    first_date_cannot_invalidate_applied_revisions,
     startup_close_waits_for_worker,
     manual_update_reports_database_failure,
+    refresh_reports_refused_revisions,
+    refused_refresh_populates_destination_choices,
+    recent_destinations_retry_after_read_failure,
+    destination_save_respects_map_generation,
+    recent_destinations_retry_with_qt,
     startup_worker_reports_database_failure,
     missing_buildings_preserves_local_data,
     empty_buildings_preserves_local_data,

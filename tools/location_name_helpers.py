@@ -43,7 +43,7 @@ def load_location_name_helpers(namespace: dict | None = None) -> dict:
     return namespace
 
 
-SERVER_TIMESTAMP_HELPERS = ("SERVER_TIMESTAMP_SKEW", "SERVER_CLOCK_CORRECTION", "UNTRUSTED_REVISION_PREFIX", "_SERVER_TIMESTAMP_SHAPE", "_parse_server_timestamp", "_timestamp_advanced", "MOVER_REVISION_SETTINGS",
+SERVER_TIMESTAMP_HELPERS = ("SERVER_TIMESTAMP_SKEW", "UNTRUSTED_REVISION_PREFIX", "_SERVER_TIMESTAMP_SHAPE", "_parse_server_timestamp", "_timestamp_advanced", "MOVER_REVISION_SETTINGS",
                             "SERVER_NOW_KEY", "SERVER_NOW_FORMAT", "_response_server_now", "_snapshot_server_now",
                             "LOCAL_AT_SERVER_NOW_KEY", "_snapshot_clock_offset")
 
@@ -55,11 +55,13 @@ def load_server_timestamp_helpers(namespace: dict | None = None) -> dict:
     these before storing it, so checks that exec that method need them too.
     """
     from datetime import datetime, timedelta, timezone
+    from typing import Literal
 
     namespace = namespace if namespace is not None else {}
     namespace.setdefault("datetime", datetime)
     namespace.setdefault("timedelta", timedelta)
     namespace.setdefault("timezone", timezone)
+    namespace.setdefault("Literal", Literal)
     namespace.setdefault("re", re)
     import email.utils
 
