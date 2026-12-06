@@ -11406,8 +11406,10 @@ class SetDestinationDialog(QDialog):
             # Step 3: Populate UI dropdowns
             status_label.setText("Step 3: Populating dropdowns...")
             QApplication.processEvents()
-            if self._populate_all_dropdowns() is False:
-                self._picker_reload_pending = True
+            complete = self._populate_all_dropdowns()
+            self._picker_reload_pending = complete is False or bool(
+                getattr(self.parent, "_move_expiry_refresh_owed", False)
+            )
 
             self.parent.update_minimap()
 

@@ -700,6 +700,41 @@ def refused_refresh_populates_destination_choices(_root: Path) -> None:
     update_ns["QMessageBox"].critical.assert_called_once()
     assert parent._reload_owed_map.call_count == 3
 
+    # A successful merge can still leave the parent's map reload owed. The
+    # narrower picker read succeeds, but the other mappings remain stale.
+    db = _root / "picker-success.db"
+    with sqlite3.connect(db) as conn:
+        conn.executescript("""
+            CREATE TABLE columns (ID INTEGER, Name TEXT, Coordinate INTEGER);
+            CREATE TABLE rows (ID INTEGER, Name TEXT, Coordinate INTEGER);
+            CREATE TABLE shops (Name TEXT, Column TEXT, Row TEXT);
+            CREATE TABLE guilds (Name TEXT, Column TEXT, Row TEXT);
+        """)
+    ns.update(sqlite3=sqlite3, DB_PATH=db)
+    parent.update_data = lambda: True
+    parent._move_expiry_refresh_owed = True
+    picker._picker_reload_pending = False
+    ns["update_combo_boxes"](picker)
+    status.setText.assert_called_with("✅ Update complete.")
+    assert picker._picker_reload_pending is True
+    picker.transit_dropdown.setEditText("Current selection")
+    callbacks[1]()
+    assert picker._picker_reload_pending is True
+    parent.transits_coordinates["Later Station"] = (12, 13)
+    parent._move_expiry_refresh_owed = False
+    callbacks[1]()
+    assert "Later Station" in picker.transit_dropdown.items
+    assert picker.transit_dropdown.currentText() == "Current selection"
+    assert picker._picker_reload_pending is False
+    # A failed recent read still keeps the picker pending even without a
+    # parent reload debt; a later successful refresh settles it.
+    picker.populate_recent_destinations.return_value = False
+    ns["update_combo_boxes"](picker)
+    assert picker._picker_reload_pending is True
+    picker.populate_recent_destinations.return_value = True
+    ns["update_combo_boxes"](picker)
+    assert picker._picker_reload_pending is False
+
 
 def dialog_stops_before_success_path() -> None:
     source = MAIN.read_text(encoding="utf-8")
