@@ -16,7 +16,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -98,8 +98,8 @@ def _window(namespace: dict, conn: sqlite3.Connection):
     window._credit_db_lock = threading.Lock()
     window._credit_save_seq = 0
     window._credit_applied_seq = 0
-    window._credit_saved_seq = 0
-    window._credit_committed_seq = 0
+    window._credit_commit = (0, False)
+    window._credit_failed_activation_seq = 0
     window._credit_marker_lock = threading.Lock()
     window._credit_opt_out_held = False
     window._credit_pending_choice = (False, "")
@@ -353,6 +353,12 @@ def check_saves_apply_in_order_and_opt_out_is_durable() -> None:
         warn.reset_mock()
         window._on_report_credit_saved(False, True, window._credit_save_seq)
         assert "stays off" in warn.call_args[0][2] and "restart" not in warn.call_args[0][2]
+        assert "shared without a name" in warn.call_args[0][2]
+        window.location_reporting_enabled = False  # CodeRabbit on #85: sharing is off
+        warn.reset_mock()
+        window._on_report_credit_saved(False, True, window._credit_save_seq)
+        assert "stays off" in warn.call_args[0][2] and "shared" not in warn.call_args[0][2]
+        window.location_reporting_enabled = True
         marker.unlink()  # CodeRabbit: the opt-out was never recorded anywhere
         warn.reset_mock()
         window._on_report_credit_saved(False, True, window._credit_save_seq)
@@ -548,7 +554,6 @@ def check_worker_exception_settles_save() -> None:
     _send_all(ns)
     window._set_report_credit_choice = real_set
     assert window.report_credit_choice == (True, "Main Two")
-    assert window._credit_saved_seq == window._credit_save_seq, "counted as saved"
     QApplication.processEvents()
     ns["QMessageBox"].warning.assert_not_called()
 
@@ -562,7 +567,6 @@ def check_worker_exception_settles_save() -> None:
     _send_all(ns)
     ns["sqlite3"] = good_sqlite
     assert window._credit_opt_out_held, "the opt-out still holds"
-    assert window._credit_saved_seq != window._credit_save_seq
     QApplication.processEvents()
     ns["QMessageBox"].warning.assert_called_once()
 
@@ -877,47 +881,94 @@ def check_failed_credit_rename_holds_credit_off() -> None:
 
 
 def check_failed_rename_hold_waits_for_report_in_flight() -> None:
-    """A failed rename waits for in-flight reports before it settles.
+    """A failed rename settles only after a report already in flight finishes.
 
-    Marker writes do not hold the send lock, so uncredited reports can continue.
+    Marker writes do not hold the send lock, so they don't wait for the POST.
     """
     conn = _db()
     ns = _namespace(conn)
     window = _window(ns, conn)
     assert window.save_report_credit(True, "Main A")
-    real_lock = window._report_send_lock
-    held_at_release = []
+    post_started, release_post = threading.Event(), threading.Event()
+    real_post = ns["requests"].post
 
-    class _RecordingLock:
-        def acquire(self, *a, **k):
-            return real_lock.acquire(*a, **k)
+    def paused_post(url, json, timeout):
+        post_started.set()
+        release_post.wait(10)
+        return real_post(url, json, timeout)
 
-        def release(self):
-            held_at_release.append(window._credit_opt_out_held)
-            real_lock.release()
+    emitted = []
+    window.report_credit_saved.connect(lambda *a: emitted.append(a), Qt.ConnectionType.DirectConnection)
+    marker_writes = []
+    window._write_report_credit_off_marker = lambda: marker_writes.append(True) or True
+    good = ns["sqlite3"]
+    workers = []
+    try:
+        ns["requests"].post = paused_post
+        window._flush_reports([{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}])
+        workers.append(threading.Thread(target=ns["queued"].pop(), daemon=True))
+        workers[-1].start()
+        assert post_started.wait(5), "the report never reached its POST"
+        assert window._report_send_lock.locked()
+        window._start_report_credit_save(True, "Main B")
+        ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
+                                        Error=sqlite3.Error)
+        workers.append(threading.Thread(target=ns["queued"].pop(), daemon=True))
+        workers[-1].start()
+        deadline = time.monotonic() + 5
+        while not marker_writes and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert marker_writes, "the hold's marker write waited for the POST"
+        time.sleep(0.2)  # room for a save that doesn't wait to settle early
+        assert window._report_send_lock.locked()
+        assert window._credit_applied_seq != window._credit_save_seq, "save settled during the POST"
+        assert not emitted, "save reported back during the POST"
+        release_post.set()
+        for worker in workers:
+            worker.join(5)
+        assert not any(worker.is_alive() for worker in workers)
+        assert window._credit_applied_seq == window._credit_save_seq
+        assert emitted and emitted[-1][0] is False, emitted
+        assert window._credit_opt_out_held
+    finally:
+        release_post.set()
+        ns["sqlite3"] = good
+        ns["requests"].post = real_post
 
-        def locked(self):
-            return real_lock.locked()
 
-        def __enter__(self):
-            self.acquire()
-            return self
+def check_batch_built_during_hold_stays_uncredited() -> None:
+    """A batch made while credit is held off is not credited by a later save.
 
-        def __exit__(self, *exc):
-            self.release()
-
-    seen = []
-    window._write_report_credit_off_marker = lambda: seen.append(real_lock.locked()) or True
+    CodeRabbit on #85: the batch must record the credit in effect, not the
+    raw choice, or a successful save of the old name would credit it.
+    """
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    assert window.save_report_credit(True, "Main A")
     window._start_report_credit_save(True, "Main B")
-    window._report_send_lock = _RecordingLock()
     good = ns["sqlite3"]
     ns["sqlite3"] = SimpleNamespace(connect=Mock(side_effect=sqlite3.Error("database is locked")),
                                     Error=sqlite3.Error)
-    _send_all(ns)
+    window._write_report_credit_off_marker = lambda: True
+    ns["queued"].pop()()  # the rename fails: credit is held off
     ns["sqlite3"] = good
-    window._report_send_lock = real_lock
-    assert window._credit_opt_out_held and seen == [False], seen
-    assert True in held_at_release, held_at_release
+    assert window._credit_opt_out_held and window.report_credit_choice == (True, "Main A")
+    report = [{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}]
+    window._flush_reports(report)
+    held_batch = ns["queued"].pop()
+    window._start_report_credit_save(True, "Main A")
+    window._flush_reports(report)
+    pending_batch = ns["queued"].pop()  # batched while that save is pending
+    ns["queued"].pop()()  # the old name saves and lifts the hold
+    assert not window._credit_opt_out_held and window.report_credit_choice == (True, "Main A")
+    held_batch()
+    assert "credit" not in ns["posts"][-1]["reports"][0], "a batch made while held off got credit"
+    pending_batch()
+    assert "credit" not in ns["posts"][-1]["reports"][0], "a batch made during a pending save got credit"
+    window._flush_reports(report)
+    _send_all(ns)
+    assert ns["posts"][-1]["reports"][0]["credit"] == "Main A"
 
 
 def check_failed_rename_does_not_block_send_during_newer_opt_out() -> None:
@@ -997,6 +1048,121 @@ def check_superseded_failed_save_does_not_hold_credit_off() -> None:
         window._flush_reports(report)
         _send_all(ns)
         assert ns["posts"][-1]["reports"][0]["credit"] == "Main A"
+
+
+def check_stuck_marker_fails_enable_save() -> None:
+    """CodeRabbit on #85: a save that enables credit but cannot remove the
+    credit-off marker must not report success — the marker would turn credit
+    off at the next start while this session credited reports."""
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        conn = _db()
+        ns = _namespace(conn)
+        ns["DB_PATH"] = Path(tmp) / "rbc_map_data.db"
+        window = _window(ns, conn)
+        marker = Path(tmp) / "report_credit_off"
+        marker.mkdir()  # os.remove on a directory fails: the marker cannot be cleared
+        assert window.save_report_credit(True, "Main A") is False
+        assert window._credit_opt_out_held is True
+        marker.rmdir()
+        assert _window(ns, conn).report_credit_choice == (False, "Main A"), "marker removal alone cannot enable credit"
+        assert window.save_report_credit(True, "Main A") is True
+        assert window._load_report_credit() == (True, "Main A")
+        marker.mkdir()
+        assert window.save_report_credit(False, "Main A") is True  # SQLite alone can store an opt-out
+
+
+def check_delayed_opt_out_preserves_committed_name() -> None:
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        conn = _db()
+        ns = _namespace(conn)
+        ns["DB_PATH"] = Path(tmp) / "rbc_map_data.db"
+        window = _window(ns, conn)
+        window._start_report_credit_save(False, "Main A")
+        window._start_report_credit_save(True, "Main B")
+        older, newer = ns["queued"].pop(0), ns["queued"].pop(0)
+        marker = Path(tmp) / "report_credit_off"
+        marker.unlink()
+        marker.mkdir()  # SQLite can commit, but os.remove cannot clear this marker.
+        results = []
+        window.report_credit_saved.connect(lambda *args: results.append(args))
+
+        newer()
+        assert results == [(False, True, window._credit_save_seq)]
+        assert window._load_report_credit() == (False, "Main B")
+        older()
+        assert window._load_report_credit() == (False, "Main B"), "the committed name survives restart"
+        assert window._shown_report_credit() == (False, "Main B"), "the dialog keeps the newer name"
+        assert marker.is_dir()
+        marker.rmdir()
+        assert _window(ns, conn).report_credit_choice == (False, "Main B")
+        QApplication.processEvents()
+        warning = ns["QMessageBox"].warning.call_args.args[2]
+        assert "until it is saved" in warning and "restart" not in warning
+
+        # A retry that clears the marker but cannot activate credit must also
+        # leave the stored name disabled.
+        window._write_report_credit_off_marker()
+        conn.executescript("""
+            CREATE TRIGGER reject_credit_enable BEFORE UPDATE ON settings
+            WHEN NEW.setting_name = 'report_credit_enabled' AND NEW.setting_value = '1'
+            BEGIN SELECT RAISE(ABORT, 'could not enable credit'); END;
+        """)
+        assert window.save_report_credit(True, "Main B") is False
+        assert not marker.exists()
+        assert _window(ns, conn).report_credit_choice == (False, "Main B")
+        # Exercise the consent worker too. Its failed activation has already
+        # recorded credit off, even if neither fallback write is available.
+        assert window._write_report_credit_off_marker()
+        window._start_report_credit_save(True, "Main B")
+        seq = window._credit_save_seq
+        finish = window._finish_report_credit_save
+
+        consent_results = []
+
+        def consent_before_ack(*args, **kwargs):
+            assert not marker.exists()
+            assert window._credit_applied_seq != seq
+            with (
+                patch.object(window, "_write_report_credit_off_marker", return_value=False) as write_marker,
+                patch.object(window, "_save_credit_off_now", return_value=False) as write_db,
+            ):
+                consent_results.append(window._apply_consent_credit(False, "Main B"))
+                write_marker.assert_not_called()
+                write_db.assert_not_called()
+            assert window._shown_report_credit() == (False, "Main B"), "the dialog keeps the unchecked answer"
+            return finish(*args, **kwargs)
+
+        with patch.object(window, "_finish_report_credit_save", side_effect=consent_before_ack):
+            ns["queued"].pop()()
+        assert consent_results == [True]
+        assert window._credit_save_seq == seq and results[-1] == (False, True, seq)
+        assert not marker.exists()
+        assert window._credit_opt_out_held
+        assert _window(ns, conn).report_credit_choice == (False, "Main B")
+        with (
+            patch.object(window, "_write_report_credit_off_marker", return_value=False) as write_marker,
+            patch.object(window, "_save_credit_off_now", return_value=False) as write_db,
+        ):
+            assert window._apply_consent_credit(False, "Main B")
+            write_marker.assert_not_called()
+            write_db.assert_not_called()
+        assert not ns["queued"], "a committed opt-out needs no new save"
+        assert window._shown_report_credit() == (False, "Main B")
+
+        conn.execute("DROP TRIGGER reject_credit_enable")
+        assert window.save_report_credit(True, "Main B") is True
+        assert _window(ns, conn).report_credit_choice == (True, "Main B")
+        # That direct save replaced the failed activation's stored opt-out, so
+        # an unchecked answer now has to save credit off again.
+        assert window._apply_consent_credit(False, "Main B")
+        ns["queued"].pop()()
+        assert _window(ns, conn).report_credit_choice == (False, "Main B")
 
 
 def check_unchecked_credit_saves_no_name() -> None:
@@ -1256,7 +1422,10 @@ def main() -> None:
     check_failed_credit_rename_holds_credit_off()
     check_superseded_failed_save_does_not_hold_credit_off()
     check_failed_rename_hold_waits_for_report_in_flight()
+    check_batch_built_during_hold_stays_uncredited()
     check_failed_rename_does_not_block_send_during_newer_opt_out()
+    check_stuck_marker_fails_enable_save()
+    check_delayed_opt_out_preserves_committed_name()
     check_unchecked_credit_saves_no_name()
     check_failed_credit_read_saves_the_off_it_shows()
     check_opt_out_without_storage_keeps_sharing_off()
