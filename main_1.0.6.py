@@ -9498,6 +9498,13 @@ class RBCCommunityMap(QMainWindow):
         # dialog showed must save it rather than resume sharing that credits
         # the older name the user never saw (Codex on #71).
         settled = self._shown_report_credit()
+        # A failed enable can leave its name committed with credit off and
+        # no marker. The latest save must be settled so a pending enable
+        # cannot turn credit on after we accept unchecked consent.
+        seq = self._credit_save_seq
+        if (not wanted[0] and not settled[0] and seq and seq == self._credit_applied_seq
+                and self._credit_commit == (seq, False)):
+            return True
         unchanged = wanted == shown
         both_off = not wanted[0] and not shown[0]
         # An opt-out held only in memory (neither the database nor the marker

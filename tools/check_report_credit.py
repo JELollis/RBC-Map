@@ -1084,7 +1084,7 @@ def check_delayed_opt_out_preserves_committed_name() -> None:
         window = _window(ns, conn)
         window._start_report_credit_save(False, "Main A")
         window._start_report_credit_save(True, "Main B")
-        older, newer = ns["queued"]
+        older, newer = ns["queued"].pop(0), ns["queued"].pop(0)
         marker = Path(tmp) / "report_credit_off"
         marker.unlink()
         marker.mkdir()  # SQLite can commit, but os.remove cannot clear this marker.
@@ -1112,9 +1112,24 @@ def check_delayed_opt_out_preserves_committed_name() -> None:
             WHEN NEW.setting_name = 'report_credit_enabled' AND NEW.setting_value = '1'
             BEGIN SELECT RAISE(ABORT, 'could not enable credit'); END;
         """)
-        assert window.save_report_credit(True, "Main B") is False
+        window._start_report_credit_save(True, "Main B")
+        ns["queued"].pop()()
+        assert results[-1] == (False, True, window._credit_save_seq)
         assert not marker.exists()
         assert _window(ns, conn).report_credit_choice == (False, "Main B")
+
+        good_sqlite = ns["sqlite3"]
+        write_marker = window._write_report_credit_off_marker
+        blocked = Mock(side_effect=sqlite3.OperationalError("database is read-only"))
+        ns["sqlite3"] = SimpleNamespace(connect=blocked, Error=sqlite3.Error)
+        window._write_report_credit_off_marker = Mock(return_value=False)
+        assert window._apply_consent_credit(False, "Main B") is True, "durably off, so sharing can start"
+        window._write_report_credit_off_marker.assert_not_called()
+        blocked.assert_not_called()
+        assert not ns["queued"] and window._shown_report_credit() == (False, "Main B")
+        window._write_report_credit_off_marker = write_marker
+        ns["sqlite3"] = good_sqlite
+
         conn.execute("DROP TRIGGER reject_credit_enable")
         assert window.save_report_credit(True, "Main B") is True
         assert _window(ns, conn).report_credit_choice == (True, "Main B")
