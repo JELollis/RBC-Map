@@ -1353,7 +1353,7 @@ def missing_server_date_preserves_building_revision(root: Path) -> None:
     assert_building_snapshot(db, ("New Bank", "A", "1st"))
 
 
-def undated_buildings_respect_revision_until_clock_correction(root: Path) -> None:
+def undated_buildings_respect_revision_across_clock_correction(root: Path) -> None:
     db = root / "map.db"
     make_database(db)
     app = FakeMap(db)
@@ -1377,10 +1377,12 @@ def undated_buildings_respect_revision_until_clock_correction(root: Path) -> Non
                 "SELECT setting_value FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
             ).fetchone() == (accepted,)
 
-    # The server clock moved back far enough to invalidate the old fence.
-    apply_bank("Corrected Bank", "2026-01-02 10:00:00")
-    assert_building_snapshot(db, ("Corrected Bank", "A", "1st"))
-    apply_bank("New Bank", "2026-01-02 10:05:00", last_updated="2026-01-02 10:04:00 UTC")
+    # An older response Date cannot distinguish a delayed response from a
+    # clock correction, so an accepted revision keeps fencing both responses.
+    apply_bank("Undated Bank", "2026-01-02 10:00:00")
+    apply_bank("Older Bank", "2026-01-02 10:05:00", last_updated="2026-01-02 10:04:00 UTC")
+    assert_building_snapshot(db, ("Dated Bank", "A", "1st"))
+    apply_bank("New Bank", "2026-01-02 12:15:00", last_updated="2026-01-02 12:14:00 UTC")
     assert_building_snapshot(db, ("New Bank", "A", "1st"))
 
 
@@ -1948,7 +1950,7 @@ for case in (
     stale_sighting_is_expired_before_retention,
     corrected_building_revision_recovers_from_future_timestamp,
     missing_server_date_preserves_building_revision,
-    undated_buildings_respect_revision_until_clock_correction,
+    undated_buildings_respect_revision_across_clock_correction,
     replayed_future_snapshot_keeps_local_discoveries,
     untrusted_revision_never_becomes_a_watermark,
     invalid_shared_timestamp_is_not_stored,
