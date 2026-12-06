@@ -10854,7 +10854,8 @@ class SetDestinationDialog(QDialog):
         self._picker_reload_pending = False
         self._build_ui()
         self._setup_timers()
-        self._populate_all_dropdowns()
+        if self._populate_all_dropdowns() is False:
+            self._picker_reload_pending = True
 
         if self.color_mappings:
             apply_theme_to_widget(self, self.color_mappings)
@@ -11009,9 +11010,12 @@ class SetDestinationDialog(QDialog):
         )
         selections = [(box, box.currentText(), box.currentData()) for box in dropdowns]
         try:
-            self._populate_all_dropdowns()
+            complete = self._populate_all_dropdowns()
             for box, label, data in selections:
-                index = box.findData(data) if data is not None else box.findText(label)
+                # Qt can compare Python tuple userData by object identity.
+                # Match the coordinates by value after rebuilding the list.
+                index = (next((i for i in range(box.count()) if box.itemData(i) == data), -1)
+                         if data is not None else box.findText(label))
                 if index >= 0:
                     box.setCurrentIndex(index)
                 else:
@@ -11019,17 +11023,17 @@ class SetDestinationDialog(QDialog):
         except Exception:
             logging.exception("Could not refresh destination choices after map reload")
             return
-        self._picker_reload_pending = False
+        self._picker_reload_pending = complete is False
 
-    def _populate_all_dropdowns(self) -> None:
-        self.populate_recent_destinations()
+    def _populate_all_dropdowns(self) -> bool:
+        recent_loaded = self.populate_recent_destinations()
 
         if not self.parent:
             # still populate direction so dialog UI is usable in fallback
             self.populate_dropdown(self.directional_dropdown, ["On", "East", "South", "Southeast"], placeholder=self.DEST_PLACEHOLDER)
             self.populate_dropdown(self.columns_dropdown, [], placeholder=self.DEST_PLACEHOLDER)
             self.populate_dropdown(self.rows_dropdown, [], placeholder=self.DEST_PLACEHOLDER)
-            return
+            return recent_loaded is not False
 
         p = self.parent
 
@@ -11060,6 +11064,7 @@ class SetDestinationDialog(QDialog):
 
         # Direction
         self.populate_dropdown(self.directional_dropdown, ["On", "East", "South", "Southeast"], placeholder=self.DEST_PLACEHOLDER)
+        return recent_loaded is not False
 
     def _get_bank_display_items(self, p) -> list[str]:
         """
@@ -11115,23 +11120,27 @@ class SetDestinationDialog(QDialog):
         # ABC streets keep map order, numbered streets keep ID order.
         dropdown.addItems(sorted(values, key=str.casefold) if sort_items else values)
 
-    def populate_recent_destinations(self) -> None:
+    def populate_recent_destinations(self) -> bool:
         """
         Populate recent destinations for the currently selected character.
         Attaches (col,row) as userData so currentData() works.
         """
-        self.recent_destinations_dropdown.clear()
-        self.recent_destinations_dropdown.addItem(self.RECENT_PLACEHOLDER)
-
         if not self.parent or not getattr(self.parent, "selected_character", None):
-            return
+            self.recent_destinations_dropdown.clear()
+            self.recent_destinations_dropdown.addItem(self.RECENT_PLACEHOLDER)
+            return True
 
         character_id = self.parent.selected_character.get("id")
         if not character_id:
-            return
+            self.recent_destinations_dropdown.clear()
+            self.recent_destinations_dropdown.addItem(self.RECENT_PLACEHOLDER)
+            return True
 
         try:
-            with sqlite3.connect(DB_PATH) as conn:
+            destinations = []
+            # This runs on a UI timer while a read is owed. A locked database
+            # should leave the picker responsive and be retried on the next tick.
+            with sqlite3.connect(DB_PATH, timeout=0.1) as conn:
                 cursor = conn.cursor()
                 cursor.execute(
                     """
@@ -11159,11 +11168,19 @@ class SetDestinationDialog(QDialog):
                     if building:
                         display += f" - {building}"
 
-                    # ✅ Attach coords as userData
-                    self.recent_destinations_dropdown.addItem(display, (col, row))
+                    destinations.append((display, (col, row)))
 
         except sqlite3.Error as e:
             logging.error(f"Failed to load recent destinations: {e}")
+            if self.recent_destinations_dropdown.count() == 0:
+                self.recent_destinations_dropdown.addItem(self.RECENT_PLACEHOLDER)
+            return False
+
+        self.recent_destinations_dropdown.clear()
+        self.recent_destinations_dropdown.addItem(self.RECENT_PLACEHOLDER)
+        for display, coords in destinations:
+            self.recent_destinations_dropdown.addItem(display, coords)
+        return True
 
     def _get_building_name(self, cursor: sqlite3.Cursor, col: str, row: str) -> str | None:
         col = canonical_street_label(col)
@@ -11186,8 +11203,10 @@ class SetDestinationDialog(QDialog):
                         and canonical_street_label(stored_row) == row
                     ):
                         return name
-            except sqlite3.Error:
-                continue
+            except sqlite3.OperationalError as e:
+                if str(e).startswith("no such table:"):
+                    continue
+                raise
         return None
 
     # =====================================================
@@ -11342,8 +11361,8 @@ class SetDestinationDialog(QDialog):
                 # A refused snapshot may still have merged independent
                 # buildings or accepted some mover sections.
                 if getattr(self.parent, "_update_data_reload_attempted", False):
-                    self._populate_all_dropdowns()
-                    self._picker_reload_pending = bool(
+                    complete = self._populate_all_dropdowns()
+                    self._picker_reload_pending = complete is False or bool(
                         getattr(self.parent, "_move_expiry_refresh_owed", False)
                     )
                 status_label.setText("❌ Update failed.")
@@ -11387,7 +11406,8 @@ class SetDestinationDialog(QDialog):
             # Step 3: Populate UI dropdowns
             status_label.setText("Step 3: Populating dropdowns...")
             QApplication.processEvents()
-            self._populate_all_dropdowns()
+            if self._populate_all_dropdowns() is False:
+                self._picker_reload_pending = True
 
             self.parent.update_minimap()
 

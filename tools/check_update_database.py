@@ -572,6 +572,12 @@ def refused_refresh_populates_destination_choices(_root: Path) -> None:
         def currentData(self):
             return None
 
+        def count(self):
+            return len(self.items)
+
+        def itemData(self, index):
+            return None
+
         def findText(self, text):
             return self.items.index(text) if text in self.items else -1
 
@@ -702,6 +708,181 @@ def dialog_stops_before_success_path() -> None:
     guard_start = source.index(guard)
     step_two = source.index("# Step 2: Reload from DB", guard_start)
     assert "return" in source[guard_start:step_two]
+
+
+def recent_destinations_retry_after_read_failure(root: Path) -> None:
+    """Keep recent items and retry when the picker cannot read them."""
+    db = root / "recent.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE recent_destinations (character_id INTEGER, col INTEGER, row INTEGER, timestamp TEXT)")
+        conn.executemany("INSERT INTO recent_destinations VALUES (1, ?, ?, ?)", [
+            (2, 2, "2026-01-01"), (4, 4, "2026-01-02"),
+        ])
+
+    class Combo:
+        def __init__(self):
+            self.items = []
+            self.index = -1
+            self.text = ""
+
+        def clear(self):
+            self.items.clear()
+            self.index = -1
+            self.text = ""
+
+        def addItem(self, text, data=None):
+            self.items.append((text, data))
+            if self.index == -1:
+                self.setCurrentIndex(0)
+
+        def addItems(self, items):
+            for item in items:
+                self.addItem(item)
+
+        def count(self):
+            return len(self.items)
+
+        def currentText(self):
+            return self.text
+
+        def currentData(self):
+            return self.items[self.index][1] if self.index >= 0 else None
+
+        def itemData(self, index):
+            return self.items[index][1]
+
+        def findData(self, data):
+            return next((i for i, item in enumerate(self.items) if item[1] == data), -1)
+
+        def findText(self, text):
+            return next((i for i, item in enumerate(self.items) if item[0] == text), -1)
+
+        def setCurrentIndex(self, index):
+            self.index = index
+            self.text = self.items[index][0]
+
+        def setEditText(self, text):
+            self.index = -1
+            self.text = text
+
+    tree = ast.parse(MAIN.read_text(encoding="utf-8"))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "SetDestinationDialog")
+    wanted = {"_refresh_pending_destination_choices", "_populate_all_dropdowns", "populate_dropdown",
+              "populate_recent_destinations", "_get_building_name"}
+    nodes = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in wanted]
+    assert {n.name for n in nodes} == wanted
+    locked = [True]
+
+    def connect(path, **kwargs):
+        if locked[0]:
+            raise sqlite3.OperationalError("database is locked")
+        return sqlite3.connect(path, **kwargs)
+
+    ns = {
+        "logging": logging, "DB_PATH": db, "QComboBox": object,
+        "sqlite3": SimpleNamespace(connect=connect, Error=sqlite3.Error,
+                                   OperationalError=sqlite3.OperationalError, Cursor=sqlite3.Cursor),
+        "canonical_street_names_by_coordinate": lambda mapping: {value: name for name, value in mapping.items()},
+        "canonical_street_label": lambda value: value, "street_aliases": lambda value: [value],
+        "visible_street_names": lambda names: list(names),
+    }
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MAIN), "exec"), ns)
+    parent = SimpleNamespace(
+        selected_character={"id": 1}, _move_expiry_refresh_owed=False,
+        columns={"Old": 2, "New": 4}, rows={"Old": 2, "New": 4},
+        taverns_coordinates={}, transits_coordinates={"Station": (2, 2)},
+        shops_coordinates={}, guilds_coordinates={}, places_of_interest_coordinates={}, user_buildings_coordinates={},
+    )
+    picker = SimpleNamespace(parent=parent, _picker_reload_pending=True,
+                             RECENT_PLACEHOLDER="Recent", DEST_PLACEHOLDER="Choose",
+                             _get_bank_display_items=lambda _p: [])
+    for name in ("recent_destinations", "tavern", "transit", "shop", "guild", "poi", "user_building",
+                 "bank", "columns", "rows", "directional"):
+        setattr(picker, f"{name}_dropdown", Combo())
+    for name in wanted:
+        setattr(picker, name, ns[name].__get__(picker))
+    picker.recent_destinations_dropdown.addItem("Recent")
+    picker.recent_destinations_dropdown.addItem("Old & Old", (2, 2))
+    picker.recent_destinations_dropdown.setCurrentIndex(1)
+    picker._refresh_pending_destination_choices()
+    assert picker._picker_reload_pending is True
+    assert picker.recent_destinations_dropdown.items == [("Recent", None), ("Old & Old", (2, 2))]
+    assert picker.recent_destinations_dropdown.currentData() == (2, 2)
+
+    # A failed building-name lookup must also retain the previous list.
+    locked[0] = False
+    original_lookup = picker._get_building_name
+    def fail_lookup(*_args):
+        raise sqlite3.OperationalError("database is locked")
+    picker._get_building_name = fail_lookup
+    picker._refresh_pending_destination_choices()
+    assert picker._picker_reload_pending is True
+    assert picker.recent_destinations_dropdown.currentData() == (2, 2)
+    picker._get_building_name = original_lookup
+
+    picker._refresh_pending_destination_choices()
+    assert picker._picker_reload_pending is False
+    assert picker.recent_destinations_dropdown.items == [
+        ("Recent", None), ("New & New", (4, 4)), ("Old & Old", (2, 2)),
+    ]
+    assert picker.recent_destinations_dropdown.currentData() == (2, 2)
+    assert picker.transit_dropdown.items == [("Choose", None), ("Station", None)]
+
+    # Missing optional tables are skipped; actual database failures propagate.
+    class LockedCursor:
+        def execute(self, *_args):
+            raise sqlite3.OperationalError("database is locked")
+    try:
+        picker._get_building_name(LockedCursor(), "Old", "Old")
+    except sqlite3.OperationalError:
+        pass
+    else:
+        raise AssertionError("building lookup swallowed a database failure")
+
+
+def recent_destinations_retry_with_qt(_root: Path) -> None:
+    # Qt's QVariant comparisons can differ from Python tuple equality. Run
+    # the same behavioral regression against real editable combo boxes.
+    probe = """
+import ast
+import sys
+import tempfile
+from pathlib import Path
+from PySide6.QtWidgets import QApplication, QComboBox
+
+app = QApplication([])
+class QtCombo(QComboBox):
+    def __init__(self):
+        super().__init__()
+        self.setEditable(True)
+    @property
+    def items(self):
+        return [(self.itemText(i), self.itemData(i)) for i in range(self.count())]
+
+path = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(path.parent))
+tree = ast.parse(path.read_text(encoding="utf-8"))
+end = next(i for i, node in enumerate(tree.body) if isinstance(node, ast.For))
+for node in tree.body[:end]:
+    if isinstance(node, ast.FunctionDef) and node.name == "recent_destinations_retry_after_read_failure":
+        node.body = [
+            ast.copy_location(ast.Assign(targets=[ast.Name(id="Combo", ctx=ast.Store())],
+                                         value=ast.Name(id="QtCombo", ctx=ast.Load())), item)
+            if isinstance(item, ast.ClassDef) and item.name == "Combo" else item
+            for item in node.body
+        ]
+module = ast.fix_missing_locations(ast.Module(body=tree.body[:end], type_ignores=[]))
+ns = {"__file__": str(path), "QtCombo": QtCombo}
+exec(compile(module, str(path), "exec"), ns)
+with tempfile.TemporaryDirectory() as directory:
+    ns["recent_destinations_retry_after_read_failure"](Path(directory))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", probe, str(Path(__file__))],
+        env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+        capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 0, f"Qt recent destination check failed: {result.stderr}"
 
 
 def startup_worker_reports_database_failure(root: Path) -> None:
@@ -2118,6 +2299,8 @@ for case in (
     manual_update_reports_database_failure,
     refresh_reports_refused_revisions,
     refused_refresh_populates_destination_choices,
+    recent_destinations_retry_after_read_failure,
+    recent_destinations_retry_with_qt,
     startup_worker_reports_database_failure,
     missing_buildings_preserves_local_data,
     empty_buildings_preserves_local_data,
