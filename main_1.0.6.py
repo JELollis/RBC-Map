@@ -3880,8 +3880,8 @@ class RBCCommunityMap(QMainWindow):
         self._credit_save_thread = None
         self._credit_save_seq = 0  # last credit save the user asked for
         self._credit_applied_seq = 0  # last credit save that finished
-        self._credit_saved_seq = 0  # last credit save that reached the database
-        self._credit_committed_seq = 0  # last worker save whose database commit finished
+        self._credit_commit = (0, False)  # last committed worker sequence and enabled flag
+        self._credit_failed_activation_seq = 0
         self._credit_pending_choice = (False, "")  # what that last Save asked for
         # Guards the save sequence together with the opt-out marker, so an
         # older save can't remove a marker a newer opt-out just wrote.
@@ -9572,7 +9572,8 @@ class RBCCommunityMap(QMainWindow):
         Turning credit off always takes effect, even when the database write
         fails: the opt-out then applies in memory and is recorded in a marker
         file beside the database, which keeps credit off at startup until a
-        later save succeeds. A failed opt-in or rename changes nothing.
+        later save succeeds. An opt-in or rename that fails before committing
+        keeps the previous name.
         """
         with self._credit_save_lock:
             return self._save_report_credit_locked(enabled, name)
@@ -9581,6 +9582,7 @@ class RBCCommunityMap(QMainWindow):
         name = clean_report_credit(name)
         enabled = bool(enabled and name)
         marker = self._report_credit_off_marker()
+        committed_enabled = None
         try:
             with self._credit_db_lock:
                 if enabled and seq is not None and seq != self._credit_save_seq:
@@ -9594,38 +9596,73 @@ class RBCCommunityMap(QMainWindow):
                         VALUES (?, ?)
                         ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
                     """
-                    conn.execute(upsert, ("report_credit_enabled", 1 if enabled else 0))
+                    # If there is a marker to clear, commit the name with
+                    # credit off first. Removing the file must not activate
+                    # credit by itself, even across a restart.
+                    staged = False
+                    if enabled and marker:
+                        try:
+                            os.lstat(marker)
+                        except FileNotFoundError:
+                            pass
+                        except OSError:
+                            staged = True  # cannot tell whether a marker exists
+                        else:
+                            staged = True
+                    conn.execute(upsert, ("report_credit_enabled", int(enabled and not staged)))
                     conn.execute(upsert, ("report_credit", name))
                     conn.commit()
+                    committed_enabled = enabled and not staged
+                    if seq is not None:
+                        self._credit_commit = (seq, committed_enabled)
+                    marker_cleared = False
+                    if marker and (staged or not enabled):
+                        with self._credit_marker_lock:
+                            # Only the latest save can clear an opt-out marker.
+                            if seq is None or seq == self._credit_save_seq:
+                                try:
+                                    os.remove(marker)
+                                except FileNotFoundError:
+                                    marker_cleared = True
+                                except OSError as e:
+                                    logging.warning(f"Could not remove the credit opt-out marker: {e}")
+                                else:
+                                    marker_cleared = True
+                    if staged and marker_cleared and (seq is None or seq == self._credit_save_seq):
+                        conn.execute(upsert, ("report_credit_enabled", 1))
+                        conn.commit()
+                        committed_enabled = True
+                        if seq is not None:
+                            self._credit_commit = (seq, True)
         except sqlite3.Error as e:
             logging.error(f"Failed to save report credit: {e}")
-            if not enabled:
-                self._credit_opt_out_held = True
-                self._set_report_credit_choice(False, self.report_credit_choice[1])
-                self._write_report_credit_off_marker()
-            return False
-        self._credit_committed_seq = seq  # the database now holds this save
-        return self._finish_report_credit_save(enabled, name, seq)
+            if committed_enabled is None:
+                if not enabled:
+                    self._credit_opt_out_held = True
+                    self._set_report_credit_choice(False, self.report_credit_choice[1])
+                    self._write_report_credit_off_marker()
+                return False
+        if enabled and not committed_enabled and seq is not None:
+            # Activation is finished and SQLite holds credit off. A report
+            # in flight can still delay applying the result in memory.
+            self._credit_failed_activation_seq = seq
+        elif seq is None:
+            # A direct save replaced what SQLite held for that activation, so
+            # a later opt-out must be saved again (CWE-359, CodeRabbit on #85).
+            self._credit_failed_activation_seq = 0
+        return self._finish_report_credit_save(committed_enabled, name, seq,
+                                               hold_off=enabled and not committed_enabled)
 
-    def _finish_report_credit_save(self, enabled: bool, name: str, seq: int | None) -> bool:
+    def _finish_report_credit_save(self, enabled: bool, name: str, seq: int | None, *,
+                                   hold_off: bool = False) -> bool:
         """Apply a credit choice the database already holds; safe to repeat."""
-        marker = self._report_credit_off_marker()
         self._set_report_credit_choice(enabled, name)
         with self._credit_marker_lock:
-            # A newer Save may have recorded an opt-out meanwhile; only the
-            # latest save may clear the marker or the held opt-out.
             if seq is None or seq == self._credit_save_seq:
-                self._credit_opt_out_held = False
-            if marker and (seq is None or seq == self._credit_save_seq):
-                try:
-                    os.remove(marker)
-                except FileNotFoundError:
-                    pass
-                except OSError as e:
-                    logging.warning(f"Could not remove the credit opt-out marker: {e}")
+                self._credit_opt_out_held = hold_off
         # The name stays out of the log: users attach logs to public issues.
         logging.info("Report credit %s", "on" if enabled else "off")
-        return True
+        return not hold_off
 
     def _shown_report_credit(self) -> tuple[bool, str]:
         """The credit choice the opt-in dialog starts from.
@@ -9758,6 +9795,12 @@ class RBCCommunityMap(QMainWindow):
         wanted = (bool(enabled and clean_name), clean_name)
         shown = getattr(self, "_consent_dialog_credit", None) or self._shown_report_credit()
         self._consent_dialog_credit = None
+        seq = self._credit_save_seq
+        if not wanted[0] and seq > 0 and self._credit_failed_activation_seq == seq:
+            # SQLite already holds credit off for this failed activation. Show
+            # the unchecked answer until the worker applies it (CodeRabbit on #85).
+            self._credit_pending_choice = (False, self._credit_pending_choice[1])
+            return True
         marker = self._report_credit_off_marker()
         # What is actually in effect now. A rename that failed while the dialog
         # was open leaves the older name settled, so accepting the name the
@@ -9768,11 +9811,12 @@ class RBCCommunityMap(QMainWindow):
         both_off = not wanted[0] and not shown[0]
         # An opt-out held only in memory (neither the database nor the marker
         # took it) is saved again even though the answer looks unchanged.
+        committed_off = seq > 0 and self._credit_applied_seq == seq and self._credit_commit == (seq, False)
         retry_unsaved_opt_out = (
-            not wanted[0] and self._credit_opt_out_held
+            not wanted[0] and self._credit_opt_out_held and not committed_off
             and not (marker and os.path.exists(marker))
         )
-        read_failed_off = not wanted[0] and getattr(self, "_credit_read_failed", False)
+        read_failed_off = not wanted[0] and not committed_off and getattr(self, "_credit_read_failed", False)
         # With credit off the name box is only a prefill, so two offs match
         # whatever each carries; saving then would store a name nobody chose
         # and later dialogs would offer it (Devin on #71).
@@ -9860,8 +9904,8 @@ class RBCCommunityMap(QMainWindow):
                 if seq != self._credit_save_seq:
                     # A later Save replaced this one. An opt-out is still
                     # written unless a later save already reached the database,
-                    # so it holds even if that later save fails.
-                    if not (enabled and clean_name) and self._credit_saved_seq < seq:
+                    # so it holds if that later save fails before committing.
+                    if not (enabled and clean_name) and self._credit_commit[0] < seq:
                         try:
                             self._save_report_credit_locked(False, name, seq)
                         except Exception as e:  # the marker written above still holds
@@ -9876,18 +9920,19 @@ class RBCCommunityMap(QMainWindow):
                     # the type is logged so the credited name stays out.
                     logging.error("Report credit save failed: %s", type(e).__name__)
                     saved = False
-                    if self._credit_committed_seq == seq:
+                    committed_seq, committed_enabled = self._credit_commit
+                    if committed_seq == seq:
                         # The database already holds this choice, so finish
                         # applying it rather than warn that nothing changed.
                         try:
                             saved = self._finish_report_credit_save(
-                                bool(enabled and clean_name), clean_name, seq)
+                                committed_enabled, clean_name, seq,
+                                hold_off=bool(enabled and clean_name and not committed_enabled))
                         except Exception as retry_error:
                             logging.error("Report credit save failed: %s", type(retry_error).__name__)
                 if not saved and enabled and clean_name:
-                    # A failed opt-in or rename leaves the older name settled.
-                    # Reports must not go out under a name the user just
-                    # replaced, so hold credit off, in memory and in the
+                    # A failed opt-in or rename can leave the older name
+                    # settled. Keep reports uncredited, in memory and with the
                     # marker that _load_report_credit honours at startup. Only
                     # the latest save may do this: a newer one decides
                     # instead, and a later successful save clears both.
@@ -9895,7 +9940,8 @@ class RBCCommunityMap(QMainWindow):
                         hold = seq == self._credit_save_seq
                         if hold:
                             self._credit_opt_out_held = True
-                            self._write_report_credit_off_marker()
+                            if self._credit_commit != (seq, False):
+                                self._write_report_credit_off_marker()
                     if hold:
                         # Let any in-flight report finish before settling the
                         # failure. Keep the locks separate so sends don't wait
@@ -9903,8 +9949,6 @@ class RBCCommunityMap(QMainWindow):
                         with self._report_send_lock:
                             pass
                 self._credit_applied_seq = seq
-                if saved:
-                    self._credit_saved_seq = seq
             self.report_credit_saved.emit(saved, bool(enabled), seq)
 
         self._credit_save_thread = threading.Thread(target=_run, name="report-credit-save", daemon=False)
@@ -9922,7 +9966,7 @@ class RBCCommunityMap(QMainWindow):
             else:
                 message = ("Could not save the credit setting, so credit stays off "
                            "until it is saved.")
-            if not (marker and os.path.exists(marker)):
+            if self._credit_commit != (seq, False) and not (marker and os.path.exists(marker)):
                 # The earlier opt-out never reached the database or the marker.
                 message += (
                     " Turning credit off couldn't be recorded either, so it may "
