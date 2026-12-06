@@ -760,7 +760,7 @@ def refused_refresh_populates_destination_choices(_root: Path) -> None:
     parent.transits_coordinates["Later Station"] = (20, 21)
     parent._move_expiry_refresh_owed = False
     ns["set_destination"](picker)
-    parent.set_map_destination.assert_called_once_with(1, (20, 21))
+    parent.set_map_destination.assert_called_once_with(1, (20, 21), expected_map_generation=2)
     assert picker._picker_reload_pending is False
     assert picker._picker_map_generation == 2
 
@@ -801,6 +801,7 @@ def dialog_stops_before_success_path() -> None:
 
 def recent_destinations_retry_after_read_failure(root: Path) -> None:
     """Keep recent items and retry when the picker cannot read them."""
+    from unittest.mock import Mock
     db = root / "recent.db"
     with sqlite3.connect(db) as conn:
         conn.execute("CREATE TABLE recent_destinations (character_id INTEGER, col INTEGER, row INTEGER, timestamp TEXT)")
@@ -857,7 +858,8 @@ def recent_destinations_retry_after_read_failure(root: Path) -> None:
     tree = ast.parse(MAIN.read_text(encoding="utf-8"))
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "SetDestinationDialog")
     wanted = {"_refresh_pending_destination_choices", "_populate_all_dropdowns", "populate_dropdown",
-              "populate_recent_destinations", "_get_building_name"}
+              "populate_recent_destinations", "_get_building_name", "get_selected_destination",
+              "set_destination", "set_external_destination"}
     nodes = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in wanted]
     assert {n.name for n in nodes} == wanted
     locked = [True]
@@ -884,7 +886,8 @@ def recent_destinations_retry_after_read_failure(root: Path) -> None:
     )
     picker = SimpleNamespace(parent=parent, _picker_reload_pending=True,
                              RECENT_PLACEHOLDER="Recent", DEST_PLACEHOLDER="Choose",
-                             _get_bank_display_items=lambda _p: [])
+                             _get_bank_display_items=lambda _p: [], show_error_dialog=Mock(), accept=Mock())
+    parent.set_map_destination = Mock(return_value=True)
     for name in ("recent_destinations", "tavern", "transit", "shop", "guild", "poi", "user_building",
                  "bank", "columns", "rows", "directional"):
         setattr(picker, f"{name}_dropdown", Combo())
@@ -897,6 +900,16 @@ def recent_destinations_retry_after_read_failure(root: Path) -> None:
     assert picker._picker_reload_pending is True
     assert picker.recent_destinations_dropdown.items == [("Recent", None), ("Old & Old", (2, 2))]
     assert picker.recent_destinations_dropdown.currentData() == (2, 2)
+
+    # A history read failure must not block a current named map location.
+    picker.recent_destinations_dropdown.setCurrentIndex(0)
+    picker.transit_dropdown.setCurrentIndex(1)
+    picker.set_destination()
+    parent.set_map_destination.assert_called_once_with(1, (2, 2), expected_map_generation=0)
+    assert picker._picker_reload_pending is True
+    picker.transit_dropdown.setCurrentIndex(0)
+    picker.recent_destinations_dropdown.setCurrentIndex(1)
+    parent.set_map_destination.reset_mock()
 
     # A failed building-name lookup must also retain the previous list.
     locked[0] = False
@@ -917,6 +930,32 @@ def recent_destinations_retry_after_read_failure(root: Path) -> None:
     assert picker.recent_destinations_dropdown.currentData() == (2, 2)
     assert picker.transit_dropdown.items == [("Choose", None), ("Station", None)]
 
+    # Supplied coordinates survive a generation-triggered rebuild even when
+    # they are absent from recent history.
+    parent._map_data_generation = 2
+    picker.set_external_destination(24, 25, "External")
+    parent.set_map_destination.assert_called_once_with(1, (24, 25), expected_map_generation=2)
+    parent.set_map_destination.reset_mock()
+    picker.accept.reset_mock()
+
+    # A pending map reload blocks the save but preserves the explicit item
+    # for the next attempt once the parent has caught up.
+    parent._move_expiry_refresh_owed = True
+    picker.set_external_destination(26, 27, "Later")
+    parent.set_map_destination.assert_not_called()
+    parent._move_expiry_refresh_owed = False
+    parent._map_data_generation = 4
+    picker.set_destination()
+    parent.set_map_destination.assert_called_once_with(1, (26, 27), expected_map_generation=4)
+
+    # A generation change discovered by the write must leave the dialog open.
+    parent.set_map_destination.reset_mock(return_value=True)
+    parent.set_map_destination.return_value = False
+    picker.accept.reset_mock()
+    picker.set_destination()
+    picker.accept.assert_not_called()
+    assert picker._picker_reload_pending is True
+
     # Missing optional tables are skipped; actual database failures propagate.
     class LockedCursor:
         def execute(self, *_args):
@@ -927,6 +966,64 @@ def recent_destinations_retry_after_read_failure(root: Path) -> None:
         pass
     else:
         raise AssertionError("building lookup swallowed a database failure")
+
+
+def destination_save_respects_map_generation(root: Path) -> None:
+    """A concurrent map commit must not publish a stale destination."""
+    from unittest.mock import Mock
+
+    db = root / "destination-generation.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE destinations (character_id INTEGER PRIMARY KEY, col INTEGER, row INTEGER, timestamp TEXT)")
+        conn.execute("INSERT INTO destinations VALUES (1, 1, 1, '')")
+    tree = ast.parse(MAIN.read_text(encoding="utf-8"))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "RBCCommunityMap")
+    method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "set_map_destination")
+    lock = threading.Lock()
+    writer_begun = threading.Event()
+
+    def connect(path):
+        conn = sqlite3.connect(path)
+        conn.set_trace_callback(lambda sql: writer_begun.set() if sql == "BEGIN IMMEDIATE" else None)
+        return conn
+
+    ns = {"DB_PATH": db, "sqlite3": SimpleNamespace(connect=connect), "MAP_DATA_LOCK": lock, "logging": logging}
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(MAIN), "exec"), ns)
+    window = SimpleNamespace(_map_data_generation=2, _move_expiry_refresh_owed=False,
+                             save_to_recent_destinations=Mock(), update_minimap=Mock())
+    assert ns["set_map_destination"](window, 1, (2, 3), expected_map_generation=0) is False
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT col, row FROM destinations WHERE character_id=1").fetchone() == (1, 1)
+    window.save_to_recent_destinations.assert_not_called()
+    assert ns["set_map_destination"](window, 1, (2, 3), expected_map_generation=2) is True
+    assert window.destination == (2, 3)
+
+    # The background writer holds SQLite before taking MAP_DATA_LOCK. The
+    # destination writer must do the same or these two threads deadlock.
+    writer_begun.clear()
+    db_reserved = threading.Event()
+    outcomes = []
+    def map_writer():
+        with sqlite3.connect(db) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            db_reserved.set()
+            assert writer_begun.wait(3), "destination writer did not attempt its SQLite transaction"
+            with lock:
+                window._map_data_generation = 4
+                window._move_expiry_refresh_owed = True
+                conn.commit()
+    worker = threading.Thread(target=map_writer, daemon=True)
+    worker.start()
+    assert db_reserved.wait(3)
+    saver = threading.Thread(target=lambda: outcomes.append(
+        ns["set_map_destination"](window, 1, (8, 9), expected_map_generation=2)), daemon=True)
+    saver.start()
+    worker.join(3)
+    saver.join(3)
+    assert not worker.is_alive() and not saver.is_alive(), "map and destination writes must not deadlock"
+    assert outcomes == [False]
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT col, row FROM destinations WHERE character_id=1").fetchone() == (2, 3)
 
 
 def recent_destinations_retry_with_qt(_root: Path) -> None:
@@ -2389,6 +2486,7 @@ for case in (
     refresh_reports_refused_revisions,
     refused_refresh_populates_destination_choices,
     recent_destinations_retry_after_read_failure,
+    destination_save_respects_map_generation,
     recent_destinations_retry_with_qt,
     startup_worker_reports_database_failure,
     missing_buildings_preserves_local_data,
