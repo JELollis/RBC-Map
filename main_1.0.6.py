@@ -9013,7 +9013,14 @@ class RBCCommunityMap(QMainWindow):
 
                 for table, rows in learned_after_snapshot.items():
                     next_time = guilds_next if table == "guilds" else shops_next
-                    for name, col, row, known_next, learned_at in rows:
+                    kind = "guild" if table == "guilds" else "shop"
+                    # Restore each sighting to the row the feed resolved its
+                    # name to, so "Odd's Emporium" seen on a page cannot sit
+                    # beside the feed's "Odds Emporium". Oldest first, so the
+                    # newest of equivalent sightings is the one kept
+                    # (CodeRabbit on #86).
+                    for name, col, row, known_next, learned_at in sorted(rows, key=lambda r: r[4] or ""):
+                        name = _feed_name(table, kind, name)
                         # The reset above replaced this sighting's deadline with
                         # the feed's. Restoring the coordinates alone would leave
                         # a row with no move time at all when the feed omits one,
@@ -9288,7 +9295,8 @@ class RBCCommunityMap(QMainWindow):
         character or destination.
 
         Returns False if the database could not be read, in which case the
-        in-memory map still holds its previous data.
+        in-memory map still holds its previous data, or if the minimap could
+        not be redrawn from the reloaded data.
         """
         try:
             (
@@ -9316,7 +9324,10 @@ class RBCCommunityMap(QMainWindow):
             if self.character_x is not None and self.character_y is not None:
                 self.update_minimap()
         except Exception as e:
-            logging.debug(f"Minimap redraw after refresh skipped: {e}")
+            # The data is loaded but not drawn: report it so a discovery keeps
+            # its reload owed and retries (CodeRabbit on #86).
+            logging.warning(f"Minimap redraw after refresh failed: {e}")
+            return False
         return True
 
     def get_locations_last_updated(self) -> str | None:

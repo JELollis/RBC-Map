@@ -1293,7 +1293,8 @@ were never released separately; their changes ship here as 1.0.5.
   refreshes stale buildings.
 - A feed spelling of a shop or guild that differs from the stored name (and
   isn't a listed real name) now updates the stored row, so the location and
-  the shop's inventory stay under one name.
+  the shop's inventory stay under one name. A newer in-game sighting under
+  such a spelling is kept on that same row, so the place is not shown twice.
 - If redrawing the map after a discovery fails, the redraw is retried within
   a minute instead of waiting for a manual update.
 - A manual Direct/Transit choice now applies only to the character and

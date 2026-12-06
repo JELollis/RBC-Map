@@ -304,6 +304,22 @@ def check_learning(ns: dict) -> None:
         "a listed alias still resolves to the real name")
     assert feed_db.execute("SELECT COUNT(*) FROM shops WHERE Name = 'Ace Porn'").fetchone()[0] == 0
 
+    # A page sighting under an equivalent spelling, newer than the next feed,
+    # is restored onto the feed's row rather than beside it.
+    feed_db.execute("INSERT INTO shops (Name, `Column`, Row, learned_at) "
+                    "VALUES ('Odd''s Emporium', 'Larch', '4th', '2026-12-02 12:09:00')")
+    feed_db.execute("UPDATE shops SET learned_at = '2026-12-02 12:08:00', `Column` = 'Oak', Row = '1st' "
+                    "WHERE Name = 'Odds Emporium'")
+    feed_db.commit()
+    sync_ns["update_database_with_json"](window, {
+        "shops": {"odds emporium": {"display": "Odds Emporium", "column": "Eagle", "row": "9th"}},
+        "guilds": {},
+        "last_updated": "2026-12-02 12:07:00 UTC",
+    })
+    located = feed_db.execute("SELECT Name, `Column`, Row FROM shops WHERE Name LIKE 'Odd%Emporium' "
+                              "AND `Column` <> 'NA'").fetchall()
+    assert located == [("Odds Emporium", "Larch", "4th")], ("one row keeps the newest sighting", located)
+
     # Two equivalent unlisted spellings in one feed, with neither stored yet,
     # share the first spelling's row.
     sync_ns["update_database_with_json"](window, {

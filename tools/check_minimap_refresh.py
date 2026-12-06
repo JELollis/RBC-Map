@@ -278,10 +278,16 @@ def map_refresh_uses_map_only_load() -> None:
             apply_minimap_colors_from_css=lambda **kwargs: css_calls.append(kwargs),
             update_minimap=lambda: redraws.append(True),
         )
-        method(app)
+        assert method(app) is True
         assert app.shops_coordinates == {"Checkers Pawn Shop": (2, 3)}
         assert css_calls == [{"textures": False}], "discovery refresh must not re-download theme textures"
         assert redraws == [True], "discovery refresh must redraw the minimap"
+
+        def failed_redraw():
+            raise RuntimeError("redraw failed")
+
+        app.update_minimap = failed_redraw
+        assert method(app) is False, "a failed redraw must leave the discovery reload owed"
     finally:
         conn.close()
 
