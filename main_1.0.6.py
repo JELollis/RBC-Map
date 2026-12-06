@@ -799,10 +799,12 @@ class NavigationTrackingPage(QWebEnginePage):
     def __init__(self, profile, parent=None):
         super().__init__(profile, parent)
         self.last_main_frame_navigation = None
+        self.main_frame_navigation_id = 0
 
     def acceptNavigationRequest(self, url, navigation_type, is_main_frame):  # noqa: N802 (Qt override)
         if is_main_frame:
             self.last_main_frame_navigation = navigation_type
+            self.main_frame_navigation_id += 1
         return super().acceptNavigationRequest(url, navigation_type, is_main_frame)
 
 
@@ -6549,15 +6551,26 @@ class RBCCommunityMap(QMainWindow):
             return
 
         logging.info("Webpage loaded successfully.")
-        navigation = getattr(self.website_frame.page(), "last_main_frame_navigation", None)
-        learn = not is_history_navigation(navigation)
+        page = self.website_frame.page()
+        navigation = getattr(page, "last_main_frame_navigation", None)
+        navigation_id = page.main_frame_navigation_id
+        url = page.url()
+        trusted = (url.scheme().lower() == "https" and url.host().lower() == "quiz.ravenblack.net"
+                   and url.port(-1) in (-1, 443))
+        learn = not is_history_navigation(navigation) and trusted
         # Pin the coin update to the character selected when this page loaded,
         # so a switch before the callback can't credit another character.
         selected = self.selected_character if isinstance(self.selected_character, dict) else None
         character_id = selected.get("id") if selected else None
-        self.website_frame.page().toHtml(
-            lambda html: self.process_html(html, learn=learn, character_id=character_id)
-        )
+
+        def process_loaded_html(html):
+            # toHtml is asynchronous: another navigation, even back to the same
+            # URL, can replace the document before its callback is delivered.
+            if page.main_frame_navigation_id != navigation_id or page.url() != url:
+                return
+            self.process_html(html, learn=learn, character_id=character_id)
+
+        page.toHtml(process_loaded_html)
         css = self.load_current_css()
         self.apply_custom_css(css)
 
@@ -6589,11 +6602,12 @@ class RBCCommunityMap(QMainWindow):
         coin changes are applied only while that character is still selected.
         """
         try:
-            # The 3x3 page anchor is one cell above and left of the player.
+            # The 3x3 page anchor is one game cell above and left of the
+            # player. Drawing coordinates add another cell to the game grid.
             # Larger minimaps can shift their viewport anchor at the city limits.
             x_coord, y_coord = self.extract_coordinates_from_html(html, zoom_level=3)
             if x_coord is not None and y_coord is not None:
-                self.character_square = (x_coord + 1, y_coord + 1)
+                self.character_square = (x_coord + 2, y_coord + 2)
                 self.character_x, self.character_y = (
                     (x_coord, y_coord) if self.zoom_level == 3
                     else self.extract_coordinates_from_html(html)

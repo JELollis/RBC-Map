@@ -161,7 +161,7 @@ def routes_start_from_the_character_not_the_viewport():
     ) + '</tr></table>'
     app.process_html(page, learn=False)
     before = namespace["get_compass_routes"](app)
-    assert before[0][2][0] == (0, 0)
+    assert before[0][2][0] == (1, 1)
     for zoom in (5, 7):
         app.zoom_level = zoom
         app.process_html(page, learn=False)
@@ -177,6 +177,16 @@ def routes_start_from_the_character_not_the_viewport():
     for name in ("update_info_frame", "draw_minimap"):
         source = ast.unparse(next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == name))
         assert "self._route_start()" in source and "self.column_start + self.zoom_level // 2" not in source, name
+
+    # A hidden guild is stored at Cobalt + 1 and 28th + 1 in map coordinates.
+    # The character standing there must have a zero-AP route at every zoom.
+    guild_page = (ROOT / "tools/fixtures/hidden_guild.html").read_text(encoding="utf-8")
+    app.destination = (111, 57)
+    for zoom in (3, 5, 7):
+        app.zoom_level = zoom
+        app.process_html(guild_page, learn=False)
+        direct = namespace["get_compass_routes"](app)[0]
+        assert direct == (0, "0⦿", [(111, 57), (111, 57)]), direct
 
     # Before any page has placed the character, the viewport centre is used.
     fresh = SimpleNamespace(column_start=5, row_start=6, zoom_level=3)

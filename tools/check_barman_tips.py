@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from bs4 import BeautifulSoup
+from PySide6.QtCore import QUrl
 from PySide6.QtWebEngineCore import QWebEnginePage
 
 from entry_point import main_path
@@ -316,6 +317,77 @@ def check_learning_wiring() -> None:
         assert "learn=False" in source, f"{zoom} must not learn locations"
 
     check_process_html_learning_gate()
+
+
+def check_learning_origin_and_navigation() -> None:
+    """Only the game document may teach locations; old callbacks are ignored."""
+    class BasePage:
+        def __init__(self, *_args):
+            pass
+
+        def acceptNavigationRequest(self, *_args):
+            return True
+
+    page_cls = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == "NavigationTrackingPage")
+    navigation_ns = {"QWebEnginePage": BasePage}
+    exec(compile(ast.Module(body=[page_cls], type_ignores=[]), str(MAIN), "exec"), navigation_ns)
+    tracking = navigation_ns["NavigationTrackingPage"](None)
+    tracking.acceptNavigationRequest(QUrl("https://example.org"), NAV.NavigationTypeLinkClicked, False)
+    assert tracking.main_frame_navigation_id == 0, "subframe navigation must not change the main document"
+    tracking.acceptNavigationRequest(QUrl("https://quiz.ravenblack.net"), NAV.NavigationTypeReload, True)
+    assert tracking.main_frame_navigation_id == 1, "main-frame navigation invalidates old callbacks"
+
+    ns = {"logging": logging, "is_history_navigation": lambda nav: nav == NAV.NavigationTypeBackForward}
+    exec(compile(ast.Module(body=_class_methods("on_webview_load_finished"), type_ignores=[]), str(MAIN), "exec"), ns)
+
+    class Page:
+        def __init__(self, url, navigation=None):
+            self.current_url = QUrl(url)
+            self.main_frame_navigation_id = 1
+            self.last_main_frame_navigation = navigation
+            self.callback = None
+
+        def url(self):
+            return self.current_url
+
+        def toHtml(self, callback):
+            self.callback = callback
+
+    def load(url, navigation=None):
+        page = Page(url, navigation)
+        window = SimpleNamespace(
+            website_frame=SimpleNamespace(page=lambda: page),
+            selected_character={"id": 7}, process_html=Mock(),
+            load_current_css=Mock(), apply_custom_css=Mock(),
+            _pending_cookie_character=None, pending_login=False, pending_character_id_for_map=None,
+        )
+        ns["on_webview_load_finished"](window, True)
+        return page, window
+
+    for url in ("https://quiz.ravenblack.net/blood.pl", "https://quiz.ravenblack.net:443/blood.pl"):
+        page, window = load(url)
+        page.callback("game page")
+        window.process_html.assert_called_once_with("game page", learn=True, character_id=7)
+
+    for url in ("http://quiz.ravenblack.net/blood.pl", "https://quiz.ravenblack.net:444/blood.pl",
+                "https://quiz.ravenblack.net.example.org/blood.pl", "https://example.org/blood.pl"):
+        page, window = load(url)
+        page.callback("other page")
+        window.process_html.assert_called_once_with("other page", learn=False, character_id=7)
+
+    page, window = load("https://quiz.ravenblack.net/blood.pl", NAV.NavigationTypeBackForward)
+    page.callback("history page")
+    window.process_html.assert_called_once_with("history page", learn=False, character_id=7)
+
+    page, window = load("https://quiz.ravenblack.net/blood.pl")
+    page.main_frame_navigation_id += 1  # a reload to the same URL
+    page.callback("stale page")
+    window.process_html.assert_not_called()
+
+    page, window = load("https://quiz.ravenblack.net/blood.pl")
+    page.current_url = QUrl("https://example.org/blood.pl")
+    page.callback("stale page")
+    window.process_html.assert_not_called()
 
 
 LEARNERS = ("learn_buildings_from_html", "learn_locations_from_barman_tips", "learn_guild_from_arrival")
@@ -654,6 +726,7 @@ def main() -> None:
     check_seeded_guild_names_before_sync()
     check_history_navigation()
     check_learning_wiring()
+    check_learning_origin_and_navigation()
     check_missions_not_moved_by_tips()
     check_theft_message_and_coin_isolation()
     check_hidden_guild_arrival()
