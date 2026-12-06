@@ -12,6 +12,7 @@ import logging
 import os
 import pathlib
 import sqlite3
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -731,12 +732,13 @@ def check_opt_out_without_storage_keeps_sharing_off() -> None:
     _send_all(ns)
 
 
-def check_stale_dialog_name_is_saved() -> None:
+def check_stale_dialog_name_is_saved(tmp: str) -> None:
     """Codex on #71: a rename that fails while the dialog is open leaves the
     older name settled, so accepting the name the dialog showed saves it again
     instead of resuming sharing that credits the older name."""
     conn = _db()
     ns = _namespace(conn)
+    ns["DB_PATH"] = pathlib.Path(tmp) / "rbc_map_data.db"
     window = _window(ns, conn)
     report = [{"cls": "shop", "name": "Interesting Times", "col": "Buzzard", "row": "76th"}]
     assert window.save_report_credit(True, "Main A")
@@ -752,6 +754,7 @@ def check_stale_dialog_name_is_saved() -> None:
     window._consent_dialog_credit = (True, "Main B")    # what the dialog showed
     assert window._apply_consent_credit(True, "Main B") is True
     assert len(ns["queued"]) == 1, "the shown name is saved again, not skipped"
+    assert window._load_report_credit()[0] is False, "a restart before the save cannot load Main A"
 
     window._flush_reports(report)
     ns["queued"].pop()()        # the report goes out while the rename is pending
@@ -842,7 +845,10 @@ def check_failed_credit_rename_holds_credit_off() -> None:
         assert window.save_report_credit(True, "Main A")
         window._write_report_credit_off_marker = lambda: False
         window._consent_dialog_credit = (True, "Main B")
-        assert window._apply_consent_credit(True, "Main B") is True
+        window.location_reporting_enabled = False
+        if window._apply_consent_credit(True, "Main B"):
+            window.location_reporting_enabled = True
+        assert len(ns["queued"]) == 1
         seq = window._credit_save_seq
         ns["sqlite3"] = locked
         _send_all(ns)
@@ -853,9 +859,10 @@ def check_failed_credit_rename_holds_credit_off() -> None:
         window._on_report_credit_saved(False, True, seq)
         message = warn.call_args[0][2]
         assert "stays off" in message and "restart" in message, message
+        assert window.location_reporting_enabled is False
         window._flush_reports(report)
         _send_all(ns)
-        assert "credit" not in ns["posts"][-1]["reports"][0]
+        assert not ns["posts"], "a failed rename without a durable guard must not start sharing"
 
     # A failure that a newer save already superseded changes nothing: the
     # newer save decides.
@@ -1418,7 +1425,8 @@ def main() -> None:
     check_consent_baseline_is_what_was_shown()
     check_consent_opt_out_saved_before_sharing()
     check_old_save_cannot_undo_opt_out()
-    check_stale_dialog_name_is_saved()
+    with tempfile.TemporaryDirectory() as tmp:
+        check_stale_dialog_name_is_saved(tmp)
     check_failed_credit_rename_holds_credit_off()
     check_superseded_failed_save_does_not_hold_credit_off()
     check_failed_rename_hold_waits_for_report_in_flight()

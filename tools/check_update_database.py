@@ -1227,6 +1227,7 @@ def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
             "locations_shops_revision": timestamp,
             "locations_shops_revision_accepted": timestamp,
             "shops_move_deadline": "",
+            "locations_shops_last_updated": timestamp,
         }
 
     app.update({**partial, "guilds": {"Known Guild": {"column": "C", "row": "3rd"}}})
