@@ -9149,9 +9149,10 @@ class RBCCommunityMap(QMainWindow):
                         if isinstance(server_last_updated, str) and server_last_updated else set()
                     )
                     replayed = stored_revision is not None and stored_revision[0] in replay_markers
+                    # A usable response clock can invalidate the stored fence,
+                    # but it cannot give an undated snapshot a revision.
                     if not replayed and (
                         last_building_revision is None
-                        or (building_revision is None and reference_now is not None)
                         or (building_revision is not None and building_revision > last_building_revision)
                     ):
                         for table in building_tables:
