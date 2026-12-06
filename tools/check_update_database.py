@@ -838,6 +838,57 @@ def older_mover_snapshot_is_ignored(root: Path) -> None:
         conn.close()
 
 
+def stale_mover_snapshots_preserve_coordinates_and_deadlines(root: Path) -> None:
+    db = root / "map.db"
+    make_database(db)
+    app = FakeMap(db)
+    app.clock = datetime(2026, 1, 2, 4)
+    shared = "2026-01-02 03:20:00 UTC"
+    newer = "2026-01-02 03:30:00 UTC"
+
+    def snapshot(revision, col, deadline):
+        return {
+            "last_updated": revision,
+            "shops": {"Known Shop": {"column": col, "row": "1st"}},
+            "shops_next_update": deadline,
+        }
+
+    def assert_shop(col, deadline, revision):
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT `Column`, Row, next_update FROM shops").fetchall() == [
+                (col, "1st", deadline),
+            ]
+            settings = dict(conn.execute("SELECT * FROM settings"))
+            assert settings["shops_move_deadline"] == deadline
+            # A shops-only snapshot advances its own table revision and never
+            # the shared watermark, which needs a complete snapshot.
+            assert settings["locations_shops_revision"] == revision
+            assert "locations_last_updated" not in settings
+
+    app.update({**snapshot(shared, "A", "2026-01-02 09:40:00"), "guilds": {}})
+    # A delayed snapshot scraped before the applied one keeps its stale
+    # coordinates and deadline out of the table.
+    app.update({**snapshot("2026-01-02 03:10:00 UTC", "B", "2026-01-02 04:40:00"), "guilds": {}})
+    assert_shop("A", "2026-01-02 09:40:00", shared)
+
+    app.update(snapshot(newer, "C", "2026-01-02 10:40:00"))
+    assert_shop("C", "2026-01-02 10:40:00", newer)
+
+    between = "2026-01-02 03:25:00 UTC"
+    older = snapshot(between, "D", "2026-01-02 05:40:00")
+    app.update(older)
+    assert_shop("C", "2026-01-02 10:40:00", newer)
+    # A stale shops section still can't reset the shops, but a newer guilds
+    # section is applied (and fences its own table) on its own.
+    app.update({**older, "guilds": {"Known Guild": {"column": "B", "row": "2nd"}}})
+    assert_shop("C", "2026-01-02 10:40:00", newer)
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT `Column`, Row FROM guilds").fetchall() == [("B", "2nd")]
+        assert conn.execute(
+            "SELECT setting_value FROM settings WHERE setting_name = 'locations_guilds_revision'"
+        ).fetchone() == (between,)
+
+
 def repeated_partial_snapshot_preserves_new_buildings(root: Path) -> None:
     db = root / "map.db"
     make_database(db)
@@ -1800,6 +1851,7 @@ for case in (
     malformed_payload_is_reported,
     partial_mover_snapshot_preserves_missing_data,
     older_mover_snapshot_is_ignored,
+    stale_mover_snapshots_preserve_coordinates_and_deadlines,
     repeated_partial_snapshot_preserves_new_buildings,
     rollback_writer_invalidates_buildings_revision,
     single_row_delete_keeps_buildings_revision,
