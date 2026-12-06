@@ -581,6 +581,17 @@ def check_failed_opt_out_survives_restart() -> None:
         locked["QMessageBox"].warning.assert_called_once()
         assert "off again" in locked["QMessageBox"].warning.call_args.args[2]
 
+        marker.unlink()
+        marker.mkdir()  # removing this path as a file fails even when SQLite is writable
+        restarted.toggle_location_reporting(True)
+        assert restarted.location_reporting_enabled is True
+        assert "this session only" in ns["QMessageBox"].warning.call_args.args[2]
+        after_restart = _window(ns)
+        after_restart.load_location_reporting_setting()
+        assert after_restart.location_reporting_enabled is False
+        marker.rmdir()
+        marker.touch()
+
         restarted.toggle_location_reporting(True)  # opting in again (saved) clears the marker
         assert not marker.exists()
         again = _window(ns)

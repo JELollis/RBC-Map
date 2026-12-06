@@ -8,6 +8,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -91,7 +92,7 @@ def check_destinations(tree: ast.Module) -> None:
         """)
         namespace = dict(
             DB_PATH=None, sqlite3=SimpleNamespace(connect=lambda _: db, Error=sqlite3.Error),
-            logging=logging, QMessageBox=Mock(),
+            logging=logging, QMessageBox=Mock(), MAP_DATA_LOCK=threading.Lock(),
         )
 
         def bind(class_name, *names):
@@ -129,6 +130,22 @@ def check_destinations(tree: ast.Module) -> None:
         assert not window.manual_route_selection and window.selected_route_label is None
         assert db.execute("SELECT character_id, col, row FROM recent_destinations").fetchall() == [(2, 135, 109)]
         window.update_minimap.assert_called_once()
+
+        # A commit between the guild lookup and destination write must leave
+        # the previously saved route in place and report failure.
+        setter = window.set_map_destination
+        def commit_during_save(*args, **kwargs):
+            window._map_data_generation = 1
+            return setter(*args, **kwargs)
+
+        window.guilds_coordinates["Empaths Guild 1"] = (136, 110)
+        window.set_map_destination = commit_during_save
+        namespace["QMessageBox"].reset_mock()
+        panel.set_destination()
+        assert window.destination == (135, 109)
+        namespace["QMessageBox"].warning.assert_called_once()
+        namespace["QMessageBox"].information.assert_not_called()
+        window.set_map_destination = setter
 
         panel._resolve_destination_for_power("Battle Cloak", None)
         panel.set_destination()

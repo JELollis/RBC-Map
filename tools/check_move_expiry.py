@@ -868,7 +868,7 @@ class _Button:
 def check_power_reference_uses_current_location() -> None:
     cls = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == "PowersDialog")
     methods = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in {"set_destination", "_configure_destination_button"}]
-    ns = {"QMessageBox": Mock(), "sqlite3": sqlite3, "logging": logging}
+    ns = {"QMessageBox": Mock(), "sqlite3": sqlite3, "logging": logging, "MAP_DATA_LOCK": threading.Lock()}
     exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), ns)
 
     def dialog(guilds):
@@ -880,7 +880,7 @@ def check_power_reference_uses_current_location() -> None:
 
     moved = dialog({"Thieves Guild 1": (120, 60)})
     ns["set_destination"](moved)
-    moved.parent.set_map_destination.assert_called_once_with(1, (120, 60)), "saves the guild's current spot"
+    moved.parent.set_map_destination.assert_called_once_with(1, (120, 60), expected_map_generation=0), "saves the guild's current spot"
     # Every guild save applies any passed move first, even with no reload owed
     # (the timer may not have fired yet, e.g. right after resume).
     moved.parent.expire_moved_locations_now.assert_called_once_with()
@@ -902,7 +902,7 @@ def check_power_reference_uses_current_location() -> None:
 
     unchanged = dialog({"Thieves Guild 1": (111, 51)})
     ns["set_destination"](unchanged)
-    unchanged.parent.set_map_destination.assert_called_once_with(1, (111, 51))
+    unchanged.parent.set_map_destination.assert_called_once_with(1, (111, 51), expected_map_generation=0)
 
     pending = dialog({"Thieves Guild 1": (111, 51)})
     pending.parent._move_expiry_refresh_owed = True
@@ -917,7 +917,7 @@ def check_power_reference_uses_current_location() -> None:
 
     pending.parent.expire_moved_locations_now.side_effect = refresh_successfully
     ns["set_destination"](pending)
-    pending.parent.set_map_destination.assert_called_once_with(1, (120, 60))
+    pending.parent.set_map_destination.assert_called_once_with(1, (120, 60), expected_map_generation=0)
 
     expired_after_retry = dialog({"Thieves Guild 1": (111, 51)})
     expired_after_retry.parent._move_expiry_refresh_owed = True

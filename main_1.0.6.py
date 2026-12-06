@@ -9530,6 +9530,12 @@ class RBCCommunityMap(QMainWindow):
                 pass
             except OSError as e:
                 logging.warning(f"Could not remove the reporting opt-out marker: {e}")
+                if enabled:
+                    QMessageBox.warning(
+                        self, "Contribute Discovered Locations",
+                        "Location sharing is on for this session only. The previous "
+                        "opt-out could not be cleared, so sharing will be off after restarting.",
+                    )
 
     def prompt_first_run_reporting_choice(self) -> None:
         """Ask once whether to contribute discovered locations, and store it.
@@ -11304,12 +11310,21 @@ class SetDestinationDialog(QDialog):
             self.show_error_dialog("No Character", "Please select a character first.")
             return
 
-        self._refresh_pending_destination_choices()
-        with MAP_DATA_LOCK:
-            generation = getattr(self.parent, "_map_data_generation", 0)
-            stale = (getattr(self.parent, "_move_expiry_refresh_owed", False)
-                     or generation != getattr(self, "_picker_map_generation", None))
-            coords = None if stale else self.get_selected_destination()
+        recent = self.recent_destinations_dropdown
+        selection = (recent.currentText(), recent.currentData())
+        # History stores fixed coordinates. An externally seeded item uses
+        # the same dropdown but still needs the map freshness check.
+        if (selection[0] != self.RECENT_PLACEHOLDER
+                and isinstance(selection[1], tuple) and len(selection[1]) == 2
+                and selection != getattr(self, "_external_destination_item", None)):
+            coords, generation, stale = selection[1], None, False
+        else:
+            self._refresh_pending_destination_choices()
+            with MAP_DATA_LOCK:
+                generation = getattr(self.parent, "_map_data_generation", 0)
+                stale = (getattr(self.parent, "_move_expiry_refresh_owed", False)
+                         or generation != getattr(self, "_picker_map_generation", None))
+                coords = None if stale else self.get_selected_destination()
         if stale:
             self.show_error_dialog("Location Data Updating", "Location data is still updating. Please try again.")
             return
@@ -11587,7 +11602,8 @@ class SetDestinationDialog(QDialog):
         Allow other dialogs (e.g., Powers) to seed a destination.
         """
         self.recent_destinations_dropdown.clear()
-        self.recent_destinations_dropdown.addItem(f"{guild_name} - {col}, {row}", (col, row))
+        self._external_destination_item = (f"{guild_name} - {col}, {row}", (col, row))
+        self.recent_destinations_dropdown.addItem(*self._external_destination_item)
         self.recent_destinations_dropdown.setCurrentIndex(0)
         self.set_destination()
 
@@ -12514,6 +12530,7 @@ class PowersDialog(QDialog):
         guild = self.set_destination_button.property("guild")
         col = self.set_destination_button.property("Column")
         row = self.set_destination_button.property("Row")
+        generation = None
 
         # A guild can move (or its location expire) while this window is open.
         # Use the map's current location; missions never move.
@@ -12522,14 +12539,17 @@ class PowersDialog(QDialog):
             # yet, e.g. right after resume) and any owed map reload, so an
             # expired square is never saved.
             self.parent.expire_moved_locations_now()
-            if getattr(self.parent, "_move_expiry_refresh_owed", False):
-                    QMessageBox.warning(
-                        self,
-                        "Location Refresh Pending",
-                        "Guild locations could not be refreshed. Try again shortly.",
-                    )
-                    return
-            current = self.parent.guilds_coordinates.get(guild)
+            with MAP_DATA_LOCK:
+                pending = getattr(self.parent, "_move_expiry_refresh_owed", False)
+                generation = getattr(self.parent, "_map_data_generation", 0)
+                current = self.parent.guilds_coordinates.get(guild)
+            if pending:
+                QMessageBox.warning(
+                    self,
+                    "Location Refresh Pending",
+                    "Guild locations could not be refreshed. Try again shortly.",
+                )
+                return
             if current is None:
                 QMessageBox.warning(
                     self,
@@ -12554,7 +12574,12 @@ class PowersDialog(QDialog):
         character_id = self.parent.selected_character["id"]
 
         try:
-            self.parent.set_map_destination(character_id, (col, row))
+            saved = self.parent.set_map_destination(character_id, (col, row), expected_map_generation=generation)
+            if saved is False:
+                QMessageBox.warning(
+                    self, "Location Refresh Pending", "Guild locations changed while saving. Try again.",
+                )
+                return
 
             QMessageBox.information(
                 self,

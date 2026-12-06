@@ -623,7 +623,7 @@ def refused_refresh_populates_destination_choices(_root: Path) -> None:
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MAIN), "exec"), ns)
     picker = SimpleNamespace(
-        parent=parent, DEST_PLACEHOLDER="Select a destination",
+        parent=parent, DEST_PLACEHOLDER="Select a destination", RECENT_PLACEHOLDER="Recent",
         populate_recent_destinations=Mock(), _get_bank_display_items=lambda _p: [],
         show_error_dialog=Mock(),
     )
@@ -929,6 +929,13 @@ def recent_destinations_retry_after_read_failure(root: Path) -> None:
     ]
     assert picker.recent_destinations_dropdown.currentData() == (2, 2)
     assert picker.transit_dropdown.items == [("Choose", None), ("Station", None)]
+
+    # Fixed recent coordinates can be saved while map-dependent choices are stale.
+    parent._move_expiry_refresh_owed = True
+    picker.set_destination()
+    parent.set_map_destination.assert_called_once_with(1, (2, 2), expected_map_generation=None)
+    parent.set_map_destination.reset_mock()
+    parent._move_expiry_refresh_owed = False
 
     # Supplied coordinates survive a generation-triggered rebuild even when
     # they are absent from recent history.
