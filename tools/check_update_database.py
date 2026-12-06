@@ -552,15 +552,34 @@ def refused_refresh_populates_destination_choices(_root: Path) -> None:
     class Combo:
         def __init__(self):
             self.items = []
+            self.text = ""
 
         def clear(self):
             self.items.clear()
+            self.text = ""
 
         def addItem(self, item):
             self.items.append(item)
+            if len(self.items) == 1:
+                self.text = item
 
         def addItems(self, items):
             self.items.extend(items)
+
+        def currentText(self):
+            return self.text
+
+        def currentData(self):
+            return None
+
+        def findText(self, text):
+            return self.items.index(text) if text in self.items else -1
+
+        def setCurrentIndex(self, index):
+            self.text = self.items[index]
+
+        def setEditText(self, text):
+            self.text = text
 
     parent = SimpleNamespace(
         get_locations_last_updated=lambda: None,
@@ -582,7 +601,8 @@ def refused_refresh_populates_destination_choices(_root: Path) -> None:
 
     tree = ast.parse(MAIN.read_text(encoding="utf-8"))
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "SetDestinationDialog")
-    wanted = {"update_combo_boxes", "_populate_all_dropdowns", "populate_dropdown"}
+    wanted = {"update_combo_boxes", "_populate_all_dropdowns", "populate_dropdown", "_setup_timers",
+              "_refresh_pending_destination_choices"}
     nodes = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in wanted]
     assert {n.name for n in nodes} == wanted
     status = Mock()
@@ -601,11 +621,20 @@ def refused_refresh_populates_destination_choices(_root: Path) -> None:
         populate_recent_destinations=Mock(), _get_bank_display_items=lambda _p: [],
         show_error_dialog=Mock(),
     )
-    for name in ("tavern", "transit", "shop", "guild", "poi", "user_building",
+    for name in ("recent_destinations", "tavern", "transit", "shop", "guild", "poi", "user_building",
                  "bank", "columns", "rows", "directional"):
         setattr(picker, f"{name}_dropdown", Combo())
     picker.populate_dropdown = ns["populate_dropdown"].__get__(picker)
     picker._populate_all_dropdowns = ns["_populate_all_dropdowns"].__get__(picker)
+    picker._refresh_pending_destination_choices = ns["_refresh_pending_destination_choices"].__get__(picker)
+    picker.update_countdown_labels = Mock()
+    picker.update_last_updated_label = Mock()
+    picker.load_next_move_times = Mock()
+    last_updated_timer, countdown_timer = Mock(), Mock()
+    ns["QTimer"].side_effect = [last_updated_timer, countdown_timer]
+    ns["_setup_timers"](picker)
+    callbacks = [call.args[0] for call in countdown_timer.timeout.connect.call_args_list]
+    assert picker._refresh_pending_destination_choices in callbacks
     ns["update_combo_boxes"](picker)
 
     assert picker.transit_dropdown.items == ["Select a destination", "New Station"]
@@ -621,23 +650,49 @@ def refused_refresh_populates_destination_choices(_root: Path) -> None:
     # loaded choices even though the map reload remains owed.
     def reload_without_redraw():
         parent.transits_coordinates["Second Station"] = (6, 7)
+        parent._move_expiry_refresh_owed = True
         return False
     parent._reload_owed_map.side_effect = reload_without_redraw
     ns["update_combo_boxes"](picker)
     assert picker.transit_dropdown.items == ["Select a destination", "New Station", "Second Station"]
     assert update_ns["QMessageBox"].warning.call_count == 2
     assert parent._reload_owed_map.call_count == 2
+    assert picker._picker_reload_pending is True
+
+    def failed_database_read():
+        parent._move_expiry_refresh_owed = True
+        return False
+    parent._reload_owed_map.side_effect = failed_database_read
+    ns["update_combo_boxes"](picker)
+    assert picker.transit_dropdown.items == ["Select a destination", "New Station", "Second Station"]
+    assert parent._reload_owed_map.call_count == 3
+    assert update_ns["QMessageBox"].warning.call_count == 3
+    # A later failed read can leave mappings stale; while the reload is owed,
+    # polling the dialog must not claim the retry has completed.
+    picker.transit_dropdown.setEditText("Current selection")
+    callbacks[1]()
+    assert picker._picker_reload_pending is True
+    # The existing parent retry eventually publishes fresh maps.
+    parent.transits_coordinates["Recovered Station"] = (8, 9)
+    parent.shops_coordinates["Recovered Shop"] = (10, 11)
+    parent._move_expiry_refresh_owed = False
+    callbacks[1]()
+    assert picker.transit_dropdown.items == [
+        "Select a destination", "New Station", "Recovered Station", "Second Station",
+    ]
+    assert picker.shop_dropdown.items == ["Select a destination", "Accepted Shop", "Recovered Shop"]
+    assert picker.transit_dropdown.currentText() == "Current selection"
+    assert picker._picker_reload_pending is False
 
     # A network failure before any reload leaves the current selection alone.
-    picker.transit_dropdown.items.append("Current selection")
     def network_failure(**_kwargs):
         raise FakeRequests.RequestException("offline")
     update_ns["fetch_location_update"] = network_failure
     ns["update_combo_boxes"](picker)
-    assert picker.transit_dropdown.items[-1] == "Current selection"
+    assert picker.transit_dropdown.currentText() == "Current selection"
     status.setText.assert_called_with("❌ Update failed.")
     update_ns["QMessageBox"].critical.assert_called_once()
-    assert parent._reload_owed_map.call_count == 2
+    assert parent._reload_owed_map.call_count == 3
 
 
 def dialog_stops_before_success_path() -> None:

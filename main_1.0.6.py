@@ -10851,6 +10851,7 @@ class SetDestinationDialog(QDialog):
 
         logging.debug("SetDestinationDialog initialized")
 
+        self._picker_reload_pending = False
         self._build_ui()
         self._setup_timers()
         self._populate_all_dropdowns()
@@ -10969,6 +10970,7 @@ class SetDestinationDialog(QDialog):
 
         self.countdown_timer = QTimer(self)
         self.countdown_timer.timeout.connect(self.update_countdown_labels)
+        self.countdown_timer.timeout.connect(self._refresh_pending_destination_choices)
         self.countdown_timer.start(1000)
 
         self.load_next_move_times()
@@ -10993,6 +10995,31 @@ class SetDestinationDialog(QDialog):
     # =====================================================
     # Dropdown Population
     # =====================================================
+
+    def _refresh_pending_destination_choices(self) -> None:
+        """Catch up after the parent's retry has published current mappings."""
+        if (not getattr(self, "_picker_reload_pending", False) or not self.parent
+                or getattr(self.parent, "_move_expiry_refresh_owed", False)):
+            return
+        dropdowns = (
+            self.recent_destinations_dropdown, self.tavern_dropdown, self.bank_dropdown,
+            self.transit_dropdown, self.shop_dropdown, self.guild_dropdown, self.poi_dropdown,
+            self.user_building_dropdown, self.columns_dropdown, self.rows_dropdown,
+            self.directional_dropdown,
+        )
+        selections = [(box, box.currentText(), box.currentData()) for box in dropdowns]
+        try:
+            self._populate_all_dropdowns()
+            for box, label, data in selections:
+                index = box.findData(data) if data is not None else box.findText(label)
+                if index >= 0:
+                    box.setCurrentIndex(index)
+                else:
+                    box.setEditText(label)
+        except Exception:
+            logging.exception("Could not refresh destination choices after map reload")
+            return
+        self._picker_reload_pending = False
 
     def _populate_all_dropdowns(self) -> None:
         self.populate_recent_destinations()
@@ -11316,6 +11343,9 @@ class SetDestinationDialog(QDialog):
                 # buildings or accepted some mover sections.
                 if getattr(self.parent, "_update_data_reload_attempted", False):
                     self._populate_all_dropdowns()
+                    self._picker_reload_pending = bool(
+                        getattr(self.parent, "_move_expiry_refresh_owed", False)
+                    )
                 status_label.setText("❌ Update failed.")
                 QApplication.processEvents()
                 QTimer.singleShot(2000, status_dialog.accept)
