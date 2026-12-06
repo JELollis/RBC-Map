@@ -9559,12 +9559,14 @@ class RBCCommunityMap(QMainWindow):
         if wanted[0] and (needs_save or pending):
             with self._credit_marker_lock:
                 # A pending save suppresses live credit. Before enabling
-                # sharing, also suppress the old name on restart. A worker
-                # that has already committed this choice can clear the marker.
-                current = self.report_credit_choice
-                committed = self._credit_committed_seq == self._credit_save_seq
-                if not (committed and current == wanted) and (
-                    current[0] or pending or getattr(self, "_credit_read_failed", False)
+                # sharing, also suppress the old name on restart. The live
+                # choice can still be waiting on a report after SQLite commits.
+                committed = (
+                    self._credit_pending_choice == wanted
+                    and self._credit_commit == (self._credit_save_seq, True)
+                )
+                if not committed and (
+                    self.report_credit_choice[0] or pending or getattr(self, "_credit_read_failed", False)
                 ):
                     if not (marker and os.path.exists(marker)) and not self._write_report_credit_off_marker():
                         return False

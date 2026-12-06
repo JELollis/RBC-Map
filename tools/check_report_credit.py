@@ -766,6 +766,29 @@ def check_stale_dialog_name_is_saved(tmp: str) -> None:
     assert ns["posts"][-1]["reports"][0]["credit"] == "Main B"
 
 
+def check_consent_does_not_rearm_marker_after_commit() -> None:
+    """Accept a committed rename while a report still delays the live choice."""
+    conn = _db()
+    ns = _namespace(conn)
+    window = _window(ns, conn)
+    assert window.save_report_credit(True, "Main A")
+    window._start_report_credit_save(True, "Main B")
+    apply_live_choice = window._set_report_credit_choice
+    write_marker = Mock(return_value=False)
+    window._write_report_credit_off_marker = write_marker
+
+    def accept_before_live_choice_changes(enabled, name):
+        assert window.report_credit_choice == (True, "Main A")
+        assert window._load_report_credit() == (True, "Main B")
+        assert window._apply_consent_credit(True, "Main B") is True
+        apply_live_choice(enabled, name)
+
+    window._set_report_credit_choice = accept_before_live_choice_changes
+    _send_all(ns)
+    write_marker.assert_not_called()
+    assert window.report_credit_choice == (True, "Main B")
+
+
 def check_failed_credit_rename_holds_credit_off() -> None:
     """CodeRabbit on #82: agreeing to share with a renamed credit must not
     leave reports going out under the older stored name when the rename
@@ -787,8 +810,10 @@ def check_failed_credit_rename_holds_credit_off() -> None:
         assert window.save_report_credit(True, "Main A")
 
         # Consent accepted with Main B; the caller turns sharing on; the save fails.
+        window.location_reporting_enabled = False
         window._consent_dialog_credit = (True, "Main B")
-        assert window._apply_consent_credit(True, "Main B") is True
+        window.location_reporting_enabled = window._apply_consent_credit(True, "Main B")
+        assert len(ns["queued"]) == 1
         ns["sqlite3"] = locked
         _send_all(ns)
         ns["sqlite3"] = good
@@ -1427,6 +1452,7 @@ def main() -> None:
     check_old_save_cannot_undo_opt_out()
     with tempfile.TemporaryDirectory() as tmp:
         check_stale_dialog_name_is_saved(tmp)
+    check_consent_does_not_rearm_marker_after_commit()
     check_failed_credit_rename_holds_credit_off()
     check_superseded_failed_save_does_not_hold_credit_off()
     check_failed_rename_hold_waits_for_report_in_flight()
