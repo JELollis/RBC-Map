@@ -3786,6 +3786,7 @@ class RBCCommunityMap(QMainWindow):
         self._credit_save_seq = 0  # last credit save the user asked for
         self._credit_applied_seq = 0  # last credit save that finished
         self._credit_commit = (0, False)  # last committed worker sequence and enabled flag
+        self._credit_failed_activation_seq = 0
         self._credit_pending_choice = (False, "")  # what that last Save asked for
         # Guards the save sequence together with the opt-out marker, so an
         # older save can't remove a marker a newer opt-out just wrote.
@@ -9347,6 +9348,10 @@ class RBCCommunityMap(QMainWindow):
                     self._set_report_credit_choice(False, self.report_credit_choice[1])
                     self._write_report_credit_off_marker()
                 return False
+        if enabled and not committed_enabled and seq is not None:
+            # Activation is finished and SQLite holds credit off. A report
+            # in flight can still delay applying the result in memory.
+            self._credit_failed_activation_seq = seq
         return self._finish_report_credit_save(committed_enabled, name, seq,
                                                hold_off=enabled and not committed_enabled)
 
@@ -9492,6 +9497,9 @@ class RBCCommunityMap(QMainWindow):
         wanted = (bool(enabled and clean_name), clean_name)
         shown = getattr(self, "_consent_dialog_credit", None) or self._shown_report_credit()
         self._consent_dialog_credit = None
+        seq = self._credit_save_seq
+        if not wanted[0] and seq > 0 and self._credit_failed_activation_seq == seq:
+            return True  # SQLite already holds credit off for this failed activation.
         marker = self._report_credit_off_marker()
         # What is actually in effect now. A rename that failed while the dialog
         # was open leaves the older name settled, so accepting the name the
@@ -9502,7 +9510,6 @@ class RBCCommunityMap(QMainWindow):
         both_off = not wanted[0] and not shown[0]
         # An opt-out held only in memory (neither the database nor the marker
         # took it) is saved again even though the answer looks unchanged.
-        seq = self._credit_save_seq
         committed_off = seq > 0 and self._credit_applied_seq == seq and self._credit_commit == (seq, False)
         retry_unsaved_opt_out = (
             not wanted[0] and self._credit_opt_out_held and not committed_off

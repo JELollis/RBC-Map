@@ -99,6 +99,7 @@ def _window(namespace: dict, conn: sqlite3.Connection):
     window._credit_save_seq = 0
     window._credit_applied_seq = 0
     window._credit_commit = (0, False)
+    window._credit_failed_activation_seq = 0
     window._credit_marker_lock = threading.Lock()
     window._credit_opt_out_held = False
     window._credit_pending_choice = (False, "")
@@ -1119,7 +1120,23 @@ def check_delayed_opt_out_preserves_committed_name() -> None:
         # recorded credit off, even if neither fallback write is available.
         assert window._write_report_credit_off_marker()
         window._start_report_credit_save(True, "Main B")
-        ns["queued"].pop()()
+        seq = window._credit_save_seq
+        finish = window._finish_report_credit_save
+
+        consent_results = []
+
+        def consent_before_ack(*args, **kwargs):
+            assert not marker.exists()
+            assert window._credit_applied_seq != seq
+            with patch.object(window, "_write_report_credit_off_marker", return_value=False), \
+                 patch.object(window, "_save_credit_off_now", return_value=False):
+                consent_results.append(window._apply_consent_credit(False, "Main B"))
+            return finish(*args, **kwargs)
+
+        with patch.object(window, "_finish_report_credit_save", side_effect=consent_before_ack):
+            ns["queued"].pop()()
+        assert consent_results == [True]
+        assert window._credit_save_seq == seq
         assert not marker.exists()
         assert window._credit_opt_out_held
         assert _window(ns, conn).report_credit_choice == (False, "Main B")
