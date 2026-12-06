@@ -8919,36 +8919,6 @@ class RBCCommunityMap(QMainWindow):
                 shops_next = None if shops_next == "NA" else shops_next
                 server_last_updated = data.get("last_updated")
 
-                sync_clock = datetime.strptime(scrape_timestamp, "%Y-%m-%d %H:%M:%S")
-                snapshot_clock = _parse_server_timestamp(server_last_updated, sync_clock)
-                complete_mover_snapshot = len(mover_sections) == len(MOVER_TABLES)
-                if mover_sections and snapshot_clock is not None:
-                    revisions = dict(cursor.execute(
-                        "SELECT setting_name, setting_value FROM settings WHERE setting_name IN "
-                        "('locations_last_updated', 'locations_shops_last_updated', 'locations_guilds_last_updated')"
-                    ).fetchall())
-                    shared_clock = _parse_server_timestamp(revisions.get("locations_last_updated"), sync_clock)
-                    if shared_clock is not None and snapshot_clock <= shared_clock:
-                        mover_sections.clear()
-                        complete_mover_snapshot = False
-                    else:
-                        # A partial feed cannot advance the shared revision
-                        # used for fetches, but it can advance its own table.
-                        for table in tuple(mover_sections):
-                            revision_key = f"locations_{table}_last_updated"
-                            table_clock = _parse_server_timestamp(revisions.get(revision_key), sync_clock)
-                            if table_clock is not None and snapshot_clock <= table_clock:
-                                del mover_sections[table]
-                            if complete_mover_snapshot:
-                                if table_clock is None or table_clock <= snapshot_clock:
-                                    cursor.execute("DELETE FROM settings WHERE setting_name = ?", (revision_key,))
-                            elif table in mover_sections:
-                                cursor.execute(
-                                    "INSERT INTO settings (setting_name, setting_value) VALUES (?, ?) "
-                                    "ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value",
-                                    (revision_key, server_last_updated),
-                                )
-
                 # Locations learned in game after this snapshot was scraped are
                 # newer than it; re-apply them after the reset below (AUD-057).
                 # A sighting past its move time is expired before anything is
