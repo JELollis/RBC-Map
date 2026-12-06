@@ -9502,11 +9502,13 @@ class RBCCommunityMap(QMainWindow):
         both_off = not wanted[0] and not shown[0]
         # An opt-out held only in memory (neither the database nor the marker
         # took it) is saved again even though the answer looks unchanged.
+        seq = self._credit_save_seq
+        committed_off = seq > 0 and self._credit_applied_seq == seq and self._credit_commit == (seq, False)
         retry_unsaved_opt_out = (
-            not wanted[0] and self._credit_opt_out_held
+            not wanted[0] and self._credit_opt_out_held and not committed_off
             and not (marker and os.path.exists(marker))
         )
-        read_failed_off = not wanted[0] and getattr(self, "_credit_read_failed", False)
+        read_failed_off = not wanted[0] and not committed_off and getattr(self, "_credit_read_failed", False)
         # With credit off the name box is only a prefill, so two offs match
         # whatever each carries; saving then would store a name nobody chose
         # and later dialogs would offer it (Devin on #71).

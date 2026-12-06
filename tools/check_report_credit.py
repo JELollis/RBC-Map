@@ -16,7 +16,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -1115,6 +1115,20 @@ def check_delayed_opt_out_preserves_committed_name() -> None:
         assert window.save_report_credit(True, "Main B") is False
         assert not marker.exists()
         assert _window(ns, conn).report_credit_choice == (False, "Main B")
+        # Exercise the consent worker too. Its failed activation has already
+        # recorded credit off, even if neither fallback write is available.
+        assert window._write_report_credit_off_marker()
+        window._start_report_credit_save(True, "Main B")
+        ns["queued"].pop()()
+        assert not marker.exists()
+        assert window._credit_opt_out_held
+        assert _window(ns, conn).report_credit_choice == (False, "Main B")
+        queued_before_consent = len(ns["queued"])
+        with patch.object(window, "_write_report_credit_off_marker", return_value=False), \
+             patch.object(window, "_save_credit_off_now", return_value=False):
+            assert window._apply_consent_credit(False, "Main B")
+        assert len(ns["queued"]) == queued_before_consent, "a committed opt-out needs no new save"
+
         conn.execute("DROP TRIGGER reject_credit_enable")
         assert window.save_report_credit(True, "Main B") is True
         assert _window(ns, conn).report_credit_choice == (True, "Main B")
