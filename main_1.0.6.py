@@ -149,6 +149,7 @@ import time
 import uuid
 import webbrowser
 import hashlib
+import email.utils
 from concurrent.futures import Future, TimeoutError
 from datetime import datetime, timedelta, timezone
 from importlib import metadata as importlib_metadata
@@ -261,6 +262,12 @@ GUILD_NAMES = tuple(
 
 # Tables whose rows move on the bot's schedule (AUD-057).
 MOVER_TABLES = ("shops", "guilds")
+# The revision of the snapshot each mover table last applied (see
+# update_database_with_json); literal setting names, never interpolated.
+MOVER_REVISION_SETTINGS = {"guilds": "locations_guilds_revision", "shops": "locations_shops_revision"}
+# Default for process_html/extract_coins_from_html: use the current selection.
+# An explicit None means no character was selected when the page loaded.
+_CURRENT_CHARACTER = object()
 MOVE_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"  # UTC, as stored in next_update
 MOVE_EXPIRY_RECHECK_MS = 60_000  # longest wait between move-time checks
 # Guards the owed-reload flag and map-data generation together: the startup
@@ -3440,18 +3447,51 @@ configure_qtwebengine_environment()
 # -----------------------
 
 def _fetch_locations_json(timeout: int) -> dict:
-    """GET and parse locations.json, raising ValueError on invalid JSON."""
+    """GET and parse locations.json, raising ValueError on invalid JSON.
+
+    The response's HTTP ``Date`` (the server's own clock) is kept on the
+    snapshot under ``SERVER_NOW_KEY``, so its ``last_updated`` is judged
+    against server time rather than this machine's clock.
+    """
+    # This machine's clock when the request leaves. The server's Date is
+    # produced after that, so transfer and decode time can only make the
+    # offset to the server's clock look larger (moving the local-sighting
+    # cutoff earlier, which keeps sightings), never push it later.
+    sent_at = datetime.now(timezone.utc)
     json_response = requests.get(UPDATE_LOCATIONS_URL, timeout=timeout)
     json_response.raise_for_status()
     try:
-        return json_response.json()
+        data = json_response.json()
     except ValueError as exc:
         raise ValueError("Invalid JSON received from locations endpoint") from exc
+    if isinstance(data, dict):
+        # Only ever set from the response header, never from the feed.
+        data.pop(SERVER_NOW_KEY, None)
+        data.pop(LOCAL_AT_SERVER_NOW_KEY, None)
+        server_now = _response_server_now(json_response)
+        if server_now is not None:
+            data[SERVER_NOW_KEY] = server_now.strftime(SERVER_NOW_FORMAT)
+            data[LOCAL_AT_SERVER_NOW_KEY] = sent_at.strftime(SERVER_NOW_FORMAT)
+    return data
 
 
-# How far ahead of this machine's clock a server timestamp may be and still
-# count as valid, so ordinary clock skew doesn't reject a fresh snapshot.
+# How far ahead of "now" a server timestamp may be and still count as valid.
+# "Now" is the API server's clock (its HTTP Date header) when a response
+# carried one, otherwise this machine's clock.
 SERVER_TIMESTAMP_SKEW = timedelta(minutes=5)
+# A response whose Date is this far behind the latest one seen is the server
+# correcting its clock, not a delayed response (see update_database_with_json).
+# Accepted trade-off: Date alone can't tell a smaller correction from a
+# delayed response, so after the server's clock is set back by less than this,
+# mover updates wait until it passes the latest time seen (at most this long).
+SERVER_CLOCK_CORRECTION = timedelta(hours=1)
+# Snapshot key holding the server's UTC time from the response's Date header.
+# The bot's feed never sets it; _fetch_locations_json drops any it does send.
+SERVER_NOW_KEY = "_server_now"
+# This machine's UTC time when that header was read, so a local timestamp
+# (e.g. a sighting's learned_at) can be compared with server time.
+LOCAL_AT_SERVER_NOW_KEY = "_local_at_server_now"
+SERVER_NOW_FORMAT = "%Y-%m-%d %H:%M:%S"
 # Prefix for a building replay marker whose timestamp was untrusted when
 # applied; the prefix keeps it from ever parsing as a revision.
 UNTRUSTED_REVISION_PREFIX = "untrusted:"
@@ -3480,7 +3520,55 @@ def _parse_server_timestamp(value, now: datetime | None = None) -> datetime | No
     return parsed
 
 
-def _timestamp_advanced(latest_ts, baseline_ts) -> bool:
+def _response_server_now(response) -> datetime | None:
+    """The server's UTC time from an HTTP response's ``Date`` header, or None.
+
+    Returned naive, like the parsed ``last_updated`` values it is compared
+    with. A missing or unparseable header falls back to the local clock.
+    A cache that reuses a stored response keeps its original ``Date`` and
+    reports how long it held it in ``Age``; that age is added, so the result
+    is the server's time when the response was received.
+    """
+    headers = getattr(response, "headers", None)
+    raw = headers.get("Date") if headers is not None else None
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = email.utils.parsedate_to_datetime(raw)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if parsed is None or parsed.tzinfo is None:
+        return None
+    age = headers.get("Age")
+    if isinstance(age, str) and age.strip().isdigit():
+        try:
+            parsed += timedelta(seconds=int(age.strip()))
+        except OverflowError:
+            return None
+    return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _snapshot_server_now(data, key: str = SERVER_NOW_KEY) -> datetime | None:
+    """The server time recorded on a fetched snapshot, or None."""
+    value = data.get(key) if isinstance(data, dict) else None
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.strptime(value, SERVER_NOW_FORMAT)
+    except ValueError:
+        return None
+
+
+def _snapshot_clock_offset(data) -> timedelta:
+    """How far the server's clock is ahead of this machine's (zero if unknown)."""
+    server_now = _snapshot_server_now(data)
+    local_now = _snapshot_server_now(data, LOCAL_AT_SERVER_NOW_KEY)
+    if server_now is None or local_now is None:
+        return timedelta(0)
+    return server_now - local_now
+
+
+def _timestamp_advanced(latest_ts, baseline_ts, now: datetime | None = None) -> bool:
     """True only if ``latest_ts`` is present and strictly newer than baseline.
 
     A missing/blank ``latest_ts`` is never treated as fresh, and an
@@ -3495,8 +3583,8 @@ def _timestamp_advanced(latest_ts, baseline_ts) -> bool:
     """
     if not latest_ts or latest_ts == baseline_ts:
         return False
-    latest = _parse_server_timestamp(latest_ts)
-    baseline = _parse_server_timestamp(baseline_ts)
+    latest = _parse_server_timestamp(latest_ts, now)
+    baseline = _parse_server_timestamp(baseline_ts, now)
     if latest is None or baseline is None:
         return True
     return latest > baseline
@@ -3537,6 +3625,7 @@ def _fetch_location_update_v2(
     resp = requests.post(UPDATE_REFRESH_URL, timeout=timeout)
     resp.raise_for_status()
     info = resp.json()
+    server_now = _response_server_now(resp)
 
     baseline = info.get("last_updated")
     status = info.get("status")
@@ -3546,7 +3635,7 @@ def _fetch_location_update_v2(
         # server's copy is genuinely newer than what we already stored;
         # otherwise the local DB is already current and a re-write would just
         # churn last_scraped with identical data.
-        if _timestamp_advanced(baseline, known_timestamp):
+        if _timestamp_advanced(baseline, known_timestamp, server_now):
             logging.info(
                 "%sCooldown, but server data is newer (%s > %s); fetching current locations",
                 log_prefix, baseline, known_timestamp,
@@ -3564,12 +3653,18 @@ def _fetch_location_update_v2(
 
     logging.info("%sScrape triggered; polling up to %ss for fresh data", log_prefix, poll_max_seconds)
     deadline = time.monotonic() + poll_max_seconds
+
+    def landed(snapshot) -> bool:
+        return _timestamp_advanced(
+            snapshot.get("last_updated"), baseline, _snapshot_server_now(snapshot) or server_now
+        )
+
     latest = _fetch_locations_json(timeout)
-    while not _timestamp_advanced(latest.get("last_updated"), baseline) and time.monotonic() < deadline:
+    while not landed(latest) and time.monotonic() < deadline:
         time.sleep(REFRESH_POLL_INTERVAL_SECONDS)
         latest = _fetch_locations_json(timeout)
 
-    if not _timestamp_advanced(latest.get("last_updated"), baseline):
+    if not landed(latest):
         logging.warning("%sTimed out waiting for fresh data; using latest available", log_prefix)
     return latest
 
@@ -4074,6 +4169,23 @@ class RBCCommunityMap(QMainWindow):
             if not self._reload_owed_map():
                 logging.warning("Map still shows cleared locations; retrying the reload shortly")
         self._schedule_move_expiry(upcoming, retry=getattr(self, "_move_expiry_refresh_owed", False))
+
+    def _owe_map_reload(self) -> None:
+        """Keep a failed reload after a committed discovery owed, and retry it.
+
+        A later sighting of the same square only updates ``learned_at``, so it
+        would not reload again; the debt is settled by the expiry pass instead,
+        which reloads while ``_move_expiry_refresh_owed`` is set.
+        """
+        logging.warning("Map reload after a discovery failed; retrying shortly")
+        with MAP_DATA_LOCK:
+            self._move_expiry_refresh_owed = True
+        # A running expiry timer fires within MOVE_EXPIRY_RECHECK_MS anyway and
+        # its pass settles the debt; restarting it would push back a sooner move.
+        timer = getattr(self, "_move_expiry_timer", None)
+        if timer is not None and timer.isActive():
+            return
+        self._schedule_move_expiry(None, retry=True)
 
     def _reload_owed_map(self) -> bool:
         """Reload the in-memory map; settle the owed reload only if it is current.
@@ -6415,7 +6527,13 @@ class RBCCommunityMap(QMainWindow):
         logging.info("Webpage loaded successfully.")
         navigation = getattr(self.website_frame.page(), "last_main_frame_navigation", None)
         learn = not is_history_navigation(navigation)
-        self.website_frame.page().toHtml(lambda html: self.process_html(html, learn=learn))
+        # Pin the coin update to the character selected when this page loaded,
+        # so a switch before the callback can't credit another character.
+        selected = self.selected_character if isinstance(self.selected_character, dict) else None
+        character_id = selected.get("id") if selected else None
+        self.website_frame.page().toHtml(
+            lambda html: self.process_html(html, learn=learn, character_id=character_id)
+        )
         css = self.load_current_css()
         self.apply_custom_css(css)
 
@@ -6439,9 +6557,12 @@ class RBCCommunityMap(QMainWindow):
             self.update_minimap()
             self.pending_character_id_for_map = None
 
-    def process_html(self, html, learn: bool = True):
+    def process_html(self, html, learn: bool = True, character_id=_CURRENT_CHARACTER):
         """
         Process the HTML content of the webview to extract coordinates and coin information.
+
+        ``character_id`` is the character selected when the page was requested;
+        coin changes are applied only while that character is still selected.
         """
         try:
             # Extract coordinates for the minimap
@@ -6464,7 +6585,7 @@ class RBCCommunityMap(QMainWindow):
             # current page, already counted when it loaded.
             if learn:
                 try:
-                    self.extract_coins_from_html(html)
+                    self.extract_coins_from_html(html, character_id=character_id)
                 except Exception as e:
                     logging.warning(f"Coin update skipped: {e}")
             logging.debug("HTML processed successfully for coordinates and coin count.")
@@ -6515,8 +6636,22 @@ class RBCCommunityMap(QMainWindow):
             self.compass_overlay.refresh(direct_route, transit_route)
 
 
+    def _route_selection_key(self):
+        """The character and destination a manual route choice belongs to."""
+        selected = getattr(self, "selected_character", None)
+        character_id = selected.get("id") if isinstance(selected, dict) else None
+        destination = tuple(self.destination) if self.destination else None
+        return character_id, destination
+
     def _select_compass_route(self, direct_route, transit_route):
-        """Choose a route while distinguishing manual and automatic choices."""
+        """Choose a route while distinguishing manual and automatic choices.
+
+        A manual choice holds only for the character and destination it was
+        made for; restoring another character's or destination's target goes
+        back to the shortest route.
+        """
+        if self.manual_route_selection and getattr(self, "_manual_route_key", None) != self._route_selection_key():
+            self.manual_route_selection = False
         if self.manual_route_selection:
             if self.selected_route_label == "Direct Route":
                 return direct_route
@@ -6527,7 +6662,14 @@ class RBCCommunityMap(QMainWindow):
         self.selected_route_label = "Direct Route" if selected == direct_route else "Transit Route"
         return selected
 
-    def extract_coordinates_from_html(self, html):
+    def extract_coordinates_from_html(self, html, zoom_level=None):
+        """Return the minimap anchor (x, y) for this page.
+
+        The city-limit adjustments depend on the minimap zoom; pass
+        ``zoom_level=3`` to get the zoom-independent value whose ``+ 1`` is the
+        player's own cell.
+        """
+        zoom = self.zoom_level if zoom_level is None else zoom_level
 
         soup = BeautifulSoup(html, 'html.parser')
         # logging.debug("Extracting coordinates from HTML...")
@@ -6570,7 +6712,7 @@ class RBCCommunityMap(QMainWindow):
 
             logging.debug(f"First detected coordinate: x={first_x}, y={first_y}")
 
-            if self.zoom_level == 3:
+            if zoom == 3:
                 if text == "Aardvark and 1st" and len(city_limit_cells) == 5:
                     logging.debug("Top-left corner detected with full border row: Aardvark and 1st")
                     return -1, -1
@@ -6615,7 +6757,7 @@ class RBCCommunityMap(QMainWindow):
                 # If no adjustments, return detected values
                 return first_x, first_y
 
-            if self.zoom_level == 5:
+            if zoom == 5:
                 if text == "Aardvark and 1st" and len(city_limit_cells) == 5:
                     logging.debug("Top-left corner detected with full border row: Aardvark and 1st")
                     return -2, -2
@@ -6659,7 +6801,7 @@ class RBCCommunityMap(QMainWindow):
 
                 return first_x - 1, first_y - 1
 
-            if self.zoom_level == 7:
+            if zoom == 7:
                 if text == "Aardvark and 1st" and len(city_limit_cells) == 5:
                     logging.debug("Top-left corner detected with full border row: Aardvark and 1st")
                     return -3, -3
@@ -6706,7 +6848,7 @@ class RBCCommunityMap(QMainWindow):
         logging.debug(f"Safe Fallback: x={first_x}, y={first_y}")
         return first_x, first_y
 
-    def extract_coins_from_html(self, html):
+    def extract_coins_from_html(self, html, character_id=_CURRENT_CHARACTER):
         """
         Extract bank coins, pocket coins, and handle coin-related actions such as deposits,
         withdrawals, transit handling, and coins gained from hunting or stealing.
@@ -6721,10 +6863,20 @@ class RBCCommunityMap(QMainWindow):
         This method searches for bank balance, deposits, withdrawals, hunting, robbing, receiving,
         and transit coin actions in the HTML content, updating both bank and pocket coins in the
         SQLite database based on character_id.
+
+        ``character_id`` is the character the page was loaded for. When the
+        selection has changed since then, or no character was selected when it
+        loaded, the page's coins don't belong to the current character and
+        nothing is written. Omitted, the current selection is used.
         """
+        current_id = self.selected_character['id']
+        if character_id is _CURRENT_CHARACTER:
+            character_id = current_id
+        elif character_id is None or character_id != current_id:
+            logging.info("Coin update skipped: the character changed after the page loaded")
+            return
         with sqlite3.connect(DB_PATH) as conn:
             cursor = conn.cursor()
-            character_id = self.selected_character['id']
             updates = []
 
             bank_match = re.search(r"Welcome to Omnibank. Your account has (\d+) coins in it.", html)
@@ -6908,9 +7060,12 @@ class RBCCommunityMap(QMainWindow):
         # failure cannot suppress a valid discovery report.
         if map_data_changed:
             try:
-                self.refresh_map_data_from_db()
+                reloaded = self.refresh_map_data_from_db() is not False
             except Exception as e:
                 logging.warning(f"Auto-learn map refresh skipped: {e}")
+                reloaded = False
+            if not reloaded:
+                self._owe_map_reload()
 
     def _building_game_coord(self, el) -> tuple[int | None, int | None]:
         """Return the RBC game (x, y) of the cell a building span sits in.
@@ -7211,7 +7366,9 @@ class RBCCommunityMap(QMainWindow):
         if not match:
             return
         try:
-            x, y = self.extract_coordinates_from_html(html)
+            # Zoom 3 gives the page's own cell at every minimap zoom; the other
+            # zooms shift the anchor at the city limits to clamp the viewport.
+            x, y = self.extract_coordinates_from_html(html, zoom_level=3)
         except Exception as e:
             logging.debug(f"Hidden guild position unreadable: {e}")
             return
@@ -7243,9 +7400,12 @@ class RBCCommunityMap(QMainWindow):
             self._flush_reports([report])
         if map_data_changed:
             try:
-                self.refresh_map_data_from_db()
+                reloaded = self.refresh_map_data_from_db() is not False
             except Exception as e:
                 logging.warning(f"Guild arrival map refresh skipped: {e}")
+                reloaded = False
+            if not reloaded:
+                self._owe_map_reload()
 
     def learn_locations_from_barman_tips(self, html: str) -> None:
         """Learn shop/guild locations from a tavern barman's tip (AUD-058).
@@ -7302,9 +7462,12 @@ class RBCCommunityMap(QMainWindow):
             self._flush_reports(pending_reports)
         if map_data_changed:
             try:
-                self.refresh_map_data_from_db()
+                reloaded = self.refresh_map_data_from_db() is not False
             except Exception as e:
                 logging.warning(f"Barman tip map refresh skipped: {e}")
+                reloaded = False
+            if not reloaded:
+                self._owe_map_reload()
 
     def _report_discovered_location(self, cls: str, name: str, col: str, row: str) -> None:
         """Report a single discovered location (convenience wrapper)."""
@@ -7720,8 +7883,8 @@ class RBCCommunityMap(QMainWindow):
                     block_size, label_height, color, name, style_key
                 )
 
-            # Get current location
-            current_x, current_y = self.column_start + self.zoom_level // 2, self.row_start + self.zoom_level // 2
+            # The character's square; the viewport only places the drawing.
+            current_x, current_y = self._route_start()
 
             # Find and draw lines to nearest locations
             nearest_tavern = self.find_nearest_tavern(current_x, current_y)
@@ -7790,8 +7953,8 @@ class RBCCommunityMap(QMainWindow):
                 logging.debug(f"Transit route path: {self.selected_route_path}")
                 painter.setPen(PySide6.QtGui.QPen(self.minimap_route_colors.get("transit_route", PySide6.QtGui.QColor(170, 0, 170)), 3))
 
-                # Current player position
-                current_x, current_y = self.column_start + self.zoom_level // 2, self.row_start + self.zoom_level // 2
+                # Current player position (the viewport only places the drawing)
+                current_x, current_y = self._route_start()
                 dest_x, dest_y = self.destination
                 logging.debug(f"Player position: ({current_x}, {current_y})")
                 logging.debug(f"Destination: ({dest_x}, {dest_y})")
@@ -8086,6 +8249,13 @@ class RBCCommunityMap(QMainWindow):
 
         self.column_start = self.character_x - zoom_offset
         self.row_start = self.character_y - zoom_offset
+        # The character's square in map coordinates. Routes start here; the
+        # viewport (column_start/row_start) can move with the map controls
+        # while the character stands still.
+        self.character_square = (
+            self.column_start + self.zoom_level // 2,
+            self.row_start + self.zoom_level // 2,
+        )
 
         logging.debug(f"Recentered minimap: x={self.character_x}, y={self.character_y}, col_start={self.column_start}, row_start={self.row_start}")
         self.update_minimap()
@@ -8232,7 +8402,8 @@ class RBCCommunityMap(QMainWindow):
         """
         Update the information frame with the closest locations and AP costs.
         """
-        current_x, current_y = self.column_start + self.zoom_level // 2, self.row_start + self.zoom_level // 2
+        # Measured from the character, like the compass route, not the viewport.
+        current_x, current_y = self._route_start()
 
         # Closest Bank
         nearest_bank = self.find_nearest_bank(current_x, current_y)
@@ -8496,6 +8667,13 @@ class RBCCommunityMap(QMainWindow):
             self.compass_overlay = CompassOverlay(direct_route, transit_route, self)
             self.compass_overlay.show()
 
+    def _route_start(self):
+        """The character's square, or the minimap centre before one is known."""
+        square = getattr(self, "character_square", None)
+        if square is not None:
+            return square
+        return self.column_start + self.zoom_level // 2, self.row_start + self.zoom_level // 2
+
     def get_compass_routes(self):
         def get_arrow_description(start, end):
             dx = end[0] - start[0]
@@ -8527,8 +8705,7 @@ class RBCCommunityMap(QMainWindow):
                 parts.append(f"{steps_straight}{straight_arrow}")
             return " + ".join(parts) if parts else "0⦿"
 
-        current_x = self.column_start + self.zoom_level // 2
-        current_y = self.row_start + self.zoom_level // 2
+        current_x, current_y = self._route_start()
 
         dest_x, dest_y = self.destination
 
@@ -8572,6 +8749,7 @@ class RBCCommunityMap(QMainWindow):
         """
         self.selected_route_label = label
         self.manual_route_selection = True
+        self._manual_route_key = self._route_selection_key()
         ap_cost, direction_desc, path_coords = route_info
         self.selected_route_description = direction_desc
         self.selected_route_path = path_coords
@@ -8644,6 +8822,74 @@ class RBCCommunityMap(QMainWindow):
                 # and the reset below and be lost (AUD-057).
                 cursor.execute("BEGIN IMMEDIATE")
 
+                # An older snapshot (e.g. a delayed startup worker finishing
+                # after a manual refresh) must not reset a mover table to older
+                # data. Each table records the revision it last applied, which
+                # can be newer than the complete-snapshot watermark (that one
+                # waits for usable buildings). Checked under the write lock so
+                # no revision can change before the reset.
+                # A snapshot with no usable timestamp can't be ordered, so it
+                # only fills a table that has no applied revision yet.
+                # Judge server timestamps against the server's own clock when
+                # the response said what time it was; this PC's clock may be off.
+                response_now = _snapshot_server_now(data)
+                stored_revisions = {
+                    name: value for name, value in cursor.execute(
+                        "SELECT setting_name, setting_value FROM settings WHERE setting_name IN "
+                        "('locations_last_updated', 'locations_guilds_revision', "
+                        "'locations_shops_revision', 'locations_server_now_seen')"
+                    ).fetchall()
+                }
+                # A delayed response carries an older Date than the one that
+                # accepted the stored revisions. Judged against that older
+                # time they could look future-dated and stop fencing, so use
+                # the latest server time seen; only a newer server time may
+                # call a stored revision future-dated. A Date far behind the
+                # latest seen is not a delay but the server correcting a clock
+                # that ran ahead: that time is used and replaces the latest
+                # seen, so corrected snapshots can recover.
+                seen_now = _snapshot_server_now(stored_revisions, "locations_server_now_seen")
+                if (response_now is not None and seen_now is not None
+                        and response_now < seen_now - SERVER_CLOCK_CORRECTION):
+                    seen_now = None
+                reference_now = (max(response_now, seen_now) if response_now and seen_now
+                                 else response_now)
+                # The higher reference protects stored revisions from delayed responses.
+                # An incoming revision must still be plausible for its own response.
+                snapshot_time = _parse_server_timestamp(data.get("last_updated"), response_now)
+                if response_now is not None and (seen_now is None or response_now > seen_now):
+                    cursor.execute(
+                        """
+                        INSERT INTO settings (setting_name, setting_value)
+                        VALUES ('locations_server_now_seen', ?)
+                        ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
+                        """,
+                        (response_now.strftime(SERVER_NOW_FORMAT),),
+                    )
+                # A per-table revision was checked when it was written. With
+                # the server's time it is re-checked, so a revision that is
+                # really in the future (a bad bot clock) stops fencing once the
+                # server says so. Against only this PC's clock it is not: a
+                # clock that later jumps back must not drop the fence. (The
+                # shared watermark may come from an older build that stored a
+                # future value, so it is always checked.)
+                trusted_now = reference_now or (datetime.max - SERVER_TIMESTAMP_SKEW)
+                for table in list(mover_sections):
+                    applied = [
+                        parsed for parsed in (
+                            _parse_server_timestamp(stored_revisions.get("locations_last_updated"), reference_now),
+                            _parse_server_timestamp(
+                                stored_revisions.get(MOVER_REVISION_SETTINGS[table]), now=trusted_now
+                            ),
+                        ) if parsed is not None
+                    ]
+                    if applied and (snapshot_time is None or snapshot_time < max(applied)):
+                        logging.info(
+                            "Ignoring %s locations from an older or undated snapshot (%r)",
+                            table, data.get("last_updated"),
+                        )
+                        del mover_sections[table]
+
                 scrape_timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
                 # The feed uses NA to mean that no move schedule is known.
                 guilds_next = data.get("guilds_next_update")
@@ -8660,18 +8906,18 @@ class RBCCommunityMap(QMainWindow):
                 # deadline and the expiry would never clear it (AUD-057).
                 expire_moved_locations(conn, scrape_timestamp)
                 learned_after_snapshot = {}
-                snapshot_clock = _parse_server_timestamp(
-                    server_last_updated, datetime.strptime(scrape_timestamp, "%Y-%m-%d %H:%M:%S")
-                )
                 # A missing, blank or untrusted timestamp cannot order local
                 # sightings, but retention still runs: the feed is treated as no
                 # newer than what this client has learned. Only rows this client
                 # actually observed (a learned_at stamp) are kept, so an earlier
                 # feed copy cannot override the coordinates in this feed. A
                 # trusted timestamp keeps the narrower cutoff.
+                # Translate the cutoff when the PC is behind. A fast PC may
+                # have jumped forward after learned_at was stamped, so do not
+                # move the cutoff later than the unadjusted server time.
                 cutoff = (
-                    snapshot_clock.strftime("%Y-%m-%d %H:%M:%S")
-                    if snapshot_clock is not None else None
+                    (snapshot_time - max(timedelta(0), _snapshot_clock_offset(data))).strftime(SERVER_NOW_FORMAT)
+                    if snapshot_time is not None else None
                 )
                 # Both clocks record whole seconds. Prefer a local sighting
                 # on a tie so a later observation in that second survives.
@@ -8717,9 +8963,29 @@ class RBCCommunityMap(QMainWindow):
                 def _feed_has_location(col, row) -> bool:
                     return str(col or "NA").upper() != "NA" and str(row or "NA").upper() != "NA"
 
+                # An unlisted feed spelling (e.g. "Odd's Emporium") is written to
+                # the stored row with the same spelling key, as the learners do,
+                # so the location and the shop catalog stay on one name. A
+                # listed real name (and its aliases, e.g. "Ace Porn") still
+                # resolves through real_location_name.
+                stored_names = {}
+                for table in mover_sections:
+                    stored_names[table] = {}
+                    for (stored,) in cursor.execute(f"SELECT Name FROM {table} ORDER BY rowid").fetchall():
+                        if stored:
+                            stored_names[table].setdefault(location_name_key(stored), stored)
+
+                def _feed_name(table, kind, raw):
+                    real = real_location_name(kind, raw)
+                    if is_listed_real_name(kind, real):
+                        return real
+                    # The first spelling seen (stored or earlier in this feed)
+                    # wins, so equivalent spellings share one row.
+                    return stored_names.setdefault(table, {}).setdefault(location_name_key(real), real)
+
                 # Insert guilds
                 for key, entry in mover_sections.get("guilds", {}).items():
-                    name = real_location_name("guild", entry.get("display", key))
+                    name = _feed_name("guilds", "guild", entry.get("display", key))
                     col = entry.get("column", "NA")
                     row = entry.get("row", "NA")
                     if not _feed_has_location(col, row) and ("guilds", name) in located_in_feed:
@@ -8734,7 +9000,7 @@ class RBCCommunityMap(QMainWindow):
 
                 # Insert shops
                 for key, entry in mover_sections.get("shops", {}).items():
-                    name = real_location_name("shop", entry.get("display", key))
+                    name = _feed_name("shops", "shop", entry.get("display", key))
                     col = entry.get("column", "NA")
                     row = entry.get("row", "NA")
                     if not _feed_has_location(col, row) and ("shops", name) in located_in_feed:
@@ -8749,7 +9015,19 @@ class RBCCommunityMap(QMainWindow):
 
                 for table, rows in learned_after_snapshot.items():
                     next_time = guilds_next if table == "guilds" else shops_next
-                    for name, col, row, known_next, learned_at in rows:
+                    kind = "guild" if table == "guilds" else "shop"
+                    # Restore each sighting to the row the feed resolved its
+                    # name to, so "Odd's Emporium" seen on a page cannot sit
+                    # beside the feed's "Odds Emporium". Of equivalent
+                    # sightings only the newest is restored, coordinates and
+                    # deadline together (CodeRabbit on #86).
+                    newest = {}
+                    for sighting in rows:
+                        resolved = _feed_name(table, kind, sighting[0])
+                        kept = newest.get(resolved)
+                        if kept is None or (sighting[4] or "") >= (kept[4] or ""):
+                            newest[resolved] = (resolved, *sighting[1:])
+                    for name, col, row, known_next, learned_at in newest.values():
                         # The reset above replaced this sighting's deadline with
                         # the feed's. Restoring the coordinates alone would leave
                         # a row with no move time at all when the feed omits one,
@@ -8785,8 +9063,8 @@ class RBCCommunityMap(QMainWindow):
                                 "VALUES (?, ?, ?, ?, ?, ?)",
                                 (name, col, row, remembered, scrape_timestamp, learned_at),
                             )
-                    if rows:
-                        logging.info("Kept %d %s location(s) learned after the snapshot", len(rows), table)
+                    if newest:
+                        logging.info("Kept %d %s location(s) learned after the snapshot", len(newest), table)
 
                 # Row writes invalidate a default left by an older writer.
                 # Publish this sync's default only after all its row writes.
@@ -8803,15 +9081,19 @@ class RBCCommunityMap(QMainWindow):
                 server_buildings = data.get("buildings")
                 valid_buildings = []
                 malformed_buildings = False
-                if isinstance(server_buildings, dict):
+                if isinstance(server_buildings, dict) and server_buildings:
+                    # Validate against the same street tables the map uses,
+                    # including the seeded aliases for the city limits.
+                    columns = {name for (name,) in cursor.execute("SELECT Name FROM columns")}
+                    rows = {name for (name,) in cursor.execute("SELECT Name FROM rows")}
                     for entry in server_buildings.values():
                         if not isinstance(entry, dict):
                             malformed_buildings = True
                             continue
                         kind = entry.get("kind")
-                        name = str(entry.get("name") or "").strip()
-                        col = str(entry.get("column") or "").strip()
-                        row = str(entry.get("row") or "").strip()
+                        if not isinstance(kind, str):
+                            malformed_buildings = True
+                            continue
                         building_meta = BUILDING_CLASS_MAP.get(kind)
                         if not building_meta:
                             continue
@@ -8826,7 +9108,12 @@ class RBCCommunityMap(QMainWindow):
                         }:
                             continue
 
-                        if name and col and row:
+                        fields = (entry.get("name"), entry.get("column"), entry.get("row"))
+                        if not all(isinstance(value, str) for value in fields):
+                            malformed_buildings = True
+                            continue
+                        name, col, row = (value.strip() for value in fields)
+                        if name and col in columns and row in rows:
                             valid_buildings.append((kind, name, col, row))
                         else:
                             malformed_buildings = True
@@ -8841,17 +9128,16 @@ class RBCCommunityMap(QMainWindow):
                     # A partial mover feed may be fetched again at the same
                     # revision. Replacing buildings twice would erase local
                     # discoveries learned after the first replacement.
-                    def comparable_revision(value):
-                        # A bad server clock must not block corrected snapshots.
-                        return _parse_server_timestamp(
-                            value, datetime.strptime(scrape_timestamp, "%Y-%m-%d %H:%M:%S")
-                        )
-
-                    building_revision = comparable_revision(server_last_updated)
+                    building_revision = snapshot_time
                     stored_revision = cursor.execute(
                         "SELECT setting_value FROM settings WHERE setting_name = 'locations_buildings_last_updated'"
                     ).fetchone()
-                    last_building_revision = comparable_revision(stored_revision[0]) if stored_revision else None
+                    # Recheck the stored fence only with a usable server clock.
+                    # Without one, a PC clock jump must not invalidate it.
+                    last_building_revision = (
+                        _parse_server_timestamp(stored_revision[0], now=trusted_now)
+                        if stored_revision else None
+                    )
                     # The exact revision already applied is a replay, even when
                     # its timestamp is untrusted (e.g. ahead of this clock), so
                     # it must not erase discoveries made since that apply.
@@ -8863,9 +9149,11 @@ class RBCCommunityMap(QMainWindow):
                         if isinstance(server_last_updated, str) and server_last_updated else set()
                     )
                     replayed = stored_revision is not None and stored_revision[0] in replay_markers
+                    # A usable response clock can invalidate the stored fence,
+                    # but it cannot give an undated snapshot a revision.
                     if not replayed and (
-                        building_revision is None or last_building_revision is None
-                        or building_revision > last_building_revision
+                        last_building_revision is None
+                        or (building_revision is not None and building_revision > last_building_revision)
                     ):
                         for table in building_tables:
                             cursor.execute(f"DELETE FROM {table}")
@@ -8896,8 +9184,24 @@ class RBCCommunityMap(QMainWindow):
                 # Partial snapshots cannot advance the shared mover watermark,
                 # and neither can an invalid or future timestamp, which would
                 # make every later cooldown look "not newer" and block recovery.
-                if (_parse_server_timestamp(server_last_updated) is not None
-                        and len(mover_sections) == len(MOVER_TABLES)):
+                # The cooldown skip also covers the buildings, so a snapshot
+                # with a missing or malformed buildings section can't advance
+                # it either; the next /refresh at that timestamp downloads it
+                # again. A well-formed section (even an empty one) is what the
+                # server holds at this timestamp, so it does advance, and an
+                # unchanged server isn't downloaded on every cooldown.
+                if snapshot_time is not None:
+                    for table in mover_sections:
+                        cursor.execute(
+                            """
+                            INSERT INTO settings (setting_name, setting_value) VALUES (?, ?)
+                            ON CONFLICT(setting_name) DO UPDATE SET setting_value = excluded.setting_value
+                            """,
+                            (MOVER_REVISION_SETTINGS[table], server_last_updated),
+                        )
+                if (snapshot_time is not None
+                        and len(mover_sections) == len(MOVER_TABLES)
+                        and isinstance(server_buildings, dict) and not malformed_buildings):
                     cursor.execute(
                         """
                         INSERT INTO settings (setting_name, setting_value)
@@ -8913,12 +9217,17 @@ class RBCCommunityMap(QMainWindow):
                 # at any point after the commit reloads first; a failed commit
                 # only costs one extra reload. Bump the generation on both sides
                 # of the commit so a reload that overlapped it, and may have read
-                # the old rows, can't settle the debt (AUD-057).
+                # the old rows, can't settle the debt (AUD-057). The lock is held
+                # across the commit, so no reload can settle the debt between
+                # the bumps while the old rows are still the committed ones.
+                # MAP_DATA_LOCK is a leaf lock: nothing that takes it touches
+                # SQLite while holding it, so taking it inside this write
+                # transaction can't deadlock; a UI reload at most waits for the
+                # commit.
                 with MAP_DATA_LOCK:
                     self._move_expiry_refresh_owed = True
                     self._map_data_generation = getattr(self, "_map_data_generation", 0) + 1
-                conn.commit()
-                with MAP_DATA_LOCK:
+                    conn.commit()
                     self._map_data_generation += 1
                     self._move_expiry_refresh_owed = True
                 logging.info(f"Database updated with {len(data.get('guilds', {}))} guilds and {len(data.get('shops', {}))} shops.")
@@ -8994,7 +9303,8 @@ class RBCCommunityMap(QMainWindow):
         character or destination.
 
         Returns False if the database could not be read, in which case the
-        in-memory map still holds its previous data.
+        in-memory map still holds its previous data, or if the minimap could
+        not be redrawn from the reloaded data.
         """
         try:
             (
@@ -9022,7 +9332,10 @@ class RBCCommunityMap(QMainWindow):
             if self.character_x is not None and self.character_y is not None:
                 self.update_minimap()
         except Exception as e:
-            logging.debug(f"Minimap redraw after refresh skipped: {e}")
+            # The data is loaded but not drawn: report it so a discovery keeps
+            # its reload owed and retries (CodeRabbit on #86).
+            logging.warning(f"Minimap redraw after refresh failed: {e}")
+            return False
         return True
 
     def get_locations_last_updated(self) -> str | None:
