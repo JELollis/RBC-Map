@@ -1202,7 +1202,8 @@ if TYPE_CHECKING:
 
         def apply_custom_css(self, css: str) -> None: ...
         def calculate_ap_cost(self, start, end) -> int: ...
-        def set_map_destination(self, character_id: int, coords: tuple[int, int]) -> None: ...
+        def set_map_destination(self, character_id: int, coords: tuple[int, int], *,
+                                expected_map_generation: int | None = None) -> bool: ...
         def switch_css_profile(self, profile_name: str) -> None: ...
         def update_minimap(self) -> None: ...
 
@@ -6451,16 +6452,27 @@ class RBCCommunityMap(QMainWindow):
             self.selected_character = None
             logging.warning("No characters available to set as default.")
 
-    def set_map_destination(self, character_id: int, coords: tuple[int, int]) -> None:
+    def set_map_destination(self, character_id: int, coords: tuple[int, int], *,
+                            expected_map_generation: int | None = None) -> bool:
         """Save a destination and refresh the route shown on the main map."""
+        statement = """
+            INSERT OR REPLACE INTO destinations (character_id, col, row, timestamp)
+            VALUES (?, ?, ?, datetime('now'))
+        """
         with sqlite3.connect(DB_PATH) as conn:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO destinations (character_id, col, row, timestamp)
-                VALUES (?, ?, ?, datetime('now'))
-                """,
-                (character_id, *coords),
-            )
+            if expected_map_generation is None:
+                conn.execute(statement, (character_id, *coords))
+            else:
+                # Match the map writer's lock order: reserve SQLite first,
+                # then validate and commit under the map generation lock.
+                conn.execute("BEGIN IMMEDIATE")
+                with MAP_DATA_LOCK:
+                    if (getattr(self, "_move_expiry_refresh_owed", False)
+                            or getattr(self, "_map_data_generation", 0) != expected_map_generation):
+                        conn.rollback()
+                        return False
+                    conn.execute(statement, (character_id, *coords))
+                    conn.commit()
 
         self.selected_route_label = None
         self.manual_route_selection = False
@@ -6469,6 +6481,7 @@ class RBCCommunityMap(QMainWindow):
         self.destination = tuple(coords)
         self.update_minimap()
         logging.info("Set destination for character %s to %s", character_id, coords)
+        return True
 
     def load_last_destination_for_character(self, character_id: int) -> None:
         """Load the last destination from the destinations table."""
@@ -9224,10 +9237,9 @@ class RBCCommunityMap(QMainWindow):
                 # the old rows, can't settle the debt (AUD-057). The lock is held
                 # across the commit, so no reload can settle the debt between
                 # the bumps while the old rows are still the committed ones.
-                # MAP_DATA_LOCK is a leaf lock: nothing that takes it touches
-                # SQLite while holding it, so taking it inside this write
-                # transaction can't deadlock; a UI reload at most waits for the
-                # commit.
+                # Acquire SQLite before MAP_DATA_LOCK, as destination saves do.
+                # No code waits for a SQLite transaction while holding this
+                # lock, so a UI reload at most waits for the commit.
                 with MAP_DATA_LOCK:
                     self._move_expiry_refresh_owed = True
                     self._map_data_generation = getattr(self, "_map_data_generation", 0) + 1
@@ -10866,6 +10878,7 @@ class SetDestinationDialog(QDialog):
         logging.debug("SetDestinationDialog initialized")
 
         self._picker_reload_pending = False
+        self._picker_map_generation = None
         self._build_ui()
         self._setup_timers()
         if self._populate_all_dropdowns() is False:
@@ -11013,9 +11026,15 @@ class SetDestinationDialog(QDialog):
 
     def _refresh_pending_destination_choices(self) -> None:
         """Catch up after the parent's retry has published current mappings."""
-        if (not getattr(self, "_picker_reload_pending", False) or not self.parent
-                or getattr(self.parent, "_move_expiry_refresh_owed", False)):
+        if not self.parent:
             return
+        with MAP_DATA_LOCK:
+            generation = getattr(self.parent, "_map_data_generation", 0)
+            owed = getattr(self.parent, "_move_expiry_refresh_owed", False)
+            if owed or generation != getattr(self, "_picker_map_generation", None):
+                self._picker_reload_pending = True
+            if not getattr(self, "_picker_reload_pending", False) or owed:
+                return
         dropdowns = (
             self.recent_destinations_dropdown, self.tavern_dropdown, self.bank_dropdown,
             self.transit_dropdown, self.shop_dropdown, self.guild_dropdown, self.poi_dropdown,
@@ -11032,14 +11051,27 @@ class SetDestinationDialog(QDialog):
                          if data is not None else box.findText(label))
                 if index >= 0:
                     box.setCurrentIndex(index)
+                elif box is self.recent_destinations_dropdown and isinstance(data, tuple) and len(data) == 2:
+                    # Keep an explicitly supplied or selected coordinate even
+                    # if it is not in the freshly read history.
+                    box.addItem(label, data)
+                    box.setCurrentIndex(box.count() - 1)
                 else:
                     box.setEditText(label)
         except Exception:
             logging.exception("Could not refresh destination choices after map reload")
             return
-        self._picker_reload_pending = complete is False
+        with MAP_DATA_LOCK:
+            self._picker_reload_pending = (
+                complete is False or getattr(self.parent, "_move_expiry_refresh_owed", False)
+                or getattr(self.parent, "_map_data_generation", 0) != generation
+            )
+            if not self._picker_reload_pending:
+                self._picker_map_generation = generation
 
     def _populate_all_dropdowns(self) -> bool:
+        with MAP_DATA_LOCK:
+            generation = getattr(self.parent, "_map_data_generation", 0)
         recent_loaded = self.populate_recent_destinations()
 
         if not self.parent:
@@ -11078,7 +11110,12 @@ class SetDestinationDialog(QDialog):
 
         # Direction
         self.populate_dropdown(self.directional_dropdown, ["On", "East", "South", "Southeast"], placeholder=self.DEST_PLACEHOLDER)
-        return recent_loaded is not False
+        with MAP_DATA_LOCK:
+            current = (not getattr(p, "_move_expiry_refresh_owed", False)
+                       and getattr(p, "_map_data_generation", 0) == generation)
+            if current:
+                self._picker_map_generation = generation
+        return current and recent_loaded is not False
 
     def _get_bank_display_items(self, p) -> list[str]:
         """
@@ -11253,7 +11290,15 @@ class SetDestinationDialog(QDialog):
             self.show_error_dialog("No Character", "Please select a character first.")
             return
 
-        coords = self.get_selected_destination()
+        self._refresh_pending_destination_choices()
+        with MAP_DATA_LOCK:
+            generation = getattr(self.parent, "_map_data_generation", 0)
+            stale = (getattr(self.parent, "_move_expiry_refresh_owed", False)
+                     or generation != getattr(self, "_picker_map_generation", None))
+            coords = None if stale else self.get_selected_destination()
+        if stale:
+            self.show_error_dialog("Location Data Updating", "Location data is still updating. Please try again.")
+            return
         if not coords:
             self.show_error_dialog("No Destination", "Please select a valid destination.")
             return
@@ -11261,7 +11306,10 @@ class SetDestinationDialog(QDialog):
         character_id = self.parent.selected_character["id"]
 
         try:
-            self.parent.set_map_destination(character_id, coords)
+            if self.parent.set_map_destination(character_id, coords, expected_map_generation=generation) is False:
+                self._picker_reload_pending = True
+                self.show_error_dialog("Location Data Updating", "Location data is still updating. Please try again.")
+                return
             self.accept()
 
         except sqlite3.Error as e:
@@ -11420,8 +11468,10 @@ class SetDestinationDialog(QDialog):
             # Step 3: Populate UI dropdowns
             status_label.setText("Step 3: Populating dropdowns...")
             QApplication.processEvents()
-            if self._populate_all_dropdowns() is False:
-                self._picker_reload_pending = True
+            complete = self._populate_all_dropdowns()
+            self._picker_reload_pending = complete is False or bool(
+                getattr(self.parent, "_move_expiry_refresh_owed", False)
+            )
 
             self.parent.update_minimap()
 
