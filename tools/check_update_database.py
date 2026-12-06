@@ -540,6 +540,106 @@ def refresh_reports_refused_revisions(_root: Path) -> None:
         assert app.fetch_and_merge_community_buildings.call_count == 2
 
 
+
+def refused_refresh_populates_destination_choices(_root: Path) -> None:
+    """A refused feed can still merge independent buildings and mover rows."""
+    from unittest.mock import Mock
+
+    update_data, update_ns = load_function("update_data")
+    update_ns["fetch_location_update"] = lambda **kwargs: {"shops": {}, "guilds": {}}
+    update_ns["QMessageBox"] = Mock()
+
+    class Combo:
+        def __init__(self):
+            self.items = []
+
+        def clear(self):
+            self.items.clear()
+
+        def addItem(self, item):
+            self.items.append(item)
+
+        def addItems(self, items):
+            self.items.extend(items)
+
+    parent = SimpleNamespace(
+        get_locations_last_updated=lambda: None,
+        update_database_with_json=Mock(return_value=False),
+        fetch_and_merge_community_buildings=Mock(return_value=1),
+        expire_moved_locations_now=Mock(),
+        taverns_coordinates={}, transits_coordinates={}, shops_coordinates={},
+        guilds_coordinates={}, places_of_interest_coordinates={}, user_buildings_coordinates={},
+        columns={}, rows={}, update_minimap=Mock(),
+    )
+
+    def reload_map():
+        parent.transits_coordinates["New Station"] = (2, 3)
+        parent.shops_coordinates["Accepted Shop"] = (4, 5)
+        return True
+
+    parent._reload_owed_map = Mock(side_effect=reload_map)
+    parent.update_data = lambda: update_data(parent)
+
+    tree = ast.parse(MAIN.read_text(encoding="utf-8"))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "SetDestinationDialog")
+    wanted = {"update_combo_boxes", "_populate_all_dropdowns", "populate_dropdown"}
+    nodes = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in wanted]
+    assert {n.name for n in nodes} == wanted
+    status = Mock()
+    status_dialog = Mock()
+    ns = {
+        "logging": logging, "QComboBox": object,
+        "QDialog": lambda _parent: status_dialog,
+        "QVBoxLayout": Mock(), "QLabel": lambda _text: status,
+        "QApplication": Mock(), "QTimer": Mock(),
+        "Qt": SimpleNamespace(Window=1, WindowTitleHint=2, WindowCloseButtonHint=4),
+        "visible_street_names": lambda names: list(names),
+    }
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MAIN), "exec"), ns)
+    picker = SimpleNamespace(
+        parent=parent, DEST_PLACEHOLDER="Select a destination",
+        populate_recent_destinations=Mock(), _get_bank_display_items=lambda _p: [],
+        show_error_dialog=Mock(),
+    )
+    for name in ("tavern", "transit", "shop", "guild", "poi", "user_building",
+                 "bank", "columns", "rows", "directional"):
+        setattr(picker, f"{name}_dropdown", Combo())
+    picker.populate_dropdown = ns["populate_dropdown"].__get__(picker)
+    picker._populate_all_dropdowns = ns["_populate_all_dropdowns"].__get__(picker)
+    ns["update_combo_boxes"](picker)
+
+    assert picker.transit_dropdown.items == ["Select a destination", "New Station"]
+    assert picker.shop_dropdown.items == ["Select a destination", "Accepted Shop"]
+    update_ns["QMessageBox"].warning.assert_called_once()
+    status.setText.assert_called_with("❌ Update failed.")
+    parent.fetch_and_merge_community_buildings.assert_called_once()
+    parent._reload_owed_map.assert_called_once()
+    parent.update_minimap.assert_not_called()
+    picker.show_error_dialog.assert_not_called()
+
+    # Reload may update mappings but report a redraw failure. Publish the
+    # loaded choices even though the map reload remains owed.
+    def reload_without_redraw():
+        parent.transits_coordinates["Second Station"] = (6, 7)
+        return False
+    parent._reload_owed_map.side_effect = reload_without_redraw
+    ns["update_combo_boxes"](picker)
+    assert picker.transit_dropdown.items == ["Select a destination", "New Station", "Second Station"]
+    assert update_ns["QMessageBox"].warning.call_count == 2
+    assert parent._reload_owed_map.call_count == 2
+
+    # A network failure before any reload leaves the current selection alone.
+    picker.transit_dropdown.items.append("Current selection")
+    def network_failure(**_kwargs):
+        raise FakeRequests.RequestException("offline")
+    update_ns["fetch_location_update"] = network_failure
+    ns["update_combo_boxes"](picker)
+    assert picker.transit_dropdown.items[-1] == "Current selection"
+    status.setText.assert_called_with("❌ Update failed.")
+    update_ns["QMessageBox"].critical.assert_called_once()
+    assert parent._reload_owed_map.call_count == 2
+
+
 def dialog_stops_before_success_path() -> None:
     source = MAIN.read_text(encoding="utf-8")
     guard = "if not self.parent.update_data():"
@@ -1962,6 +2062,7 @@ for case in (
     startup_close_waits_for_worker,
     manual_update_reports_database_failure,
     refresh_reports_refused_revisions,
+    refused_refresh_populates_destination_choices,
     startup_worker_reports_database_failure,
     missing_buildings_preserves_local_data,
     empty_buildings_preserves_local_data,

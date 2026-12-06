@@ -8777,6 +8777,7 @@ class RBCCommunityMap(QMainWindow):
         Returns:
             bool: True when the refresh and local merge succeed; otherwise False.
         """
+        self._update_data_reload_attempted = False
         try:
             # Runs on the UI thread, so cap both the legacy blind wait and the
             # v2 poll budget to ~5s; a slow scrape must not freeze the window
@@ -8794,6 +8795,7 @@ class RBCCommunityMap(QMainWindow):
             # Crowdsourced non-mover buildings are independent of the locations
             # cooldown, so always pull them; then refresh the map in one pass.
             self.fetch_and_merge_community_buildings(timeout=5)
+            self._update_data_reload_attempted = True
             self._reload_owed_map()  # stays owed (and is retried) unless current
             self.expire_moved_locations_now()  # re-arm for the new move time
             if not ok:
@@ -11310,6 +11312,10 @@ class SetDestinationDialog(QDialog):
         try:
             # Step 1: Trigger update
             if not self.parent.update_data():
+                # A refused snapshot may still have merged independent
+                # buildings or accepted some mover sections.
+                if getattr(self.parent, "_update_data_reload_attempted", False):
+                    self._populate_all_dropdowns()
                 status_label.setText("❌ Update failed.")
                 QApplication.processEvents()
                 QTimer.singleShot(2000, status_dialog.accept)
