@@ -20,6 +20,9 @@ from entry_point import main_path
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "release-build.yml"
 VALIDATION = ROOT / ".github" / "workflows" / "python-validation.yml"
+# The publish workflow derives its version from release-build.yml at the built
+# commit; a literal version in it would silently drift from RELEASE_VERSION.
+PUBLISH = ROOT / ".github" / "workflows" / "publish_release.yaml"
 SPEC = ROOT / "tools" / "packaging" / "rbc-map.spec"
 NSIS = ROOT / "tools" / "packaging" / "RBC Community Map.nsi"
 # Three- or four-part versions (1.0.5, 1.0.5.0), not two-part ones like 3.13 or 22.04.
@@ -48,7 +51,7 @@ def check_single_version_literal() -> str:
     text = WORKFLOW.read_text(encoding="utf-8")
     version = release_version(text)
     strays = stray_versions(WORKFLOW, text)
-    for path in (VALIDATION, SPEC, NSIS):
+    for path in (VALIDATION, PUBLISH, SPEC, NSIS):
         strays += stray_versions(path, path.read_text(encoding="utf-8", errors="replace"))
     # Check scripts may mention historical versions; they must not hard-code the entry point.
     for path in sorted((ROOT / "tools").glob("*.py")):

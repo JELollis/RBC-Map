@@ -1,0 +1,490 @@
+# Publishes the files built by "Release builds" (release-build.yml) as a GitHub
+# release. A merge to `release` is the go-ahead: that merge builds, and this
+# workflow publishes the result under the <version> tag, which it creates at the
+# exact commit that was built. Each platform's package and its SHA-256 file are
+# published together in one zip per platform, matching the earlier releases.
+#
+# GitHub only evaluates `workflow_run` from the default branch, so this file must
+# be merged there before it can trigger. A build that is out of scope (any branch
+# other than `release`) is skipped with a notice rather than failing, so ordinary
+# beta builds stay green.
+#
+# Nothing is published until every file has been uploaded and verified: the
+# release is assembled as a draft and only un-drafted at the end, and a re-run
+# reuses that draft instead of starting over.
+name: Publish release
+
+on:
+  workflow_run:
+    workflows: ["Release builds"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful Release builds workflow run ID
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# One publisher at a time. Two runs must never create or upload to the same
+# release concurrently, and cancel-in-progress stays false so a queued run can
+# never interrupt an upload that is in progress.
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    # A failed source run has nothing to publish. Every other rejection is
+    # decided inside the step so an ineligible build can report a notice.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      eligible: ${{ steps.source.outputs.eligible }}
+      run_id: ${{ steps.source.outputs.run_id }}
+      head_sha: ${{ steps.source.outputs.head_sha }}
+      version: ${{ steps.source.outputs.version }}
+      tag: ${{ steps.source.outputs.tag }}
+    steps:
+      - name: Validate source build and resolve release version
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+
+          # Ineligible, not broken: report it and let the run stay green.
+          skip() {
+            echo "::notice title=Release not published::$1"
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$WORKFLOW_REF" != "refs/heads/dev" && "$WORKFLOW_REF" != "refs/heads/release" ]]; then
+            echo "Run this workflow from dev or release; $WORKFLOW_REF is not a branch that publishes." >&2
+            exit 1
+          fi
+
+          if [[ ! "$REQUESTED_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "A numeric source run ID is required." >&2
+            exit 1
+          fi
+
+          run_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$REQUESTED_RUN_ID")"
+          workflow_name="$(jq -r '.name // ""' <<<"$run_json")"
+          workflow_path="$(jq -r '.path // ""' <<<"$run_json")"
+          status="$(jq -r '.status // ""' <<<"$run_json")"
+          conclusion="$(jq -r '.conclusion // ""' <<<"$run_json")"
+          build_event="$(jq -r '.event // ""' <<<"$run_json")"
+          source_branch="$(jq -r '.head_branch // ""' <<<"$run_json")"
+          build_sha="$(jq -r '.head_sha // ""' <<<"$run_json")"
+
+          if [[ "$workflow_name" != "Release builds" || "$workflow_path" != ".github/workflows/release-build.yml" ]]; then
+            echo "Run $REQUESTED_RUN_ID is not the repository's Release builds workflow." >&2
+            exit 1
+          fi
+          if [[ "$status" != "completed" || "$conclusion" != "success" ]]; then
+            echo "Source run $REQUESTED_RUN_ID must have completed successfully." >&2
+            exit 1
+          fi
+          if [[ ! "$build_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Source run has an invalid commit SHA." >&2
+            exit 1
+          fi
+
+          # Only a merge to release (or a dispatch from it) is a release.
+          case "$build_event" in
+            push|workflow_dispatch)
+              if [[ "$source_branch" != "release" ]]; then
+                skip "Only a build of the release branch publishes releases; this one ran on '$source_branch'."
+              fi
+              ;;
+            *)
+              echo "Unsupported source event: $build_event" >&2
+              exit 1
+              ;;
+          esac
+
+          # Read the version from the built commit, never from the default
+          # branch. The pattern tracks the `  RELEASE_VERSION: "x.y.z"` line
+          # that tools/check_release_version.py enforces in release-build.yml.
+          workflow_content="$(gh api \
+            "repos/$GITHUB_REPOSITORY/contents/.github/workflows/release-build.yml?ref=$build_sha" \
+            -H "Accept: application/vnd.github.raw")"
+          version="$(printf '%s\n' "$workflow_content" | sed -nE 's/^  RELEASE_VERSION: "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p')"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Could not resolve one valid RELEASE_VERSION from the source build workflow." >&2
+            exit 1
+          fi
+
+          # Releases are tagged with the bare version number, not a v-prefixed tag.
+          tag="$version"
+
+          # A tag that already exists must point at the commit that was built,
+          # which also catches a merge that did not bump RELEASE_VERSION.
+          tag_error="$RUNNER_TEMP/tag-error.txt"
+          if tagged_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha 2>"$tag_error")"; then
+            if [[ "$tagged_sha" != "$build_sha" ]]; then
+              echo "Tag $tag already points to $tagged_sha, not source commit $build_sha. Bump RELEASE_VERSION for a new release." >&2
+              exit 1
+            fi
+          elif ! grep -Fq "HTTP 404" "$tag_error"; then
+            cat "$tag_error" >&2
+            exit 1
+          fi
+
+          {
+            echo "eligible=true"
+            echo "run_id=$REQUESTED_RUN_ID"
+            echo "head_sha=$build_sha"
+            echo "version=$version"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: resolve
+    if: needs.resolve.outputs.eligible == 'true'
+    runs-on: ubuntu-latest
+    # Publishing is the only step that makes build output public. Add required
+    # reviewers to the `release` environment (Settings -> Environments) to gate
+    # it behind an approval; with no protection rules this is a no-op.
+    environment: release
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BUILD_SHA: ${{ needs.resolve.outputs.head_sha }}
+      RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+    steps:
+      - name: Download Windows installer artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: RBC-Map-windows-${{ needs.resolve.outputs.version }}
+          path: staging/windows
+          repository: ${{ github.repository }}
+          run-id: ${{ needs.resolve.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Download Debian package artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: RBC-Map-deb-${{ needs.resolve.outputs.version }}
+          path: staging/deb
+          repository: ${{ github.repository }}
+          run-id: ${{ needs.resolve.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Download macOS arm64 package artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: RBC-Map-macos-${{ needs.resolve.outputs.version }}-arm64
+          path: staging/macos-arm64
+          repository: ${{ github.repository }}
+          run-id: ${{ needs.resolve.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Download macOS x86_64 package artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: RBC-Map-macos-${{ needs.resolve.outputs.version }}-x86_64
+          path: staging/macos-x86_64
+          repository: ${{ github.repository }}
+          run-id: ${{ needs.resolve.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Download RPM package artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: RBC-Map-rpm-${{ needs.resolve.outputs.version }}
+          path: staging/rpm
+          repository: ${{ github.repository }}
+          run-id: ${{ needs.resolve.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Download Arch package artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: RBC-Map-arch-${{ needs.resolve.outputs.version }}
+          path: staging/arch
+          repository: ${{ github.repository }}
+          run-id: ${{ needs.resolve.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify build identity and assemble release zips
+        run: |
+          set -euo pipefail
+          mkdir -p staging/assets
+
+          fail() {
+            echo "$1" >&2
+            exit 1
+          }
+
+          require_file() {
+            [[ -f "$1" ]] || fail "Expected release file is missing: $1"
+          }
+
+          verify_build_sha() {
+            local directory="$1"
+            local marker="$directory/BUILD-SHA.txt"
+            require_file "$marker"
+            [[ "$(tr -d '\r\n' < "$marker")" == "$BUILD_SHA" ]] \
+              || fail "Artifact $directory was not built from $BUILD_SHA."
+          }
+
+          for platform in windows deb macos-arm64 macos-x86_64 rpm arch; do
+            verify_build_sha "staging/$platform"
+          done
+
+          verify_checksum() {
+            local directory="$1"
+            local checksum="$2"
+            ( cd "$directory" && sha256sum --check "$checksum" ) \
+              || fail "Checksum verification failed for $directory/$checksum."
+          }
+
+          # One zip per platform, holding that package and its SHA-256 file, the
+          # same shape the earlier releases were published in.
+          make_zip() {
+            local zip="$1"
+            shift
+            rm -f "$zip"
+            # ZIP stores modification times even with -X. Use a fixed UTC
+            # timestamp so downloading the same inputs again gives the same ZIP.
+            TZ=UTC touch -m -t 198001010000.00 -- "$@"
+            TZ=UTC zip -jXq "$zip" "$@" || fail "Could not create $zip."
+            local count
+            count="$(unzip -Z1 "$zip" | wc -l)"
+            [[ "$count" -eq "$#" ]] || fail "$zip must hold exactly $# files (found $count)."
+          }
+
+          windows="staging/windows"
+          windows_installer="RBC-Map-Installer-${RELEASE_VERSION}.exe"
+          require_file "$windows/$windows_installer"
+          require_file "$windows/$windows_installer.sha256"
+          verify_checksum "$windows" "$windows_installer.sha256"
+          make_zip "staging/assets/RBC-Map-windows-${RELEASE_VERSION}.zip" \
+            "$windows/$windows_installer" "$windows/$windows_installer.sha256"
+
+          deb="staging/deb"
+          deb_package="RBC-Map-${RELEASE_VERSION}-amd64.deb"
+          require_file "$deb/$deb_package"
+          require_file "$deb/$deb_package.sha256"
+          verify_checksum "$deb" "$deb_package.sha256"
+          make_zip "staging/assets/RBC-Map-deb-${RELEASE_VERSION}.zip" \
+            "$deb/$deb_package" "$deb/$deb_package.sha256"
+
+          for arch in arm64 x86_64; do
+            macos="staging/macos-$arch"
+            dmg="RBC-Map-${RELEASE_VERSION}-macos-${arch}.dmg"
+            require_file "$macos/$dmg"
+            require_file "$macos/$dmg.sha256"
+            verify_checksum "$macos" "$dmg.sha256"
+            make_zip "staging/assets/RBC-Map-macos-${RELEASE_VERSION}-${arch}.zip" \
+              "$macos/$dmg" "$macos/$dmg.sha256"
+          done
+
+          shopt -s nullglob
+
+          rpm="staging/rpm"
+          rpm_packages=("$rpm"/*.rpm)
+          rpm_checksum="RBC-Map-${RELEASE_VERSION}-rpm.sha256"
+          [[ ${#rpm_packages[@]} -gt 0 ]] || fail "No RPM package was found in $rpm."
+          for package in "${rpm_packages[@]}"; do
+            [[ "${package##*/}" == *"$RELEASE_VERSION"* ]] \
+              || fail "RPM package ${package##*/} is not version $RELEASE_VERSION."
+          done
+          require_file "$rpm/$rpm_checksum"
+          verify_checksum "$rpm" "$rpm_checksum"
+          make_zip "staging/assets/RBC-Map-rpm-${RELEASE_VERSION}.zip" \
+            "$rpm/$rpm_checksum" "${rpm_packages[@]}"
+
+          arch_dir="staging/arch"
+          arch_packages=("$arch_dir"/*.pkg.tar.zst)
+          arch_checksum="RBC-Map-${RELEASE_VERSION}-arch.sha256"
+          [[ ${#arch_packages[@]} -gt 0 ]] || fail "No Arch package was found in $arch_dir."
+          for package in "${arch_packages[@]}"; do
+            [[ "${package##*/}" == *"$RELEASE_VERSION"* ]] \
+              || fail "Arch package ${package##*/} is not version $RELEASE_VERSION."
+          done
+          require_file "$arch_dir/$arch_checksum"
+          verify_checksum "$arch_dir" "$arch_checksum"
+          make_zip "staging/assets/RBC-Map-arch-${RELEASE_VERSION}.zip" \
+            "$arch_dir/$arch_checksum" "${arch_packages[@]}"
+
+          duplicates="$(find staging/assets -maxdepth 1 -type f -printf '%f\n' | sort | uniq -d)"
+          [[ -z "$duplicates" ]] || fail "Artifact filenames collide: $duplicates"
+          count="$(find staging/assets -maxdepth 1 -type f | wc -l)"
+          [[ "$count" -eq 6 ]] || fail "Expected six release zips, found $count."
+
+      - name: Prepare the draft release
+        id: release
+        run: |
+          set -euo pipefail
+
+          fail() {
+            echo "$1" >&2
+            exit 1
+          }
+
+          tag_error="$RUNNER_TEMP/tag-error.txt"
+          tag_exists=false
+          if tagged_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha 2>"$tag_error")"; then
+            if [[ "$tagged_sha" != "$BUILD_SHA" ]]; then
+              echo "Tag $RELEASE_TAG points to $tagged_sha, not source commit $BUILD_SHA." >&2
+              exit 1
+            fi
+            tag_exists=true
+          elif ! grep -Fq "HTTP 404" "$tag_error"; then
+            cat "$tag_error" >&2
+            exit 1
+          fi
+
+          find_release() {
+            # The authenticated list includes drafts whose tags do not yet exist.
+            # Prefer the published release if a draft also uses the same tag.
+            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              | jq -c --arg tag "$RELEASE_TAG" \
+                  '[.[][] | select(.tag_name == $tag)] | sort_by(.draft) | .[0] // empty'
+          }
+
+          release_json="$(find_release)"
+          if [[ -n "$release_json" ]]; then
+            if [[ "$(jq -r '.prerelease' <<<"$release_json")" != "false" ]]; then
+              echo "Refusing to add release files to prerelease $RELEASE_TAG." >&2
+              exit 1
+            fi
+            if [[ "$(jq -r '.draft' <<<"$release_json")" == "true" ]]; then
+              mode=draft
+              if [[ "$tag_exists" != "true" ]]; then
+                # A draft has not created its tag yet; the tag is created at
+                # target_commitish when the draft is published.
+                target="$(jq -r '.target_commitish // ""' <<<"$release_json")"
+                if [[ "$target" != "$BUILD_SHA" ]]; then
+                  echo "Draft release $RELEASE_TAG would create tag $RELEASE_TAG at '$target', not source commit $BUILD_SHA." >&2
+                  exit 1
+                fi
+              fi
+              echo "Resuming the existing draft release $RELEASE_TAG; its notes are kept."
+            else
+              mode=published
+              if [[ "$tag_exists" != "true" ]]; then
+                echo "Release $RELEASE_TAG is published but tag $RELEASE_TAG is missing." >&2
+                exit 1
+              fi
+              echo "Release $RELEASE_TAG is already published; only missing files will be added."
+            fi
+          else
+            mode=draft
+            notes_file="$RUNNER_TEMP/release-notes.md"
+            rm -f "$notes_file"
+            # A hand-written body wins; otherwise fall back to generated notes.
+            if gh api "repos/$GITHUB_REPOSITORY/contents/docs/releases/${RELEASE_VERSION}.md?ref=$BUILD_SHA" \
+                 -H "Accept: application/vnd.github.raw" > "$notes_file" 2>/dev/null && [[ -s "$notes_file" ]]; then
+              echo "Using docs/releases/${RELEASE_VERSION}.md as the release notes."
+            else
+              rm -f "$notes_file"
+              echo "No docs/releases/${RELEASE_VERSION}.md; generating notes from commits."
+            fi
+            if [[ -s "$notes_file" ]]; then
+              notes_args=(--notes-file "$notes_file")
+            else
+              notes_args=(--generate-notes)
+            fi
+
+            if [[ "$tag_exists" == "true" ]]; then
+              gh release create "$RELEASE_TAG" \
+                --repo "$GITHUB_REPOSITORY" \
+                --draft \
+                --title "🗺️ RBC Map v${RELEASE_VERSION}" \
+                "${notes_args[@]}" \
+                || fail "Could not create draft release $RELEASE_TAG."
+            else
+              gh release create "$RELEASE_TAG" \
+                --repo "$GITHUB_REPOSITORY" \
+                --draft \
+                --target "$BUILD_SHA" \
+                --title "🗺️ RBC Map v${RELEASE_VERSION}" \
+                "${notes_args[@]}" \
+                || fail "Could not create draft release $RELEASE_TAG."
+            fi
+            release_json="$(find_release)"
+          fi
+
+          release_id="$(jq -r '.id // empty' <<<"$release_json")"
+          [[ "$release_id" =~ ^[0-9]+$ ]] || fail "Could not resolve the release ID for $RELEASE_TAG."
+          {
+            echo "release_id=$release_id"
+            echo "mode=$mode"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload missing release files
+        env:
+          RELEASE_ID: ${{ steps.release.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          assets_url="repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100"
+          asset_data="$(gh api "$assets_url")"
+          compare_dir="$RUNNER_TEMP/existing-assets"
+
+          while IFS= read -r file; do
+            name="${file##*/}"
+            existing="$(jq -c --arg name "$name" '[.[] | select(.name == $name)][0] // empty' <<<"$asset_data")"
+            if [[ -z "$existing" ]]; then
+              gh release upload "$RELEASE_TAG" "$file" --repo "$GITHUB_REPOSITORY"
+              asset_data="$(gh api "$assets_url")"
+              continue
+            fi
+
+            local_digest="sha256:$(sha256sum "$file" | awk '{print $1}')"
+            existing_digest="$(jq -r '.digest // ""' <<<"$existing")"
+            if [[ -z "$existing_digest" ]]; then
+              # Assets uploaded before digests were reported carry none; compare
+              # the bytes instead of refusing to continue.
+              mkdir -p "$compare_dir"
+              gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+                --pattern "$name" --dir "$compare_dir" >/dev/null
+              existing_digest="sha256:$(sha256sum "$compare_dir/$name" | awk '{print $1}')"
+            fi
+            if [[ "$existing_digest" != "$local_digest" ]]; then
+              echo "Release file $name already exists with different content; refusing to replace it." >&2
+              exit 1
+            fi
+            echo "Release file already present and identical: $name"
+          done < <(find staging/assets -maxdepth 1 -type f -print | sort)
+
+      - name: Verify release files and publish
+        env:
+          RELEASE_ID: ${{ steps.release.outputs.release_id }}
+          MODE: ${{ steps.release.outputs.mode }}
+        run: |
+          set -euo pipefail
+          assets_url="repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100"
+          asset_data="$(gh api "$assets_url")"
+
+          missing=""
+          while IFS= read -r file; do
+            name="${file##*/}"
+            if [[ -z "$(jq -r --arg name "$name" '[.[] | select(.name == $name)][0] // empty' <<<"$asset_data")" ]]; then
+              missing="$missing $name"
+            fi
+          done < <(find staging/assets -maxdepth 1 -type f -print | sort)
+          [[ -z "$missing" ]] || { echo "Release $RELEASE_TAG is missing files:$missing" >&2; exit 1; }
+
+          count="$(find staging/assets -maxdepth 1 -type f | wc -l)"
+          if [[ "$MODE" == "draft" ]]; then
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+            [[ "$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq .draft)" == "false" ]] \
+              || { echo "Release $RELEASE_TAG is still a draft after publishing." >&2; exit 1; }
+            [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)" == "$BUILD_SHA" ]] \
+              || { echo "Tag $RELEASE_TAG does not point at source commit $BUILD_SHA." >&2; exit 1; }
+            echo "Published $RELEASE_TAG with $count files."
+          else
+            echo "Release $RELEASE_TAG was already published; all $count files are present."
+          fi
