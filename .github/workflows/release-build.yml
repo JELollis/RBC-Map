@@ -3,8 +3,12 @@ name: Release builds
 on:
   workflow_dispatch:
   push:
-    tags:
-      - "v*"
+    # A merge to release is the go-ahead for a release: it builds, then
+    # publish_release.yaml publishes the result under the <version> tag, which
+    # it creates at the commit built here. Re-run this workflow to rebuild a
+    # release (the publish workflow follows the re-run).
+    branches:
+      - release
 
 permissions:
   contents: read
