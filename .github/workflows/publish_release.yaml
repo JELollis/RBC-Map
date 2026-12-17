@@ -11,7 +11,9 @@
 #
 # Nothing is published until every file has been uploaded and verified: the
 # release is assembled as a draft and only un-drafted at the end, and a re-run
-# reuses that draft instead of starting over.
+# reuses that draft instead of starting over. The tag is created only after
+# assets are uploaded and checked; if final publication fails, retry the same
+# build to reuse its verified tag and draft.
 name: Publish release
 
 on:
@@ -130,10 +132,33 @@ jobs:
           # Releases are tagged with the bare version number, not a v-prefixed tag.
           tag="$version"
 
-          # A tag that already exists must point at the commit that was built,
+          # A tag that already exists must resolve to the commit that was built,
           # which also catches a merge that did not bump RELEASE_VERSION.
           tag_error="$RUNNER_TEMP/tag-error.txt"
-          if tagged_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha 2>"$tag_error")"; then
+          resolve_tag_commit() {
+            local object_sha="$1"
+            local object_type="$2"
+            local tag_json
+            while [[ "$object_type" == "tag" ]]; do
+              tag_json="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$object_sha")" || return 1
+              object_sha="$(jq -r '.object.sha // ""' <<<"$tag_json")"
+              object_type="$(jq -r '.object.type // ""' <<<"$tag_json")"
+            done
+            [[ "$object_type" == "commit" && "$object_sha" =~ ^[0-9a-f]{40}$ ]] \
+              || { echo "Tag $tag does not resolve to a commit." >&2; return 1; }
+            printf '%s\n' "$object_sha"
+          }
+
+          if tag_ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" 2>"$tag_error")"; then
+            object_sha="$(jq -r '.object.sha // ""' <<<"$tag_ref")"
+            object_type="$(jq -r '.object.type // ""' <<<"$tag_ref")"
+            if ! tagged_sha="$(resolve_tag_commit "$object_sha" "$object_type" 2>"$tag_error")"; then
+              if [[ ! -s "$tag_error" ]]; then
+                echo "Could not resolve tag $tag." > "$tag_error"
+              fi
+              cat "$tag_error" >&2
+              exit 1
+            fi
             if [[ "$tagged_sha" != "$build_sha" ]]; then
               echo "Tag $tag already points to $tagged_sha, not source commit $build_sha. Bump RELEASE_VERSION for a new release." >&2
               exit 1
@@ -333,9 +358,32 @@ jobs:
             exit 1
           }
 
+          resolve_tag_commit() {
+            local object_sha="$1"
+            local object_type="$2"
+            local tag_json
+            while [[ "$object_type" == "tag" ]]; do
+              tag_json="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$object_sha")" || return 1
+              object_sha="$(jq -r '.object.sha // ""' <<<"$tag_json")"
+              object_type="$(jq -r '.object.type // ""' <<<"$tag_json")"
+            done
+            [[ "$object_type" == "commit" && "$object_sha" =~ ^[0-9a-f]{40}$ ]] \
+              || { echo "Tag $RELEASE_TAG does not resolve to a commit." >&2; return 1; }
+            printf '%s\n' "$object_sha"
+          }
+
           tag_error="$RUNNER_TEMP/tag-error.txt"
           tag_exists=false
-          if tagged_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha 2>"$tag_error")"; then
+          if tag_ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" 2>"$tag_error")"; then
+            object_sha="$(jq -r '.object.sha // ""' <<<"$tag_ref")"
+            object_type="$(jq -r '.object.type // ""' <<<"$tag_ref")"
+            if ! tagged_sha="$(resolve_tag_commit "$object_sha" "$object_type" 2>"$tag_error")"; then
+              if [[ ! -s "$tag_error" ]]; then
+                echo "Could not resolve tag $RELEASE_TAG." > "$tag_error"
+              fi
+              cat "$tag_error" >&2
+              exit 1
+            fi
             if [[ "$tagged_sha" != "$BUILD_SHA" ]]; then
               echo "Tag $RELEASE_TAG points to $tagged_sha, not source commit $BUILD_SHA." >&2
               exit 1
@@ -360,24 +408,19 @@ jobs:
               echo "Refusing to add release files to prerelease $RELEASE_TAG." >&2
               exit 1
             fi
-            if [[ "$(jq -r '.draft' <<<"$release_json")" == "true" ]]; then
-              mode=draft
-              if [[ "$tag_exists" != "true" ]]; then
-                # A draft has not created its tag yet; the tag is created at
-                # target_commitish when the draft is published.
-                target="$(jq -r '.target_commitish // ""' <<<"$release_json")"
-                if [[ "$target" != "$BUILD_SHA" ]]; then
-                  echo "Draft release $RELEASE_TAG would create tag $RELEASE_TAG at '$target', not source commit $BUILD_SHA." >&2
-                  exit 1
-                fi
-              fi
-              echo "Resuming the existing draft release $RELEASE_TAG; its notes are kept."
-            else
-              mode=published
-              if [[ "$tag_exists" != "true" ]]; then
-                echo "Release $RELEASE_TAG is published but tag $RELEASE_TAG is missing." >&2
+            if [[ "$tag_exists" != "true" ]]; then
+              target="$(jq -r '.target_commitish // ""' <<<"$release_json")"
+              if [[ "$target" != "$BUILD_SHA" ]]; then
+                echo "Release $RELEASE_TAG would create tag $RELEASE_TAG at '$target', not source commit $BUILD_SHA." >&2
                 exit 1
               fi
+            fi
+            if [[ "$(jq -r '.draft' <<<"$release_json")" == "true" ]]; then
+              mode=draft
+              echo "Resuming the existing draft release $RELEASE_TAG; its notes are kept."
+            else
+              [[ "$tag_exists" == "true" ]] || fail "Published release $RELEASE_TAG has no tag."
+              mode=published
               echo "Release $RELEASE_TAG is already published; only missing files will be added."
             fi
           else
@@ -398,22 +441,13 @@ jobs:
               notes_args=(--generate-notes)
             fi
 
-            if [[ "$tag_exists" == "true" ]]; then
-              gh release create "$RELEASE_TAG" \
-                --repo "$GITHUB_REPOSITORY" \
-                --draft \
-                --title "🗺️ RBC Map v${RELEASE_VERSION}" \
-                "${notes_args[@]}" \
-                || fail "Could not create draft release $RELEASE_TAG."
-            else
-              gh release create "$RELEASE_TAG" \
-                --repo "$GITHUB_REPOSITORY" \
-                --draft \
-                --target "$BUILD_SHA" \
-                --title "🗺️ RBC Map v${RELEASE_VERSION}" \
-                "${notes_args[@]}" \
-                || fail "Could not create draft release $RELEASE_TAG."
-            fi
+            gh release create "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft \
+              --target "$BUILD_SHA" \
+              --title "🗺️ RBC Map v${RELEASE_VERSION}" \
+              "${notes_args[@]}" \
+              || fail "Could not create draft release $RELEASE_TAG."
             release_json="$(find_release)"
           fi
 
@@ -477,12 +511,68 @@ jobs:
           done < <(find staging/assets -maxdepth 1 -type f -print | sort)
           [[ -z "$missing" ]] || { echo "Release $RELEASE_TAG is missing files:$missing" >&2; exit 1; }
 
+          resolve_tag_commit() {
+            local object_sha="$1"
+            local object_type="$2"
+            local tag_json
+            while [[ "$object_type" == "tag" ]]; do
+              tag_json="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$object_sha")" || return 1
+              object_sha="$(jq -r '.object.sha // ""' <<<"$tag_json")"
+              object_type="$(jq -r '.object.type // ""' <<<"$tag_json")"
+            done
+            [[ "$object_type" == "commit" && "$object_sha" =~ ^[0-9a-f]{40}$ ]] \
+              || { echo "Tag $RELEASE_TAG does not resolve to a commit." >&2; return 1; }
+            printf '%s\n' "$object_sha"
+          }
+
+          ensure_tag() {
+            local tag_ref object_sha object_type tagged_sha
+            local tag_error="$RUNNER_TEMP/tag-error.txt"
+            local verify_error="$RUNNER_TEMP/tag-verify-error.txt"
+            if ! tag_ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" 2>"$verify_error")"; then
+              if ! grep -Fq "HTTP 404" "$verify_error"; then
+                cat "$verify_error" >&2
+                return 1
+              fi
+              if [[ "$MODE" != "draft" ]]; then
+                echo "Published release $RELEASE_TAG has no tag." >&2
+                return 1
+              fi
+              if ! gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                -f "ref=refs/tags/$RELEASE_TAG" \
+                -f "sha=$BUILD_SHA" >/dev/null 2>"$tag_error"; then
+                if ! grep -Fq "HTTP 422" "$tag_error"; then
+                  cat "$tag_error" >&2
+                  return 1
+                fi
+              fi
+              if ! tag_ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" 2>"$verify_error")"; then
+                cat "$tag_error" "$verify_error" >&2
+                return 1
+              fi
+            fi
+            object_sha="$(jq -r '.object.sha // ""' <<<"$tag_ref")"
+            object_type="$(jq -r '.object.type // ""' <<<"$tag_ref")"
+            tagged_sha="$(resolve_tag_commit "$object_sha" "$object_type")" || return 1
+            [[ "$tagged_sha" == "$BUILD_SHA" ]] \
+              || { echo "Tag $RELEASE_TAG points to $tagged_sha, not source commit $BUILD_SHA." >&2; return 1; }
+          }
+
           count="$(find staging/assets -maxdepth 1 -type f | wc -l)"
+          ensure_tag || { echo "Could not create or verify tag $RELEASE_TAG." >&2; exit 1; }
           if [[ "$MODE" == "draft" ]]; then
             gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
             [[ "$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq .draft)" == "false" ]] \
               || { echo "Release $RELEASE_TAG is still a draft after publishing." >&2; exit 1; }
-            [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)" == "$BUILD_SHA" ]] \
+            tag_ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG")"
+            object_sha="$(jq -r '.object.sha // ""' <<<"$tag_ref")"
+            object_type="$(jq -r '.object.type // ""' <<<"$tag_ref")"
+            while [[ "$object_type" == "tag" ]]; do
+              tag_json="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$object_sha")"
+              object_sha="$(jq -r '.object.sha // ""' <<<"$tag_json")"
+              object_type="$(jq -r '.object.type // ""' <<<"$tag_json")"
+            done
+            [[ "$object_type" == "commit" && "$object_sha" == "$BUILD_SHA" ]] \
               || { echo "Tag $RELEASE_TAG does not point at source commit $BUILD_SHA." >&2; exit 1; }
             echo "Published $RELEASE_TAG with $count files."
           else
