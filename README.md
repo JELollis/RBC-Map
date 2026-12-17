@@ -1,6 +1,6 @@
 # RBC Community Map Application
 
-**Current development version: 1.0.6** · **Latest stable release: 1.0.5** ([release branch](https://github.com/JELollis/RBC-Map/tree/version/1.0.5)) · [Repository](https://github.com/JELollis/RBC-Map) · [Changelog](Changelog.md)
+**Current version: 1.0.6** · **Latest release: 1.0.6** ([release branch](https://github.com/JELollis/RBC-Map/tree/release)) · [Repository](https://github.com/JELollis/RBC-Map) · [Changelog](Changelog.md)
 
 RBC Community Map is a Python desktop companion for **Vampires! The Dark Alleyway** in [RavenBlack City](https://quiz.ravenblack.net/blood.pl). It combines an interactive minimap, character management, community-maintained location information, and in-game planning tools.
 
@@ -111,7 +111,7 @@ For macOS, unzip the `arm64` download for Apple Silicon or the `x86_64` download
 Intel, then open the `.dmg` inside it.
 On Debian-based Linux, unzip the downloaded package and install the `.deb` inside it
 with `sudo apt install ./RBC-Map-<version>-amd64.deb`, where `<version>` is the release
-you downloaded (for example `1.0.5`), so APT can resolve the system runtime dependencies.
+you downloaded (for example `1.0.6`), so APT can resolve the system runtime dependencies.
 
 ```bash
 python main_1.0.6.py
@@ -194,12 +194,12 @@ Reporter credit is a separate, optional checkbox in the same dialog where you ag
 
 ## Versions and branches
 
-> **Looking for a stable build?** Use [`release`](https://github.com/JELollis/RBC-Map/tree/release) or the latest [release](https://github.com/JELollis/RBC-Map/releases). `dev` is the **beta** branch — it holds the newest work and may be less stable. `release` is the **stable** branch, and every numbered release is based on `release`.
+> `dev` and `release` currently point to the same 1.0.6 source. Use `release` for published builds and `dev` for ongoing integration.
 
 | Branch | Contents |
 | --- | --- |
-| `dev` | **Beta.** Active development, currently on 1.0.6 (`main_1.0.6.py`); bug fixes and feature work merge here through pull requests. |
-| `release` | **Stable.** Receives release candidates from `version/<number>` branches through pull requests; each merge is tagged `v<number>`. All releases are based on `release`. |
+| `dev` | Ongoing integration; currently on 1.0.6 (`main_1.0.6.py`), the same source as `release`. |
+| `release` | Published-build branch; currently on the same 1.0.6 source as `dev`. |
 | [`version/1.0.5`](https://github.com/JELollis/RBC-Map/tree/version/1.0.5) | Release 1.0.5 (`main_1.0.5.py`), the first release with packaged installers. |
 | [`version/1.0.0`](https://github.com/JELollis/RBC-Map/tree/version/1.0.0) | Release 1.0.0 (`main_1.0.0.py`). |
 | `version/0.7.1` … `version/0.13.3.0` | Archived PySide6 versions. |
@@ -211,7 +211,7 @@ Each `version/<number>` branch holds that version as `main_<number>.py`, with a
 README and changelog for that version. Branches are snapshots for reference and
 are not maintained.
 
-The `version/1.0.5` branch is the latest fixed release snapshot, while `dev` moves on as new work lands in `main_1.0.6.py`. Version tags and [releases](https://github.com/JELollis/RBC-Map/releases) mark published builds from `release`.
+Version tags and [releases](https://github.com/JELollis/RBC-Map/releases) mark published builds from `release`.
 
 ## Repository layout
 
