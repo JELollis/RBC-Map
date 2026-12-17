@@ -370,37 +370,6 @@ jobs:
             printf '%s\n' "$object_sha"
           }
 
-          ensure_tag() {
-            [[ "$tag_exists" == "true" ]] && return 0
-
-            tag_error="$RUNNER_TEMP/tag-error.txt"
-            verify_error="$RUNNER_TEMP/tag-verify-error.txt"
-            if ! gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
-              -f "ref=refs/tags/$RELEASE_TAG" \
-              -f "sha=$BUILD_SHA" >/dev/null 2>"$tag_error"; then
-              # A concurrent creator may have won; accept 422 only if the
-              # subsequent ref check proves it created this exact build tag.
-              if ! grep -Fq "HTTP 422" "$tag_error"; then
-                cat "$tag_error" >&2
-                return 1
-              fi
-            fi
-
-            if ! tag_ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" 2>"$verify_error")"; then
-              cat "$tag_error" "$verify_error" >&2
-              return 1
-            fi
-            object_sha="$(jq -r '.object.sha // ""' <<<"$tag_ref")"
-            object_type="$(jq -r '.object.type // ""' <<<"$tag_ref")"
-            if ! tagged_sha="$(resolve_tag_commit "$object_sha" "$object_type" 2>"$verify_error")"; then
-              cat "$verify_error" >&2
-              return 1
-            fi
-            [[ "$tagged_sha" == "$BUILD_SHA" ]] \
-              || fail "Tag $RELEASE_TAG points to $tagged_sha after creation, not source commit $BUILD_SHA."
-            tag_exists=true
-          }
-
           tag_error="$RUNNER_TEMP/tag-error.txt"
           tag_exists=false
           if tag_ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" 2>"$tag_error")"; then
@@ -448,10 +417,10 @@ jobs:
               mode=draft
               echo "Resuming the existing draft release $RELEASE_TAG; its notes are kept."
             else
+              [[ "$tag_exists" == "true" ]] || fail "Published release $RELEASE_TAG has no tag."
               mode=published
               echo "Release $RELEASE_TAG is already published; only missing files will be added."
             fi
-            ensure_tag || fail "Could not create or verify tag $RELEASE_TAG."
           else
             mode=draft
             notes_file="$RUNNER_TEMP/release-notes.md"
@@ -470,10 +439,10 @@ jobs:
               notes_args=(--generate-notes)
             fi
 
-            ensure_tag || fail "Could not create or verify tag $RELEASE_TAG."
             gh release create "$RELEASE_TAG" \
               --repo "$GITHUB_REPOSITORY" \
               --draft \
+              --target "$BUILD_SHA" \
               --title "🗺️ RBC Map v${RELEASE_VERSION}" \
               "${notes_args[@]}" \
               || fail "Could not create draft release $RELEASE_TAG."
@@ -540,8 +509,55 @@ jobs:
           done < <(find staging/assets -maxdepth 1 -type f -print | sort)
           [[ -z "$missing" ]] || { echo "Release $RELEASE_TAG is missing files:$missing" >&2; exit 1; }
 
+          resolve_tag_commit() {
+            local object_sha="$1"
+            local object_type="$2"
+            local tag_json
+            while [[ "$object_type" == "tag" ]]; do
+              tag_json="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$object_sha")" || return 1
+              object_sha="$(jq -r '.object.sha // ""' <<<"$tag_json")"
+              object_type="$(jq -r '.object.type // ""' <<<"$tag_json")"
+            done
+            [[ "$object_type" == "commit" && "$object_sha" =~ ^[0-9a-f]{40}$ ]] \
+              || { echo "Tag $RELEASE_TAG does not resolve to a commit." >&2; return 1; }
+            printf '%s\n' "$object_sha"
+          }
+
+          ensure_tag() {
+
+
+            tag_error="$RUNNER_TEMP/tag-error.txt"
+            verify_error="$RUNNER_TEMP/tag-verify-error.txt"
+            if ! gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f "ref=refs/tags/$RELEASE_TAG" \
+              -f "sha=$BUILD_SHA" >/dev/null 2>"$tag_error"; then
+              # A concurrent creator may have won; accept 422 only if the
+              # subsequent ref check proves it created this exact build tag.
+              if ! grep -Fq "HTTP 422" "$tag_error"; then
+                cat "$tag_error" >&2
+                return 1
+              fi
+            fi
+
+            if ! tag_ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" 2>"$verify_error")"; then
+              cat "$tag_error" "$verify_error" >&2
+              return 1
+            fi
+            object_sha="$(jq -r '.object.sha // ""' <<<"$tag_ref")"
+            object_type="$(jq -r '.object.type // ""' <<<"$tag_ref")"
+            if ! tagged_sha="$(resolve_tag_commit "$object_sha" "$object_type" 2>"$verify_error")"; then
+              cat "$verify_error" >&2
+              return 1
+            fi
+            [[ "$tagged_sha" == "$BUILD_SHA" ]] \
+              || { echo "Tag $RELEASE_TAG points to $tagged_sha after creation, not source commit $BUILD_SHA." >&2; return 1; }
+            tag_exists=true
+          }
+
+          tag_exists=false
           count="$(find staging/assets -maxdepth 1 -type f | wc -l)"
           if [[ "$MODE" == "draft" ]]; then
+            ensure_tag || { echo "Could not create or verify tag $RELEASE_TAG." >&2; exit 1; }
             gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
             [[ "$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq .draft)" == "false" ]] \
               || { echo "Release $RELEASE_TAG is still a draft after publishing." >&2; exit 1; }
