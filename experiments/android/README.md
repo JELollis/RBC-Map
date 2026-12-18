@@ -18,6 +18,25 @@ From this directory, in a Python virtual environment:
 Install the resulting debug APK with adb install -r PATH_TO_APK.
 Do not distribute it as a production release.
 
+## Android SDK baseline
+
+Minimum supported OS: Android 12 (API 31), ARM64. Qt 6.11 supports API 28–36:
+https://doc.qt.io/qtforpython-6.11/overviews/qtdoc-supported-platforms.html
+
+The generated buildozer.spec must contain the following under [app]:
+
+    android.minapi = 31
+
+Use the deployment tool's generated configuration and retain its pinned
+python-for-android revision. If regenerating the spec, reapply the minimum.
+Before installing or publishing any APK, verify the actual manifest:
+
+    apkanalyzer manifest min-sdk PATH_TO_APK
+
+The result must be 31. This is a documented build requirement, not a claim
+that the current deployment tool automatically applies it. Do not release
+an APK until the manifest and both devices have been checked.
+
 ## Device acceptance
 
 - Galaxy S26 and Tab S6: launch, rotate, resize (including DeX if available).
