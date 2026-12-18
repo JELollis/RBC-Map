@@ -4,6 +4,20 @@ This is a standalone Qt Widgets smoke test, not a port of the playable RBC Map.
 It intentionally does not load accounts, production databases, or game services.
 The desktop 1.0.6 source is unchanged.
 
+## Linux Mint host setup
+
+Run from this directory:
+
+    bash install_requirements.sh
+    source .venv/bin/activate
+
+The installer uses sudo for apt only and installs Python packages in a local
+virtual environment. It assumes a current Ubuntu-based Mint release with
+OpenJDK 21 available. SDK/NDK and matching Android wheels remain explicit
+prerequisites; the installer reports missing paths rather than guessing versions
+or accepting SDK licenses on your behalf. Follow the pinned Qt deployment docs.
+The installer has not yet been run on Mint.
+
 ## Build on Linux
 
 Use matching PySide6 and Shiboken Android aarch64 wheels and host PySide6
