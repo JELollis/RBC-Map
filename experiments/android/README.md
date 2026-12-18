@@ -7,7 +7,7 @@ The desktop 1.0.6 source is unchanged.
 ## Build on Linux
 
 Use matching PySide6 and Shiboken Android aarch64 wheels and host PySide6
-(version 6.11.2 baseline), JDK 17, and the SDK/NDK required by that Qt release.
+(version 6.11.2 baseline), JDK 21 (subject to the pinned deployment tool requirements), and the SDK/NDK required by the PySide6 deployment tool. Check 16 KB native library alignment for newer devices.
 See https://doc.qt.io/qtforpython-6.11/deployment/deployment-pyside6-android-deploy.html.
 
 From this directory, in a Python virtual environment:
@@ -20,12 +20,13 @@ Do not distribute it as a production release.
 
 ## Android SDK baseline
 
-Minimum supported OS: Android 12 (API 31), ARM64. Qt 6.11 supports API 28–36:
+Minimum supported OS: Android 9 (API 28), ARM64. Target Android 16 (API 36), the highest OS listed by Qt 6.11; newer OS versions require device testing. Qt 6.11 supports API 28–36:
 https://doc.qt.io/qtforpython-6.11/overviews/qtdoc-supported-platforms.html
 
 The generated buildozer.spec must contain the following under [app]:
 
-    android.minapi = 31
+    android.minapi = 28
+    android.api = 36
 
 Use the deployment tool's generated configuration and retain its pinned
 python-for-android revision. If regenerating the spec, reapply the minimum.
@@ -33,7 +34,7 @@ Before installing or publishing any APK, verify the actual manifest:
 
     apkanalyzer manifest min-sdk PATH_TO_APK
 
-The result must be 31. This is a documented build requirement, not a claim
+Also run `apkanalyzer manifest target-sdk PATH_TO_APK`. The results must be 28 and 36 respectively. If the pinned PySide6 deployment tool cannot build against API 36, stop and resolve the toolchain mismatch rather than silently lowering the target. This is a documented build requirement, not a claim
 that the current deployment tool automatically applies it. Do not release
 an APK until the manifest and both devices have been checked.
 
