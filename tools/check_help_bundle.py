@@ -37,6 +37,7 @@ EXPORTS = (
 HHP = "RBC Community Map Help.hhp"
 HHC = "RBC Community Map Help.hhc"
 
+
 class PageScan(HTMLParser):
     """Fragment targets, images and in-page links from a page's start tags.
 
@@ -46,11 +47,13 @@ class PageScan(HTMLParser):
     """
 
     def __init__(self) -> None:
+        # noinspection PyArgumentEqualDefault
         super().__init__(convert_charrefs=True)
         self.targets: set[str] = set()
         self.images: set[str] = set()
         self.links: set[str] = set()
 
+    # noinspection PyMissingOrEmptyDocstring
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         values = {name: value or "" for name, value in attrs}
         if values.get("id"):
@@ -65,6 +68,7 @@ class PageScan(HTMLParser):
 
 
 def scan_page(html: str) -> PageScan:
+    """Collect links and anchors from a help page."""
     scan = PageScan()
     scan.feed(html)
     scan.close()
@@ -108,14 +112,17 @@ def exact_exists(path: Path) -> bool:
 
 
 def read_text(path: Path) -> str:
+    """Decode a help asset for validation."""
     return path.read_text(encoding="utf-8", errors="replace")
 
 
 def source_ids(html: str) -> set[str]:
+    """Collect the identifiers available as help link targets."""
     return scan_page(html).targets
 
 
 def check_sources(errors: list[str]) -> tuple[dict[str, str], str]:
+    """Validate source pages and their cross-references."""
     documents: dict[str, str] = {}
     for name in SOURCES:
         path = HELP / name
@@ -138,10 +145,12 @@ def check_sources(errors: list[str]) -> tuple[dict[str, str], str]:
             if anchor and anchor not in anchors_by_document.get(name, set()):
                 errors.append(f"{name}: link target does not exist: {href}")
 
+    # noinspection PyTypeChecker
     return anchors_by_document, documents.get(SOURCES[0], "")
 
 
 def check_project_files(errors: list[str], anchors: dict[str, set[str]]) -> None:
+    """Check the files used to build the help bundle."""
     hhp = HELP / HHP
     if not hhp.is_file():
         errors.append(f"{HHP}: missing project file")
@@ -161,7 +170,10 @@ def check_project_files(errors: list[str], anchors: dict[str, set[str]]) -> None
     if not hhc.is_file():
         errors.append(f"{HHC}: missing contents file")
         return
-    for value in re.findall(r'<param name="Local" value="([^"]+)"', read_text(hhc)):
+    topics = re.findall(
+        r'<param name="Local" value="(?P<topic>[^"]+)"', read_text(hhc)
+    )
+    for value in topics:
         page, _, anchor = value.partition("#")
         if page == "":
             errors.append(f"{HHC}: empty topic target: {value}")
@@ -174,6 +186,7 @@ def check_project_files(errors: list[str], anchors: dict[str, set[str]]) -> None
 
 
 def current_version() -> str | None:
+    """Read the application version used to verify bundled help."""
     entries = sorted(ROOT.glob("main_*.py"))
     if len(entries) != 1:
         return None
@@ -181,12 +194,15 @@ def current_version() -> str | None:
 
 
 def check_exports(errors: list[str], version: str | None) -> None:
+    """Verify the packaged help exports against the current sources."""
     for name in EXPORTS:
         path = HELP / name
         if not path.is_file():
             errors.append(f"{name}: missing export")
         elif path.stat().st_size < 100_000:
-            errors.append(f"{name}: export looks truncated ({path.stat().st_size} bytes)")
+            errors.append(
+                f"{name}: export looks truncated ({path.stat().st_size} bytes)"
+            )
         elif name == EXPORTS[0] and path.read_bytes()[:8] != b"ITSF\x03\x00\x00\x00":
             # The compiled topics are compressed, so their text and version can
             # only be read by a CHM decompressor that CI does not have. The
@@ -197,9 +213,18 @@ def check_exports(errors: list[str], version: str | None) -> None:
     if docx.is_file():
         try:
             with zipfile.ZipFile(docx) as archive:
+                # noinspection PyArgumentEqualDefault
                 document = archive.read("word/document.xml").decode("utf-8", "replace")
-                anchors = set(re.findall(r'<w:hyperlink[^>]*w:anchor="([^"]+)"', document))
-                bookmarks = set(re.findall(r'w:bookmarkStart [^>]*w:name="([^"]+)"', document))
+                anchors = set(
+                    re.findall(
+                        r'<w:hyperlink[^>]*w:anchor="(?P<anchor>[^"]+)"', document
+                    )
+                )
+                bookmarks = set(
+                    re.findall(
+                        r'w:bookmarkStart [^>]*w:name="(?P<name>[^"]+)"', document
+                    )
+                )
                 for anchor in sorted(anchors - bookmarks):
                     errors.append(f"{EXPORTS[1]}: link to missing bookmark: {anchor}")
                 media = [n for n in archive.namelist() if n.startswith("word/media/")]
@@ -219,27 +244,47 @@ def check_exports(errors: list[str], version: str | None) -> None:
                     errors.append(f"{EXPORTS[3]}: mimetype is not the first entry")
                 elif archive.getinfo("mimetype").compress_type != zipfile.ZIP_STORED:
                     errors.append(f"{EXPORTS[3]}: mimetype is compressed")
-                container = archive.read("META-INF/container.xml") if "META-INF/container.xml" in names else b""
+                container = (
+                    archive.read("META-INF/container.xml")
+                    if "META-INF/container.xml" in names
+                    else b""
+                )
                 if epub_rootfile(container, names) is None:
-                    errors.append(f"{EXPORTS[3]}: package document is missing or unreadable")
+                    errors.append(
+                        f"{EXPORTS[3]}: package document is missing or unreadable"
+                    )
                 pages = [n for n in names if n.endswith((".html", ".xhtml"))]
-                bodies = {page: archive.read(page).decode("utf-8", "replace") for page in pages}
+                # noinspection PyArgumentEqualDefault
+                bodies = {
+                    page: archive.read(page).decode("utf-8", "replace")
+                    for page in pages
+                }
                 anchors = {page: source_ids(body) for page, body in bodies.items()}
                 text = "".join(bodies.values())
                 for page, body in bodies.items():
-                    for target in re.findall(r'(?:href|src)="([^"]+)"', body):
+                    for target in re.findall(r'(?:href|src)="(?P<target>[^"]+)"', body):
                         if re.match(r"[a-z]+:", target):
                             continue
                         # Resolve from the linking page's directory and compare the
                         # whole entry: endswith() would accept "map.xhtml" whenever
                         # "community-map.xhtml" exists, and skip fragments entirely.
                         wanted, _, fragment = target.partition("#")
-                        entry = page if not wanted else epub_entry(page, unquote(wanted))
+                        entry = (
+                            page if not wanted else epub_entry(page, unquote(wanted))
+                        )
                         if entry not in names:
-                            errors.append(f"{EXPORTS[3]}: link to missing entry: {target}")
+                            errors.append(
+                                f"{EXPORTS[3]}: link to missing entry: {target}"
+                            )
                             continue
-                        if fragment and entry in anchors and unquote(fragment) not in anchors[entry]:
-                            errors.append(f"{EXPORTS[3]}: link to missing anchor: {target}")
+                        if (
+                                fragment
+                                and entry in anchors
+                                and unquote(fragment) not in anchors[entry]
+                        ):
+                            errors.append(
+                                f"{EXPORTS[3]}: link to missing anchor: {target}"
+                            )
                 if version and version not in text:
                     errors.append(f"{EXPORTS[3]}: does not carry version {version}")
         except zipfile.BadZipFile:
@@ -249,9 +294,9 @@ def check_exports(errors: list[str], version: str | None) -> None:
     if pdf.is_file() and version:
         raw = pdf.read_bytes()
         text = b""
-        for match in re.finditer(rb"stream\r?\n(.*?)endstream", raw, re.S):
+        for match in re.finditer(rb"stream\r?\n(?P<data>.*?)endstream", raw, re.S):
             try:
-                text += zlib.decompress(match.group(1))
+                text += zlib.decompress(match.group("data"))
             except zlib.error:
                 continue
         if version.encode() not in text:
@@ -259,8 +304,10 @@ def check_exports(errors: list[str], version: str | None) -> None:
 
 
 def main() -> int:
+    """Run the help bundle regression checks."""
     errors: list[str] = []
     anchors, _ = check_sources(errors)
+    # noinspection PyTypeChecker
     check_project_files(errors, anchors)
     check_exports(errors, current_version())
 

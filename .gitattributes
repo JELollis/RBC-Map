@@ -1,5 +1,5 @@
 # Auto detect text files and perform LF normalization
-* text=auto
+* text=auto eol=lf
 
 # Compiled help and screenshots are binary: a line-ending rewrite would corrupt them.
 *.chm -text

@@ -7,6 +7,8 @@ them against temporary folders.
 Usage: python tools/check_legacy_migration.py [path/to/main_<version>.py]
 Exits non-zero on the first failure.
 """
+
+from typing import Any
 import ast
 import logging
 import os
@@ -20,38 +22,67 @@ from entry_point import main_path
 
 ROOT = Path(__file__).resolve().parent.parent
 MAIN = Path(sys.argv[1]) if len(sys.argv) > 1 else main_path()
-WANTED = {"_connect_read_only", "_count_characters", "_mark_migration_done",
-          "_copy_if_absent", "migrate_legacy_data", "remove_persistent_browser_cookies",
-          "_legacy_sessions_dirs", "_secure_data_permissions"}
+WANTED = {
+    "_connect_read_only",
+    "_count_characters",
+    "_mark_migration_done",
+    "_copy_if_absent",
+    "migrate_legacy_data",
+    "remove_persistent_browser_cookies",
+    "_legacy_sessions_dirs",
+    "_secure_data_permissions",
+}
 
 
 def load_functions():
+    """Extract migration helpers without running application startup."""
     tree = ast.parse(MAIN.read_text(encoding="utf-8"))
-    nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in WANTED]
+    nodes = [
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in WANTED
+    ]
     assert {n.name for n in nodes} == WANTED, f"missing functions in {MAIN.name}"
-    # Default arguments reference module globals; bind placeholders, tests pass real values.
-    ns = {"Path": Path, "os": os, "shutil": shutil, "sqlite3": sqlite3, "logging": logging,
-          "APP_DIR": Path("unused"), "DATA_DIR": Path("unused"), "SESSIONS_DIR": Path("unused"),
-          "LEGACY_SESSIONS_DIRS": [],
-          "LEGACY_DB_NAME": "rbc_map_data.db",
-          "LEGACY_MIGRATION_MARKER": ".legacy-migration-done"}
+    # Default arguments reference module globals; bind placeholders, tests pass real
+    # values.
+    ns: dict[str, Any] = {
+        "Path": Path,
+        "os": os,
+        "shutil": shutil,
+        "sqlite3": sqlite3,
+        "logging": logging,
+        "APP_DIR": Path("unused"),
+        "DATA_DIR": Path("unused"),
+        "SESSIONS_DIR": Path("unused"),
+        "LEGACY_SESSIONS_DIRS": [],
+        "LEGACY_DB_NAME": "rbc_map_data.db",
+        "LEGACY_MIGRATION_MARKER": ".legacy-migration-done",
+    }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MAIN), "exec"), ns)
-    return (ns["migrate_legacy_data"], ns["_count_characters"],
-            ns["remove_persistent_browser_cookies"], ns["_legacy_sessions_dirs"],
-            ns["_secure_data_permissions"])
+    return (
+        ns["migrate_legacy_data"],
+        ns["_count_characters"],
+        ns["remove_persistent_browser_cookies"],
+        ns["_legacy_sessions_dirs"],
+        ns["_secure_data_permissions"],
+    )
 
 
 def make_db(path: Path, characters: list[str]):
+    """Seed a legacy database with the supplied character names."""
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
-    conn.execute("CREATE TABLE characters (id INTEGER PRIMARY KEY, name TEXT, password TEXT)")
-    conn.executemany("INSERT INTO characters (name, password) VALUES (?, '')",
-                     [(c,) for c in characters])
+    conn.execute(
+        "CREATE TABLE characters (id INTEGER PRIMARY KEY, name TEXT, password TEXT)"
+    )
+    conn.executemany(
+        "INSERT INTO characters (name, password) VALUES (?, '')",
+        [(c,) for c in characters],
+    )
     conn.commit()
     conn.close()
 
 
 def names(path: Path):
+    """Read character names in a stable order for migration assertions."""
     conn = sqlite3.connect(path)
     try:
         return sorted(r[0] for r in conn.execute("SELECT name FROM characters"))
@@ -59,6 +90,7 @@ def names(path: Path):
         conn.close()
 
 
+# noinspection PyMissingOrEmptyDocstring
 def run(name, fn):
     with tempfile.TemporaryDirectory() as tmp:
         fn(Path(tmp))
@@ -68,11 +100,13 @@ def run(name, fn):
 migrate, count, remove_cookie_store, legacy_dirs_fn, secure_perms = load_functions()
 
 
+# noinspection PyMissingOrEmptyDocstring
 def fresh_install_no_legacy(t: Path):
     assert migrate(t / "new", [t / "app/sessions"]) is None
     assert not (t / "new").exists()
 
 
+# noinspection PyMissingOrEmptyDocstring
 def migrates_root_sessions(t: Path):
     make_db(t / "app/sessions/rbc_map_data.db", ["Alice"])
     (t / "app/sessions/profile").mkdir()
@@ -80,11 +114,14 @@ def migrates_root_sessions(t: Path):
     msg = migrate(t / "new", [t / "app/sessions", t / "app/testing/sessions"])
     assert msg and "Migrated" in msg, msg
     assert names(t / "new/rbc_map_data.db") == ["Alice"]
-    assert not (t / "new/profile/Cookies").exists(), "legacy Chromium cookies must not be copied"
+    assert not (t / "new/profile/Cookies").exists(), (
+        "legacy Chromium cookies must not be copied"
+    )
     assert names(t / "app/sessions/rbc_map_data.db") == ["Alice"], "original changed"
     assert not (t / "new/rbc_map_data.db.migrating").exists()
 
 
+# noinspection PyMissingOrEmptyDocstring
 def prefers_newest_legacy(t: Path):
     make_db(t / "app/sessions/rbc_map_data.db", ["Old"])
     make_db(t / "app/testing/sessions/rbc_map_data.db", ["Newer"])
@@ -93,6 +130,7 @@ def prefers_newest_legacy(t: Path):
     assert names(t / "new/rbc_map_data.db") == ["Newer"]
 
 
+# noinspection PyMissingOrEmptyDocstring
 def replaces_empty_new_db_with_backup(t: Path):
     make_db(t / "app/sessions/rbc_map_data.db", ["Alice"])
     make_db(t / "new/rbc_map_data.db", [])  # created by an earlier 1.0.0 launch
@@ -102,6 +140,7 @@ def replaces_empty_new_db_with_backup(t: Path):
     assert (t / "new/rbc_map_data.db.pre-migration").is_file()
 
 
+# noinspection PyMissingOrEmptyDocstring
 def keeps_existing_profile_files(t: Path):
     make_db(t / "app/sessions/rbc_map_data.db", ["Alice"])
     (t / "app/sessions/profile").mkdir()
@@ -112,11 +151,16 @@ def keeps_existing_profile_files(t: Path):
     (t / "new/profile/Cookies").write_text("current")
     msg = migrate(t / "new", [t / "app/sessions"])
     assert msg and "Migrated" in msg, msg
-    assert (t / "new/profile/Cookies").read_text() == "current", "existing profile file overwritten"
-    assert (t / "new/profile/Preferences").read_text() == "legacy-prefs", "missing file not copied"
+    assert (t / "new/profile/Cookies").read_text() == "current", (
+        "existing profile file overwritten"
+    )
+    assert (t / "new/profile/Preferences").read_text() == "legacy-prefs", (
+        "missing file not copied"
+    )
     assert names(t / "new/rbc_map_data.db") == ["Alice"]
 
 
+# noinspection PyMissingOrEmptyDocstring
 def keeps_populated_new_db(t: Path):
     make_db(t / "app/sessions/rbc_map_data.db", ["Alice"])
     make_db(t / "new/rbc_map_data.db", ["Bob"])
@@ -124,17 +168,20 @@ def keeps_populated_new_db(t: Path):
     assert names(t / "new/rbc_map_data.db") == ["Bob"]
 
 
+# noinspection PyMissingOrEmptyDocstring
 def second_run_is_noop(t: Path):
     make_db(t / "app/sessions/rbc_map_data.db", ["Alice"])
     migrate(t / "new", [t / "app/sessions"])
     assert migrate(t / "new", [t / "app/sessions"]) is None
 
 
+# noinspection PyMissingOrEmptyDocstring
 def same_dir_is_ignored(t: Path):
     make_db(t / "s/rbc_map_data.db", ["Alice"])
     assert migrate(t / "s", [t / "s"]) is None
 
 
+# noinspection PyMissingOrEmptyDocstring
 def corrupt_legacy_db_is_skipped(t: Path):
     # A legacy database that is not readable SQLite has no characters to
     # migrate, so it is skipped without copying or settling the marker.
@@ -146,10 +193,12 @@ def corrupt_legacy_db_is_skipped(t: Path):
     assert not (t / "new/.legacy-migration-done").exists()
 
 
+# noinspection PyMissingOrEmptyDocstring
 def failure_leaves_no_partial_db(t: Path):
     make_db(t / "app/sessions/rbc_map_data.db", ["Alice"])
     real_copytree = shutil.copytree
 
+    # noinspection PyMissingOrEmptyDocstring,PyUnusedParameter
     def failing_copytree(*args, **kwargs):
         raise OSError("simulated copy failure")
 
@@ -164,6 +213,7 @@ def failure_leaves_no_partial_db(t: Path):
     assert not (t / "new/.legacy-migration-done").exists()
 
 
+# noinspection PyMissingOrEmptyDocstring
 def delete_characters(path: Path):
     conn = sqlite3.connect(path)
     conn.execute("DELETE FROM characters")
@@ -171,6 +221,7 @@ def delete_characters(path: Path):
     conn.close()
 
 
+# noinspection PyMissingOrEmptyDocstring
 def deleted_characters_stay_deleted(t: Path):
     make_db(t / "app/sessions/rbc_map_data.db", ["Alice"])
     migrate(t / "new", [t / "app/sessions"])
@@ -179,6 +230,7 @@ def deleted_characters_stay_deleted(t: Path):
     assert names(t / "new/rbc_map_data.db") == [], "deleted characters came back"
 
 
+# noinspection PyMissingOrEmptyDocstring
 def populated_target_settles_migration(t: Path):
     # Characters created in 1.0.0 before this fix, later all deleted.
     make_db(t / "app/sessions/rbc_map_data.db", ["Alice"])
@@ -190,6 +242,7 @@ def populated_target_settles_migration(t: Path):
     assert names(t / "new/rbc_map_data.db") == []
 
 
+# noinspection PyMissingOrEmptyDocstring
 def unreadable_target_is_kept(t: Path):
     make_db(t / "app/sessions/rbc_map_data.db", ["Alice"])
     (t / "new").mkdir()
@@ -198,6 +251,7 @@ def unreadable_target_is_kept(t: Path):
     assert (t / "new/rbc_map_data.db").read_bytes().startswith(b"not a database")
 
 
+# noinspection PyMissingOrEmptyDocstring
 def reserved_characters_in_paths(t: Path):
     legacy = t / "app #1 %20/sessions"
     make_db(legacy / "rbc_map_data.db", ["Alice"])
@@ -211,12 +265,14 @@ def reserved_characters_in_paths(t: Path):
     assert names(t / "tgt #3/rbc_map_data.db") == ["Bob"]
 
 
+# noinspection PyMissingOrEmptyDocstring
 def empty_legacy_does_not_replace_new_db(t: Path):
     make_db(t / "app/sessions/rbc_map_data.db", [])
     make_db(t / "new/rbc_map_data.db", [])
     assert migrate(t / "new", [t / "app/sessions"]) is None
 
 
+# noinspection PyMissingOrEmptyDocstring
 def newest_empty_legacy_loses_to_older_populated(t: Path):
     # A newer but empty legacy DB must not beat an older populated one,
     # even when the target exists but holds no characters.
@@ -229,6 +285,7 @@ def newest_empty_legacy_loses_to_older_populated(t: Path):
     assert names(t / "new/rbc_map_data.db") == ["Alice"]
 
 
+# noinspection PyMissingOrEmptyDocstring
 def empty_legacy_is_not_migrated(t: Path):
     # With no populated legacy DB there is nothing to copy or settle.
     make_db(t / "app/sessions/rbc_map_data.db", [])
@@ -237,6 +294,7 @@ def empty_legacy_is_not_migrated(t: Path):
     assert not (t / "new/.legacy-migration-done").exists()
 
 
+# noinspection PyMissingOrEmptyDocstring
 def interrupted_profile_copy_is_repaired(t: Path):
     # A leftover .migrating file from a killed copy is replaced cleanly.
     make_db(t / "app/sessions/rbc_map_data.db", ["Alice"])
@@ -250,6 +308,7 @@ def interrupted_profile_copy_is_repaired(t: Path):
     assert not (t / "new/profile/Preferences.migrating").exists()
 
 
+# noinspection PyMissingOrEmptyDocstring
 def schema_less_target_is_migrated(t: Path):
     # A 0-byte or table-less target is empty, not unreadable.
     make_db(t / "app/sessions/rbc_map_data.db", ["Alice"])
@@ -275,7 +334,10 @@ def windows_install_dirs_are_scanned(t: Path):
     src = t / "Program Files" / "RBC-Map" / "sessions"
     local = t / "Local"
     make_db(src / "rbc_map_data.db", ["Carol"])
-    saved = {k: os.environ.get(k) for k in ("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)")}
+    saved = {
+        k: os.environ.get(k)
+        for k in ("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)")
+    }
     try:
         os.environ["LOCALAPPDATA"] = str(t / "Local")
         os.environ["ProgramFiles"] = str(t / "Program Files")
@@ -334,9 +396,11 @@ def windows_install_dirs_are_scanned(t: Path):
     assert names(t / "new2/rbc_map_data.db") == ["Dave"]
     # Legacy sources are read-only: both source databases stay unchanged.
     assert names(src / "rbc_map_data.db") == ["Carol"], "Program Files source modified"
-    assert names(legacy_x86 / "rbc_map_data.db") == ["Dave"], "Program Files (x86) source modified"
+    assert names(legacy_x86 / "rbc_map_data.db") == ["Dave"], (
+        "Program Files (x86) source modified"
+    )
 
-    # UAC-virtualized install: VirtualStore competies with the Program Files
+    # UAC-virtualized install: VirtualStore competes with the Program Files
     # databases; the newest populated DB wins, as at real startup.
     vsrc = virtual / "Program Files (x86)" / "RBC Community Map" / "sessions"
     make_db(vsrc / "rbc_map_data.db", ["Eve"])
@@ -368,13 +432,18 @@ def posix_data_permissions_are_private(t: Path):
         os.chmod(path, 0o644)
     secure_perms(data_dir, sessions)
     for path in (data_dir, sessions):
-        assert stat.S_IMODE(path.stat().st_mode) == 0o700, oct(stat.S_IMODE(path.stat().st_mode))
+        assert stat.S_IMODE(path.stat().st_mode) == 0o700, oct(
+            stat.S_IMODE(path.stat().st_mode)
+        )
     for path in sessions.iterdir():
         if path.name.startswith("rbc_map_data.db"):
-            assert stat.S_IMODE(path.stat().st_mode) == 0o600, f"{path.name}: {oct(stat.S_IMODE(path.stat().st_mode))}"
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600, (
+                f"{path.name}: {oct(stat.S_IMODE(path.stat().st_mode))}"
+            )
     assert stat.S_IMODE(other.stat().st_mode) == 0o644, "unrelated files untouched"
 
 
+# noinspection PyMissingOrEmptyDocstring
 def removes_old_cookie_store(t: Path):
     sessions = t / "new"
     sessions.mkdir(parents=True)
@@ -387,20 +456,29 @@ def removes_old_cookie_store(t: Path):
     assert not list((sessions / "Network").glob("Cookies*"))
 
 
-for case in [fresh_install_no_legacy, migrates_root_sessions, prefers_newest_legacy,
-             replaces_empty_new_db_with_backup, keeps_existing_profile_files,
-             keeps_populated_new_db, second_run_is_noop,
-             same_dir_is_ignored, corrupt_legacy_db_is_skipped,
-             failure_leaves_no_partial_db,
-             deleted_characters_stay_deleted, populated_target_settles_migration,
-             unreadable_target_is_kept, reserved_characters_in_paths,
-             empty_legacy_does_not_replace_new_db,
-             newest_empty_legacy_loses_to_older_populated,
-             empty_legacy_is_not_migrated,
-             interrupted_profile_copy_is_repaired,
-             schema_less_target_is_migrated,
-             windows_install_dirs_are_scanned,
-             posix_data_permissions_are_private,
-             removes_old_cookie_store]:
+for case in [
+    fresh_install_no_legacy,
+    migrates_root_sessions,
+    prefers_newest_legacy,
+    replaces_empty_new_db_with_backup,
+    keeps_existing_profile_files,
+    keeps_populated_new_db,
+    second_run_is_noop,
+    same_dir_is_ignored,
+    corrupt_legacy_db_is_skipped,
+    failure_leaves_no_partial_db,
+    deleted_characters_stay_deleted,
+    populated_target_settles_migration,
+    unreadable_target_is_kept,
+    reserved_characters_in_paths,
+    empty_legacy_does_not_replace_new_db,
+    newest_empty_legacy_loses_to_older_populated,
+    empty_legacy_is_not_migrated,
+    interrupted_profile_copy_is_repaired,
+    schema_less_target_is_migrated,
+    windows_install_dirs_are_scanned,
+    posix_data_permissions_are_private,
+    removes_old_cookie_store,
+]:
     run(case.__name__, case)
 print("all legacy-migration checks passed")

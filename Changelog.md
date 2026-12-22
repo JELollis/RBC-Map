@@ -18,7 +18,8 @@ files and are less detailed than later entries.
 
 **💡 Summary**
 
-Version 0.1.0 of the RBCMap app is a functional prototype built with tkinter, focusing on a minimap interface and manual street navigation using dropdowns and zooming. This version is highly procedural and uses no class-based structure.
+Version 0.1.0 of the RBCMap app is a functional prototype built with tkinter, focusing on a minimap interface and manual
+street navigation using dropdowns and zooming. This version is highly procedural and uses no class-based structure.
 
 **🧩 Key Features in 0.1.0**
 
@@ -42,7 +43,6 @@ Dropdowns for selecting a specific N-S and E-W intersection.
 “Go” button jumps the map to that location via go_to_location().
 
 📌 Map Refresh & Extra Buttons
-Buttons included:
 
 “Refresh Map” – calls update_minimap().
 
@@ -52,7 +52,8 @@ Buttons included:
 
 **📦 Placeholder Functions**
 
-Functions like open_webpage(), open_discord(), and set_destination() exist but are unimplemented — suggesting planned features like building editing, community integration, and character destination logic.
+Functions like open_webpage(), open_discord(), and set_destination() exist but are unimplemented — suggesting planned
+features like building editing, community integration, and character destination logic.
 
 **🛠️ Utilities**
 
@@ -75,11 +76,14 @@ Initial zoom logic and bounds checking are in place for stability.
 ## Version 0.2.0 — Data-driven landmark overlays
 
 🚀 Summary
-Version 0.2.0 introduces data-driven enhancements to the map rendering logic and begins to externalize key configuration data, indicating a move toward modularity and semantic enrichment of the map. It remains procedural and GUI-based, using tkinter, but introduces data overlay logic and better street metadata.
+Version 0.2.0 introduces data-driven enhancements to the map rendering logic and begins to externalize key configuration
+data, indicating a move toward modularity and semantic enrichment of the map. It remains procedural and GUI-based, using
+tkinter, but introduces data overlay logic and better street metadata.
 
 📌 Key Enhancements Over 0.1.0
+
 1. Landmark Overlays
-Introduced color-coding for specific locations:
+   Introduced color-coding for specific locations:
 
 blue → Banks
 
@@ -92,28 +96,31 @@ gray → Normal intersections
 Determined by checking (ns_street, ew_street) membership in banks, pubs, and transits.
 
 2. Data Externalization
-New import: from variables import *
+   New import: from variables import *
 
 Suggests landmark data (banks, pubs, transits) now reside in a separate variables.py module.
 
 Moves away from hardcoding everything in main, enabling easier expansion/maintenance.
 
 3. Visual Refinement
-Changed alley color from blue → black, clearly separating structural roads from data-flagged locations.
+   Changed alley color from blue → black, clearly separating structural roads from data-flagged locations.
 
 Cleaned up layout by switching label order in dropdowns to N-S first, then E-W (likely for readability).
 
 🧠 Architectural Implications
-Although still not object-oriented, this update clearly shows domain-aware thinking — streets are now data-bearing, not just labels.
+Although still not object-oriented, this update clearly shows domain-aware thinking — streets are now data-bearing, not
+just labels.
 
-The minimap canvas becomes semantically meaningful beyond layout, taking first steps toward a GIS-style data layer system.
+The minimap canvas becomes semantically meaningful beyond layout, taking first steps toward a GIS-style data layer
+system.
 
 🧭 GUI & Interaction Logic
 GUI layout and functionality are largely unchanged from 0.1.0.
 
 Retains the same controls, buttons, and logic for zoom, refresh, and movement.
 
-Placeholder functions (set_destination, open_discord, open_webpage) still do nothing — their implementation remains pending.
+Placeholder functions (set_destination, open_discord, open_webpage) still do nothing — their implementation remains
+pending.
 
 ---
 
@@ -255,7 +262,7 @@ Draws lines to 1st/2nd/3rd closest banks, pubs, and transits from center.
 
 Implements closest_level logic tied to three new buttons.
 
-☠️ Bug note: Selecting closest levels other than 1 causes stack buffer overflow.
+☠️ Bug note: Selecting the closest levels other than 1 causes stack buffer overflow.
 
 ⚠️ Functionally ambitious but structurally unstable. Good idea, flawed execution.
 
@@ -295,7 +302,7 @@ Green path to destination drawn on minimap
 
 Restores draw_location() abstraction, applies to all entity types.
 
-Adds find_nearest_*() logic to draw paths to closest pub, bank, transit.
+Adds find_nearest_*() logic to draw paths to the closest pub, bank, and transit station.
 
 Maintains full parsing/rendering integrity from earlier versions.
 
@@ -333,7 +340,7 @@ Converts color strings from DB directly into QColor objects in color_map.
 
 Ensures all dynamic visual updates (e.g. edges, alleys, etc.) honor the loaded palette.
 
-Renamed color_map -> self.color_map inside the class for scope clarity.
+Renamed color_map → self.color_map inside the class for scope clarity.
 
 🧠 Improved visual configuration and reduced hardcoded rendering logic.
 
@@ -449,7 +456,7 @@ Logs out current character → injects name/password → logs back in
 
 logs/rbc_YYYY-MM-DD.log
 
-Uses logging.debug, info, warning, error
+Uses `logging.debug`, `info`, `warning`, and `error`
 
 **🗃 Character list transitioned from QComboBox → QListWidget for better interactivity.**
 
@@ -761,7 +768,7 @@ Fixes inconsistencies in theme customization (widget padding, font scaling).
 
 UI consistency polish: spacing and alignment adjusted in dialogs.
 
-Expanded create_tables() to include css_profiles, custom_css, and several migration-safe defaults.
+Expanded create_tables() to include `css_profiles`, `custom_css`, and several migration-safe defaults.
 
 **🧱 Focused on visual polish and database table consistency**
 
@@ -807,15 +814,16 @@ Final patch before major 0.12.0 directory and architecture shift.
 ### 🛠️ Core Features Solidified
 
 - **RBCCommunityMap** unifies key UI components:
-  - Minimap rendering with dynamic overlays
-  - Zoom and movement logic
-  - WASD keyboard navigation
-  - Theme application
-  - Character persistence
+    - Minimap rendering with dynamic overlays
+    - Zoom and movement logic
+    - WASD keyboard navigation
+    - Theme application
+    - Character persistence
 - **Persistent data** for characters, cookies, destinations, coins, and logging settings via SQLite.
 - **Expanded dialog system** integrates modular tools:
-  - `DamageCalculator`, `ShoppingListTool`, `ThemeCustomizationDialog`, `CSSCustomizationDialog`, `DatabaseViewer`, `PowersDialog`, `SetDestinationDialog`, `CharacterDialog`
-  - Each tool operates independently with DB hooks, input validation, and polished UI.
+    - `DamageCalculator`, `ShoppingListTool`, `ThemeCustomizationDialog`, `CSSCustomizationDialog`, `DatabaseViewer`,
+      `PowersDialog`, `SetDestinationDialog`, `CharacterDialog`
+    - Each tool operates independently with DB hooks, input validation, and polished UI.
 
 ### 💡 New Technical Capabilities
 
@@ -826,7 +834,8 @@ Final patch before major 0.12.0 directory and architecture shift.
 
 ### 🧬 Schema and Data Foundations
 
-- Over 20 SQLite tables, including `characters`, `coins`, `banks`, `shops`, `guilds`, `taverns`, `placesofinterest`, `color_mappings`, `custom_css`, `rows`, `columns`, `powers`, `discord_servers`.
+- Over 20 SQLite tables, including `characters`, `coins`, `banks`, `shops`, `guilds`, `taverns`, `placesofinterest`,
+  `color_mappings`, `custom_css`, `rows`, `columns`, `powers`, `discord_servers`.
 - Tables seeded with default data using `INSERT OR IGNORE` for first-time installs and upgrade-safe bootstrapping.
 
 ---
@@ -837,6 +846,7 @@ This entry was missing from earlier copies of the changelog; it was reconstructe
 from the archived `main_0.12.1.py`.
 
 ### ✅ Key changes in v0.12.1
+
 - 🧭 **Compass overlay**: a new `CompassOverlay` dialog lists routes to
   destinations with direction arrows and AP-cost labels.
 - ⏳ **Move countdowns**: countdown labels for the next guild and shop moves.
@@ -850,24 +860,32 @@ from the archived `main_0.12.1.py`.
 
 ## Version 0.13.0 — Major internal refactor
 
-Version 0.13.0 introduces substantial internal changes while retaining a monolithic file structure. All location scraping logic has been **fully removed** and replaced with a modern system that pulls shop and guild data from a live Discord bot-powered JSON endpoint (`locations.json`).
+Version 0.13.0 introduces substantial internal changes while retaining a monolithic file structure. All location
+scraping logic has been **fully removed** and replaced with a modern system that pulls shop and guild data from a live
+Discord bot-powered JSON endpoint (`locations.json`).
 
 ### ✅ Key Changes in v0.13.0
 
-- 🔁 **Scraper Replaced**: No more scraping from AVITD or Terrible API in-app. Now syncs to `locations.json` from the Discord bot.
-- 🧭 **Countdown Timers**: Set Destination and Powers dialogs now show **next shop/guild move time** and **live countdowns**.
-- 🏷️ **Nickname-Based Dropdowns**: Canonical building names now normalized to internal nicknames in all dropdowns (e.g., "Ace Pawn" → "Ace Porn").
-- 🖌️ **Minimap Rendering Stabilized**: Refined `draw_minimap()` logic ensures label rendering is clean and consistent at all zoom levels.
-- 🪵 **Log Viewer Improved**: Filterable logs now support persistent logging level preference and visibility toggling in-app.
+- 🔁 **Scraper Replaced**: No more scraping from AVITD or Terrible API in-app. Now syncs to `locations.json` from the
+  Discord bot.
+- 🧭 **Countdown Timers**: Set Destination and Powers dialogs now show **next shop/guild move time** and **live
+  countdowns**.
+- 🏷️ **Nickname-Based Dropdowns**: Canonical building names now normalized to internal nicknames in all dropdowns
+  (e.g., "Ace Pawn" → "Ace Porn").
+- 🖌️ **Minimap Rendering Stabilized**: Refined `draw_minimap()` logic ensures label rendering is clean and
+  consistent at all zoom levels.
+- 🪵 **Log Viewer Improved**: Filterable logs now support persistent logging level preference and visibility toggling
+  in-app.
 - 🧠 **SetDestinationDialog Improvements**:
-  - Auto-fetches latest data on open
-  - Manual "Update Data" triggers external API scrape via the bot
-  - Countdown to next update clearly displayed
+    - Auto-fetches latest data on open
+    - Manual "Update Data" triggers external API scrape via the bot
+    - Countdown to next update clearly displayed
 - 🛡️ **Startup and Error Handling**:
-  - Webview loads are validated and logged
-  - Nickname normalization handled on input and dropdown population
+    - Webview loads are validated and logged
+    - Nickname normalization handled on input and dropdown population
 
 ### 💡 Notable Refactor Milestones
+
 - Replaced all instances of `scrape_*()` logic with `fetch_locations_json()`.
 - Added persistent log level storage in the database.
 - Updated schema to track last scrape time per source.
@@ -883,6 +901,7 @@ A small maintenance release on top of 0.13.0's monolithic rewrite, focused on
 minimap rendering correctness and general cleanup.
 
 ### ✅ Key Changes in v0.13.1
+
 - 🗺️ **Minimap rendering fix**: corrected label/grid drawing issues that could
   appear at certain zoom levels.
 - 🧹 Iterative fixes and `.gitignore` housekeeping across the testing build.
@@ -897,6 +916,7 @@ Version 0.13.2 is a small security and robustness update on v0.13.1, still
 packaged as a single file.
 
 ### ✅ Key Changes in v0.13.2
+
 - 🔒 **Safer login injection**: login form JavaScript is now built with
   `json.dumps`, preventing accidental/unsafe JS string construction from
   character names or passwords.
@@ -906,6 +926,7 @@ packaged as a single file.
   dependencies are now reported clearly and packagers must provide them.
 
 ### 💡 Notable Internal Work
+
 - Refactored imports and reorganized SQLite table/data setup.
 - Updated Qt color usage and tightened type hints in the main script.
 - Cleaned up external API URLs (removed the `/wsgi/` path segment).
@@ -931,6 +952,7 @@ own and has no `version/0.14.0` branch; `main_1.0.0.py` replaced
 `main_0.14.0.py` on `dev`.
 
 ### 🛡️ Security & robustness
+
 - 🔒 **Credential redaction in logs:** the `ip` cookie's password portion is
   masked (`user#####`) before it is written to the on-disk debug logs. Login
   and logout remain distinguishable (logout logs as `user#`); cookie storage
@@ -940,6 +962,7 @@ own and has no `version/0.14.0` branch; `main_1.0.0.py` replaced
   hang the UI thread.
 
 ### 🗺️ Location data
+
 - All server-owned map locations (banks, taverns, transits, user buildings and
   places of interest, plus guilds and shops) are synchronized from the update
   service at launch and reconciled against the local database.
@@ -952,6 +975,7 @@ own and has no `version/0.14.0` branch; `main_1.0.0.py` replaced
   is pulled from `community_buildings.json` and `buildings_seed.json`.
 
 ### 🎨 Appearance
+
 - Minimap colors and the whole-app theme are derived from the active game CSS,
   with `blood.css` defaults. Fixed a color/background-color parsing issue that
   hid some labels.
@@ -959,13 +983,14 @@ own and has no `version/0.14.0` branch; `main_1.0.0.py` replaced
   `images/`; it is not yet used by the app.
 
 ### 🐛 Bug fixes
+
 - Fixed the `SetDestinationDialog` acceptance check, which compared against a
   Qt signal (`QDialog.accepted`) instead of `QDialog.DialogCode.Accepted` and
   left the post-dialog refresh unreachable.
-- Fixed a fallback path that aliased two runtime dictionaries to one object
-  (`columns = rows = {}`).
+- Fixed a fallback path that aliased two runtime dictionaries to one object (`columns = rows = {}`).
 
 ### 🧹 Internal cleanup
+
 - De-duplicated the token → trigger → wait → fetch update flow into a shared
   `fetch_location_update()` helper used by the startup worker and the manual
   "Update Data" action.
@@ -980,14 +1005,16 @@ the `version/1.0.0` branch as `main_1.0.0.py`. It includes everything listed
 under 0.14.0, plus:
 
 ### 📁 Per-user data directory
+
 - Logs, sessions, and the SQLite database are stored in a per-user directory
   instead of next to the script:
-  - Windows: `%LOCALAPPDATA%\RBC-Map`
-  - macOS / Linux: `$XDG_DATA_HOME/RBC-Map` (default `~/.local/share/RBC-Map`)
+    - Windows: `%LOCALAPPDATA%\RBC-Map`
+    - macOS / Linux: `$XDG_DATA_HOME/RBC-Map` (default `~/.local/share/RBC-Map`)
 - Bundled assets (such as `images/`) are resolved next to the executable in
   packaged (Nuitka) builds and next to the script otherwise.
 
 ### 🐧 Linux
+
 - Software-rendering fallback for virtual machines with incomplete GPU
   support: Chromium GPU compositing is disabled and Qt Quick / OpenGL use
   software rendering, so the embedded browser and app widgets still draw.
@@ -996,6 +1023,7 @@ under 0.14.0, plus:
   omit them.
 
 ### 📘 Documentation
+
 - Refreshed the README, help documentation, and screenshots for the release.
 
 ## Version 1.0.5 — Keyring credentials, packaged installers & fixes
@@ -1005,6 +1033,7 @@ Fedora and Arch). Development versions 1.0.3 and 1.0.4 lived only on `dev` and
 were never released separately; their changes ship here as 1.0.5.
 
 ### 🔐 Saved sign-in and credential storage
+
 - Characters without a saved session cookie now submit the saved credentials
   after the login form is ready and capture the resulting session cookie.
   The app recognizes RavenBlack's signed-out login fields and recovers by
@@ -1035,6 +1064,7 @@ were never released separately; their changes ship here as 1.0.5.
   native-package alternatives, keyring setup, and the plaintext SQLite fallback.
 
 ### 🗺️ Map data and community updates
+
 - Database update failures propagate to their callers so startup and
   manual refreshes can report unsuccessful updates.
 - Incomplete or malformed building payloads no longer erase existing local
@@ -1047,6 +1077,7 @@ were never released separately; their changes ship here as 1.0.5.
   guild, and community building locations from the update service.
 
 ### 🐧 Linux startup and layout
+
 - Webview destination state is initialized before early load callbacks,
   and first-launch logging tolerates a schema that has not been created
   yet while still reporting other errors.
@@ -1056,6 +1087,7 @@ were never released separately; their changes ship here as 1.0.5.
   buttons.
 
 ### 🛠️ Maintenance
+
 - Bumped the version to 1.0.5; the entry point is now `main_1.0.5.py`.
 - **Shopping List Tool:** changing the Charisma level now reloads the
   Available Items list at the selected discount prices instead of only
@@ -1087,19 +1119,19 @@ were never released separately; their changes ship here as 1.0.5.
   cross-platform checksum artifacts, macOS-safe resource assertions, explicit
   NSIS discovery, and installed Linux launcher smoke tests.
 - Fixed the Arch packaging job to install every declared dependency before
-  the package install test, and added the legacy-migration regression suite
+  the package installation test, and added the legacy-migration regression suite
   to CI so it runs on every validation build.
-- Extended legacy data migration to pre-1.0 Windows install locations
-  (`%LOCALAPPDATA%` and Program Files session folders), hardened POSIX data
+- Extended legacy data migration to pre-1.0 Windows install locations (`%LOCALAPPDATA%` and Program Files session
+  folders), hardened POSIX data
   directory and database file permissions to `0700`/`0600`, and added a real
   X11 (Xvfb) smoke check for installed Linux packages alongside the existing
   offscreen check.
 - Added the historical `RBC Community Map` Program Files folder name and
   UAC VirtualStore locations to Windows legacy-data migration so upgrades
-  from 32-bit, older, and virtualized installs retain their saved characters
+  from 32-bit, older, and virtualized installations retain their saved characters
   and settings.
-- Strengthened the GUI self-check to verify WebEngine actually paints pixels
-  (shown window, exposed handle, non-blank frame) on X11/Windows/macOS; the
+- Strengthened the GUI self-check to verify WebEngine actually paints pixels (shown window, exposed handle, non-blank
+  frame) on X11/Windows/macOS; the
   offscreen Linux run keeps a load-only mode.
 - Build separate Apple Silicon and Intel macOS DMGs. In Arch CI, run the
   packaged-app smoke checks as the unprivileged builder so GNOME Keyring
@@ -1154,8 +1186,8 @@ were never released separately; their changes ship here as 1.0.5.
   updates to the theme apply; editing and applying it saves your own copy.
   Deleting it is permanent, and an existing profile named Fern is never
   overwritten.
-- Stored CSS profiles keep their original rule order, so `@import` lines
-  (such as theme fonts) load again. CSS is injected into the game page as a
+- Stored CSS profiles keep their original rule order, so `@import` lines (such as theme fonts) load again. CSS is
+  injected into the game page as a
   JSON string, so backticks or `${...}` in a theme can no longer break it.
 - Shop and guild locations are learned from a tavern barman's tip ("The
   closest shop to here is …, right by … and …", "… is right next to … and …
@@ -1163,8 +1195,7 @@ were never released separately; their changes ship here as 1.0.5.
   are matched loosely, and both streets must exist.
 - Standing on a hidden guild now records that guild's location, since guilds
   are not drawn as map buildings the page learner can see.
-- Both are reported once per session, like other discovered locations, when
-  **Contribute Discovered Locations** is on.
+- Both are reported once per session, like other discovered locations, when **Contribute Discovered Locations** is on.
 - Location reporting is now off until you opt in: before the first-start
   prompt is answered, and if the saved choice can't be read, nothing is sent.
   The first-start prompt and turning reporting on in Settings both show the
@@ -1172,7 +1203,7 @@ were never released separately; their changes ship here as 1.0.5.
   that a report can show roughly where your character was, since a building
   is reported where you find it.
 - The 15 guild names are seeded at startup, so barman tips and hidden guilds
-  are recognised before the first data sync. Tip matching ignores apostrophes,
+  are recognized before the first data sync. Tip matching ignores apostrophes,
   and a page replayed with Back can no longer restore an older shop or guild
   location learned earlier in the session.
 - If you opted in to location sharing under the earlier terms, sharing is
@@ -1187,8 +1218,8 @@ were never released separately; their changes ship here as 1.0.5.
   pages update them, so an older page can't overwrite your current balance.
 - Every coin event line on a page now counts: if you were robbed (or given
   coins) several times while idle, each one is applied, not just the first.
-- Shop and guild locations are cleared when their scheduled move time passes
-  (at launch if it passed while the app was closed, and by a timer while it
+- Shop and guild locations are cleared when their scheduled move time passes (at launch if it passed while the app was
+  closed, and by a timer while it
   runs), so the map no longer shows pre-move locations. Peacekeepers Missions
   are not affected.
 - Shop and guild locations you find in game (map, barman tip, or standing on
@@ -1199,15 +1230,15 @@ were never released separately; their changes ship here as 1.0.5.
 - Setting a guild destination from Power Reference first applies any move
   whose time has passed and any map reload still owed, so an expired guild
   square is never saved.
-- Locations are stored under their real names. The location feed, the
-  community data and the bot's building seed spelled some places differently
-  (for example "Bakers Tavern" for "Baker's Tavern", "Scrolls ‘n’ Stuff" for
-  "Scrolls 'n' Stuff", "Ace Porn" for "Ace Pawn"), which put duplicate
+- Locations are stored under their real names. The location feed, community data and building seed
+  used different spellings. Examples include "Bakers Tavern" for "Baker's
+  Tavern", "Scrolls ‘n’ Stuff" for
+  "Scrolls 'n' Stuff", "Ace Porn" for "Ace Pawn". These differences put duplicate
   entries in the dropdowns and left one copy without a location. Every
   spelling now resolves to the real name, existing duplicates are merged at
   startup (keeping the copy that knows a location), and learning from the map
   or a barman tip only updates a location. Building names are also read with
-  the page's own spacing, which had produced "D 'dary Manor".
+  the page's own spacing, which had produced `D 'dary Manor`.
 - Location dropdowns sort alphabetically ignoring case, so lowercase names
   and newly learned locations appear in order. Street dropdowns keep their
   order: ABC streets as they appear on the map, numbered streets by number.
@@ -1222,16 +1253,16 @@ were never released separately; their changes ship here as 1.0.5.
   location. Credit is off by default and is sent only while Contribute
   Discovered Locations is on. The sharing terms now say a character name is
   included only with this option on.
-  If you already share, sharing pauses once after the update and the dialog
-  is shown again with the new credit option; it resumes only if you agree.
+  If you already share, the update pauses sharing and shows the new credit
+  option. Sharing resumes only if you agree.
 - Turning off Contribute Discovered Locations now holds after a restart even
   when the setting can't be saved to the database (for example while it is
   locked): the opt-out is kept in a small file beside the database, and if
   that fails too, the app says the setting may turn back on at restart.
 - Discovered-location reports are now retried instead of being lost for the
   rest of the session: a sighting only counts as sent after the server
-  accepts it, and connection failures, server errors (5xx) and rate limiting
-  (429) release it for the next sighting while permanent rejections (other
+  accepts it, and connection failures, server errors (5xx) and rate limiting (429) release it for the next sighting
+  while permanent rejections (other
   4xx) stay suppressed. Sightings queued while reporting is off stay
   reportable once it is turned on.
 - Bumped the version to 1.0.6; the entry point is now `main_1.0.6.py`.
@@ -1247,8 +1278,10 @@ were never released separately; their changes ship here as 1.0.5.
 - The Log Viewer only opens and deletes files inside the log folder; a crafted
   list entry can no longer read or delete files elsewhere.
 - Closing the app during its startup data refresh now waits for the worker to stop before exiting.
-- Partial refreshes preserve shop or guild data the server omitted. The shared freshness timestamp advances only when both datasets are present.
-- A malformed or future server timestamp is no longer stored as the freshness timestamp, and one stored by an earlier build no longer stops a corrected update from downloading.
+- Partial refreshes preserve shop or guild data the server omitted. The shared freshness timestamp advances only when
+  both datasets are present.
+- A malformed or future server timestamp is no longer stored as the freshness timestamp, and one stored by an earlier
+  build no longer stops a corrected update from downloading.
 - The PDF, Word and EPUB help no longer contain dead links. Splitting the
   guide into one topic per section had turned 35 cross-section references into
   links to a page that is never generated, so they did nothing when clicked;
@@ -1278,7 +1311,7 @@ were never released separately; their changes ship here as 1.0.5.
   no longer treated as in-game sightings when the server timestamp cannot be
   trusted.
 - A database created by the previous build replaces its building-revision
-  triggers on the next update, so existing installs get the same protection
+  triggers on the next update, so existing installations get the same protection
   as a fresh one.
 - A shop or guild found in game after its move time no longer keeps that
   passed move time through a refresh, so it expires with the feed's next
@@ -1308,6 +1341,6 @@ were never released separately; their changes ship here as 1.0.5.
   sites makes requests to them, like the Fern theme.
 - Arriving on a hidden guild at the northern city limits is now learned at
   every minimap zoom, not only at zoom 3.
-- Map data timestamps are now checked against the server's clock (the time
-  it reports with each download) instead of this PC's clock, so a PC clock
-  that is wrong can no longer make fresh shop and guild data look invalid.
+- The map checks timestamps against the server time supplied with each
+  download. An incorrect PC clock can no longer make fresh shop and guild
+  data look invalid.

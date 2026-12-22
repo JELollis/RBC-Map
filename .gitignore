@@ -49,3 +49,11 @@ qodana.yaml
 /RBC Community Map.exe
 /shop_move_timestamp.txt
 */.agents
+/node_modules/
+/.jshintrc
+/stylelint.config.mjs
+/package-lock.json
+/package.json
+/.cloud-attachments/
+/.freebuff/
+/.tmp_pc/

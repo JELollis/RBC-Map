@@ -2,25 +2,33 @@
 
 from __future__ import annotations
 
+from typing import Any
 import ast
 import logging
 from types import SimpleNamespace
 from pathlib import Path
 from entry_point import main_path
 
-
 ROOT = Path(__file__).resolve().parent.parent
 MAIN = main_path()
 
-PRICE_COLUMNS = ("base_price", "charisma_level_1", "charisma_level_2", "charisma_level_3")
+PRICE_COLUMNS = (
+    "base_price",
+    "charisma_level_1",
+    "charisma_level_2",
+    "charisma_level_3",
+)
 
 
 class FakeCursor:
+    """Serve shopping data without accessing the user's database."""
+
     def __init__(self, prices: dict[tuple[str, str, str], int]) -> None:
         self.prices = prices
         self.queries: list[str] = []
         self._rows: list[tuple] = []
 
+    # noinspection PyMissingOrEmptyDocstring
     def execute(self, sql: str, params=()) -> None:
         self.queries.append(sql)
         column = next((c for c in PRICE_COLUMNS if c in sql), "base_price")
@@ -28,26 +36,31 @@ class FakeCursor:
         if "item_name IN" in sql:
             names = params[1:]
         else:
-            names = list(dict.fromkeys(
-                name for (s, name, _c) in self.prices if s == shop
-            ))
+            names = list(
+                dict.fromkeys(name for (s, name, _c) in self.prices if s == shop)
+            )
         self._rows = [
             (name, self.prices[(shop, name, column)])
             for name in names
             if (shop, name, column) in self.prices
         ]
 
+    # noinspection PyMissingOrEmptyDocstring
     def fetchall(self):
         return self._rows
 
 
 class Combo:
+    """Model the selection state needed by the dialog tests."""
+
     def __init__(self, text: str) -> None:
         self._text = text
 
+    # noinspection PyMissingOrEmptyDocstring,PyPep8Naming
     def currentText(self) -> str:
         return self._text
 
+    # noinspection PyMissingOrEmptyDocstring,PyPep8Naming
     def setText(self, text: str) -> None:
         self._text = text
 
@@ -59,41 +72,53 @@ class ItemList:
         self.sink = sink
         self.current = -1
 
+    # noinspection PyMissingOrEmptyDocstring
     def clear(self) -> None:
         self.sink.clear()
         self.current = -1
 
+    # noinspection PyMissingOrEmptyDocstring,PyPep8Naming
     def addItem(self, text: str) -> None:
         self.sink.append(text)
 
+    # noinspection PyMissingOrEmptyDocstring
     def count(self) -> int:
         return len(self.sink)
 
+    # noinspection PyMissingOrEmptyDocstring,PyPep8Naming
     def currentRow(self) -> int:
         return self.current
 
+    # noinspection PyMissingOrEmptyDocstring,PyPep8Naming
     def setCurrentRow(self, row: int) -> None:
         self.current = row if 0 <= row < len(self.sink) else -1
 
+    # noinspection PyMissingOrEmptyDocstring
     def item(self, row: int):
         if 0 <= row < len(self.sink):
             return SimpleNamespace(text=lambda t=self.sink[row]: t)
         return None
 
+    # noinspection PyMissingOrEmptyDocstring,PyPep8Naming
     def currentItem(self):
         return self.item(self.current)
 
 
 def class_method(tree: ast.Module, name: str) -> ast.FunctionDef:
+    """Find a method in the parsed application without importing the GUI."""
     cls = next(
-        node for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "ShoppingListTool"
+        node
+            for node in tree.body
+            if isinstance(node, ast.ClassDef) and node.name == "ShoppingListTool"
     )
+    # noinspection PyUnresolvedReferences
     matches = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == name]
     assert len(matches) == 1, f"expected one {name} method"
+    # noinspection PyTypeChecker
     return matches[0]
 
 
+# noinspection PyMissingOrEmptyDocstring
 def make_fake(namespace: dict, prices, available=None, cart_display=None, cart=None):
     fake = type("FakeTool", (), {})()
     fake.sqlite_cursor = FakeCursor(prices)
@@ -118,14 +143,19 @@ PRICES = {
 }
 
 
-def exec_methods(tree: ast.Module) -> dict:
+# noinspection PyMissingOrEmptyDocstring
+def exec_methods(tree: ast.Module) -> dict[str, Any]:
     methods = [class_method(tree, name) for name in METHODS]
-    namespace = {"logging": logging}
-    exec(compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), namespace)
+    namespace: dict[str, Any] = {"logging": logging}
+    # noinspection PyTypeChecker
+    exec(
+        compile(ast.Module(body=methods, type_ignores=[]), str(MAIN), "exec"), namespace
+    )
     return namespace
 
 
 def check_charisma_reloads_available_items(tree: ast.Module) -> None:
+    """Refresh the displayed shop prices when charisma changes."""
     namespace = exec_methods(tree)
     # Seed a stale base-price row: the reload must replace it, not append.
     available = ["Diamond Ring - 70000 Coins"]
@@ -143,14 +173,19 @@ def check_charisma_reloads_available_items(tree: ast.Module) -> None:
         f"stale base-price rows must not survive the reload: {available}"
     )
     # Selection is preserved by item identity, not row index.
-    assert available[fake.available_items_list.current].startswith("Diamond Ring - 67900")
+    assert available[fake.available_items_list.current].startswith(
+        "Diamond Ring - 67900"
+    )
 
 
 def check_charisma_reprices_cart(tree: ast.Module) -> None:
+    """Apply the new discount to items already in the cart."""
     namespace = exec_methods(tree)
     cart_display: list[str] = []
     fake = make_fake(
-        namespace, PRICES, cart_display=cart_display,
+        namespace,
+        PRICES,
+        cart_display=cart_display,
         cart={"Diamond Ring": {"price": 70000, "quantity": 2}},
     )
 
@@ -184,6 +219,7 @@ def check_shop_switch_clears_selection(tree: ast.Module) -> None:
 
 
 def main() -> int:
+    """Run the shopping list regression checks."""
     tree = ast.parse(MAIN.read_text(encoding="utf-8"))
     check_charisma_reloads_available_items(tree)
     check_charisma_reprices_cart(tree)

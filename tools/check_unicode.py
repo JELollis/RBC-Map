@@ -12,9 +12,10 @@ import pathlib
 import tempfile
 import tokenize
 
-
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-SOURCE_FILES = tuple(sorted(ROOT.glob("*.py"))) + tuple(sorted((ROOT / "tools").glob("*.py")))
+SOURCE_FILES = tuple(sorted(ROOT.glob("*.py"))) + tuple(
+    sorted((ROOT / "tools").glob("*.py"))
+)
 IGNORED_TOKEN_TYPES = {tokenize.STRING, tokenize.COMMENT}
 if hasattr(tokenize, "FSTRING_MIDDLE"):
     IGNORED_TOKEN_TYPES.add(tokenize.FSTRING_MIDDLE)
@@ -24,12 +25,14 @@ BIDI_CONTROLS = set("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 
 
 def check_file(path: pathlib.Path) -> list[str]:
+    """Report unexpected Unicode tokens outside comments and strings."""
     errors: list[str] = []
     source = path.read_bytes()
     try:
         display_path = str(path.relative_to(ROOT))
     except ValueError:
         display_path = str(path)
+    # noinspection PyArgumentEqualDefault
     decoded = source.decode("utf-8")
     for line_number, line in enumerate(decoded.splitlines(), start=1):
         controls = BIDI_CONTROLS.intersection(line)
@@ -52,7 +55,9 @@ def check_file(path: pathlib.Path) -> list[str]:
 
 def self_test() -> list[str]:
     """Verify that the checker catches the invalid punctuation it targets."""
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".py", delete=False) as handle:
+    with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", suffix=".py", delete=False
+    ) as handle:
         path = pathlib.Path(handle.name)
         handle.write("value = 1\u037e\n")
     try:
@@ -62,13 +67,17 @@ def self_test() -> list[str]:
 
 
 def main() -> int:
+    """Run the Unicode regression checks."""
     errors = self_test()
     errors.extend(error for path in SOURCE_FILES for error in check_file(path))
     if errors:
         print("Unexpected Unicode token(s) found:")
         print("\n".join(errors))
         return 1
-    print(f"Unicode token check passed for {len(SOURCE_FILES)} Python files and its self-test.")
+    print(
+        f"Unicode token check passed for {len(SOURCE_FILES)} "
+        "Python files and its self-test."
+    )
     return 0
 
 

@@ -3,6 +3,7 @@
 Run with python -m unittest discover -s tools -p test_publish_release_tags.py
 Requires bash and jq.
 """
+
 import os
 from pathlib import Path
 import shutil
@@ -10,17 +11,25 @@ import subprocess
 import tempfile
 import unittest
 
-WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/publish_release.yaml"
+WORKFLOW = (
+    Path(__file__).resolve().parents[1] / ".github/workflows/publish_release.yaml"
+)
 SHA = "a" * 40
 
-@unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "bash and jq required")
+
+@unittest.skipUnless(
+    shutil.which("bash") and shutil.which("jq"), "bash and jq required"
+)
 class PublishTags(unittest.TestCase):
+    """Check tag creation and validation against a simulated GitHub CLI."""
+
+    # noinspection PyMethodMayBeStatic,PyMissingOrEmptyDocstring
     def run_case(self, scenario, mode="draft"):
         source = WORKFLOW.read_text(encoding="utf-8")
         start = source.rindex("          resolve_tag_commit() {")
         end = source.index('          count="$(find staging/assets', start)
         helpers = source[start:end]
-        mock = r'''
+        mock = r"""
 gh() {
   if [[ "$*" == *"git/tags/"* ]]; then
     printf '{"object":{"type":"commit","sha":"%s"}}' "$BUILD_SHA"
@@ -41,14 +50,23 @@ gh() {
     echo "HTTP 404" >&2; return 1
   fi
 }
-'''
+"""
         with tempfile.TemporaryDirectory() as tmp:
-            env = dict(os.environ, RUNNER_TEMP=tmp, BUILD_SHA=SHA,
-                       RELEASE_TAG="test", GITHUB_REPOSITORY="test/test",
-                       SCENARIO=scenario, MODE=mode)
-            result = subprocess.run(["bash", "-c", "set -euo pipefail\n" + mock +
-                                     helpers + "\nensure_tag"], env=env,
-                                    capture_output=True, text=True)
+            env = dict(
+                os.environ,
+                RUNNER_TEMP=tmp,
+                BUILD_SHA=SHA,
+                RELEASE_TAG="test",
+                GITHUB_REPOSITORY="test/test",
+                SCENARIO=scenario,
+                MODE=mode,
+            )
+            result = subprocess.run(
+                ["bash", "-c", "set -euo pipefail\n" + mock + helpers + "\nensure_tag"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
             return result.returncode, Path(tmp, "posted").exists()
 
     def test_existing(self):
@@ -75,6 +93,7 @@ gh() {
 
     def test_published_missing_tag(self):
         self.assertEqual(self.run_case("missing", "published"), (1, False))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,33 +1,48 @@
-// Execute the app's generated finder against synthetic pages.
-const assert = require("node:assert/strict");
-const { readFileSync } = require("node:fs");
-const { Script } = require("node:vm");
+/* jshint esversion: 11, node: true */
+"use strict";
 
-const finder = new Script(readFileSync(0, "utf8"), { filename: "LOGIN_FORM_FINDER_JS" });
+// Execute the app's generated finder against synthetic pages.
+// noinspection JSUnresolvedReference
+const assert = require("node:assert/strict");
+// noinspection JSUnresolvedReference
+const {readFileSync} = require("node:fs");
+// noinspection JSUnresolvedReference
+const {Script} = require("node:vm");
+
+const source = readFileSync(0, "utf8");
+const finder = new Script(source, {filename: "LOGIN_FORM_FINDER_JS"});
 const gameOrigin = "https://quiz.ravenblack.net";
 
+function makeForm(names) {
+    const fields = new Map();
+    for (const name of names) {
+        fields.set(`input[name="${name}"]`, {name});
+    }
+    return {
+        querySelector(selector) {
+            return fields.get(selector) ?? null;
+        }
+    };
+}
+
 function check(label, fieldNames, expected, origin = gameOrigin) {
-    const forms = fieldNames.map((names) => {
-        const fields = new Map(names.map((name) => [`input[name="${name}"]`, { name }]));
-        return { querySelector: (selector) => fields.get(selector) ?? null };
-    });
+    const forms = fieldNames.map(makeForm);
     const document = {
         querySelectorAll(selector) {
             assert.equal(selector, "form");
             return forms;
         },
     };
-    const result = finder.runInNewContext({ document, location: { origin } });
-    if (expected === null) {
+    const result = finder.runInNewContext({document, location: {origin}});
+    if (Object.is(expected, null)) {
         assert.equal(result, null, label);
-        return;
+    } else {
+        const [formIndex, userName, passName] = expected;
+        assert.ok(result, label);
+        assert.equal(result.form, forms[formIndex], label);
+        assert.equal(result.user?.name, userName, label);
+        assert.equal(result.pass?.name, passName, label);
     }
-
-    const [formIndex, userName, passName] = expected;
-    assert.ok(result, label);
-    assert.equal(result.form, forms[formIndex], label);
-    assert.equal(result.user?.name, userName, label);
-    assert.equal(result.pass?.name, passName, label);
 }
 
 check("creation form before the live login", [["iam"], ["iam", "passwd"]], [1, "iam", "passwd"]);

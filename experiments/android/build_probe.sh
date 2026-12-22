@@ -30,7 +30,7 @@ cfg = configparser.ConfigParser(interpolation=None)
 cfg.read(path)
 if not cfg.has_section("app"):
     raise SystemExit("Missing [app] section")
-cfg["app"]["android.minapi"] = "28"
+cfg["app"]["android.minapi"] = "29"
 cfg["app"]["android.api"] = "36"
 with path.open("w") as out:
     cfg.write(out)

@@ -6,7 +6,7 @@ on:
     # A merge to release is the go-ahead for a release: it builds, then
     # publish_release.yaml publishes the result under the <version> tag, which
     # it creates at the commit built here. Re-run this workflow to rebuild a
-    # release (the publish workflow follows the re-run).
+    # release (publishing follows the new build).
     branches:
       - release
 
@@ -71,15 +71,33 @@ jobs:
           $exe = "$dist/RBC Community Map.exe"
           $checkPath = "$env:RUNNER_TEMP\rbc-map-self-check.txt"
           $process = Start-Process -FilePath $exe -ArgumentList "--self-check=$checkPath" -PassThru
-          if (-not $process.WaitForExit(120000)) { Stop-Process -Id $process.Id -Force; throw "Frozen self-check timed out" }
-          if ($process.ExitCode -ne 0 -or -not (Test-Path $checkPath)) { throw "Frozen self-check failed ($($process.ExitCode))" }
+          if (-not $process.WaitForExit(120000)) {
+            Stop-Process -Id $process.Id -Force
+            throw "Frozen self-check timed out"
+          }
+          if ($process.ExitCode -ne 0 -or
+            -not (Test-Path $checkPath)) {
+            throw "Frozen self-check failed ($($process.ExitCode))"
+          }
           $check = Get-Content $checkPath -Raw
-          if ($check -notmatch ("(?m)^version=" + [regex]::Escape($env:RELEASE_VERSION) + "\r?$") -or $check -notmatch "keyring_backend=keyring\.backends\.Windows\.WinVaultKeyring" -or $check -notmatch "resource_images=True" -or $check -notmatch "resource_css=True" -or $check -notmatch "resource_help=True") { throw "Frozen self-check assertions failed`n$check" }
+          if ($check -notmatch ("(?m)^version=" + [regex]::Escape($env:RELEASE_VERSION) + "\r?$") -or
+            $check -notmatch "keyring_backend=keyring\.backends\.Windows\.WinVaultKeyring" -or
+            $check -notmatch "resource_images=True" -or
+            $check -notmatch "resource_css=True" -or
+            $check -notmatch "resource_help=True") {
+            throw "Frozen self-check assertions failed`n$check"
+          }
           $guiProcess = Start-Process -FilePath $exe -ArgumentList "--self-check-gui" -PassThru
-          if (-not $guiProcess.WaitForExit(120000)) { Stop-Process -Id $guiProcess.Id -Force; throw "Frozen Qt WebEngine self-check timed out" }
+          if (-not $guiProcess.WaitForExit(120000)) {
+            Stop-Process -Id $guiProcess.Id -Force
+            throw "Frozen Qt WebEngine self-check timed out"
+          }
           if ($guiProcess.ExitCode -ne 0) { throw "Frozen Qt WebEngine self-check failed ($($guiProcess.ExitCode))" }
           $negProcess = Start-Process -FilePath $exe -ArgumentList "--self-check-gui=negative" -PassThru
-          if (-not $negProcess.WaitForExit(60000)) { Stop-Process -Id $negProcess.Id -Force; throw "Negative render self-check timed out" }
+          if (-not $negProcess.WaitForExit(60000)) {
+            Stop-Process -Id $negProcess.Id -Force
+            throw "Negative render self-check timed out"
+          }
           if ($negProcess.ExitCode -ne 0) { throw "Negative render self-check failed ($($negProcess.ExitCode))" }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -144,6 +162,7 @@ jobs:
           certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
           files: ${{ github.workspace }}/build/windows-sign/RBC Community Map.exe
           file-digest: SHA256
+          # noinspection HttpUrlsUsage
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
       - name: Verify application signature
@@ -200,10 +219,15 @@ jobs:
         run: |
           $makensisPath = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
           if (-not $makensisPath) {
-            $makensisPath = @("$env:ProgramFiles\NSIS\makensis.exe", "${env:ProgramFiles(x86)}\NSIS\makensis.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+            $makensisPath = @(
+              "$env:ProgramFiles\NSIS\makensis.exe",
+              "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $makensisPath) { throw "NSIS compiler not found after installation" }
-          & $makensisPath /DVERSION=${{ env.RELEASE_VERSION }} /DDIST="${{ github.workspace }}\build\windows\main_${{ env.RELEASE_VERSION }}.dist" "tools/packaging/RBC Community Map.nsi"
+          & $makensisPath /DVERSION=${{ env.RELEASE_VERSION }} `
+            /DDIST="${{ github.workspace }}\build\windows\main_${{ env.RELEASE_VERSION }}.dist" `
+            "tools/packaging/RBC Community Map.nsi"
           if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
       # Packaging must not have changed the signed executable it bundled.
       - name: Re-verify bundled application after packaging
@@ -274,6 +298,7 @@ jobs:
           certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
           files: ${{ github.workspace }}/build/windows-sign/RBC-Map-Installer-${{ env.RELEASE_VERSION }}.exe
           file-digest: SHA256
+          # noinspection HttpUrlsUsage
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
       - name: Verify installer signature
@@ -296,7 +321,11 @@ jobs:
           Push-Location $artifactDir
           $hash = (Get-FileHash (Split-Path $installer -Leaf) -Algorithm SHA256).Hash.ToLower()
           $line = "$hash  $(Split-Path $installer -Leaf)`n"
-          [System.IO.File]::WriteAllText("$PWD/RBC-Map-Installer-${{ env.RELEASE_VERSION }}.exe.sha256", $line, [System.Text.UTF8Encoding]::new($false))
+          [System.IO.File]::WriteAllText(
+            "$PWD/RBC-Map-Installer-${{ env.RELEASE_VERSION }}.exe.sha256",
+            $line,
+            [System.Text.UTF8Encoding]::new($false)
+          )
           Pop-Location
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -320,11 +349,17 @@ jobs:
       - name: Install runtime libraries for frozen smoke test
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xfixes0 libxcb-xkb1 libxkbcommon0 libxkbcommon-x11-0 libx11-xcb1 libnss3 libglib2.0-0 libdbus-1-3 libfontconfig1 libegl1 libgl1 libasound2 libxcomposite1 libxdamage1 libxrandr2 libxtst6 libsecret-1-0 dbus-user-session dbus dbus-x11 gnome-keyring xvfb xauth
+          sudo apt-get install -y libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
+              libxcb-render-util0 libxcb-shape0 libxcb-xfixes0 libxcb-xkb1 libxkbcommon0 libxkbcommon-x11-0 \
+              libx11-xcb1 libnss3 libglib2.0-0 libdbus-1-3 libfontconfig1 libegl1 libgl1 libasound2 libxcomposite1 \
+              libxdamage1 libxrandr2 libxtst6 libsecret-1-0 dbus-user-session dbus dbus-x11 gnome-keyring xvfb \
+              xauth
       - name: Verify frozen bundle
         run: |
           check=build/rbc-map-self-check.txt
-          timeout 180 dbus-run-session -- sh -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ dist/'RBC-Map'/'RBC Community Map' --self-check="$check"
+          timeout 180 dbus-run-session -- sh -c \
+            'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ \
+            dist/'RBC-Map'/'RBC Community Map' --self-check="$check"
           test -s "$check"
           grep -Fx 'version=${{ env.RELEASE_VERSION }}' "$check"
           test "$(grep -Ec '^resource_(images|css|help)=True:' "$check")" -eq 3
@@ -333,7 +368,8 @@ jobs:
         run: |
           set -eux
           root="$PWD/build/deb/root"
-          mkdir -p "$root/opt/rbc-map" "$root/usr/bin" "$root/usr/share/applications" "$root/usr/share/pixmaps" "$root/DEBIAN"
+          mkdir -p "$root/opt/rbc-map" "$root/usr/bin" "$root/usr/share/applications" "$root/usr/share/pixmaps" \
+              "$root/DEBIAN"
           cp -a dist/RBC-Map/. "$root/opt/rbc-map/"
           install -m 644 tools/packaging/rbc-map.png "$root/usr/share/pixmaps/rbc-map.png"
           printf '%s\n' '#!/bin/sh' 'exec "/opt/rbc-map/RBC Community Map" "$@"' > "$root/usr/bin/rbc-map"
@@ -352,7 +388,14 @@ jobs:
           Section: games
           Priority: optional
           Architecture: amd64
-          Depends: libstdc++6, libgcc-s1, libxcb-cursor0, libxcb-icccm4, libxcb-image0, libxcb-keysyms1, libxcb-randr0, libxcb-render-util0, libxcb-shape0, libxcb-xfixes0, libxcb-xkb1, libxkbcommon0, libxkbcommon-x11-0, libx11-xcb1, libnss3, libglib2.0-0 | libglib2.0-0t64, libdbus-1-3, libfontconfig1, libegl1, libgl1, libasound2 | libasound2t64, libxcomposite1, libxdamage1, libxrandr2, libxtst6, libxkbfile1, libxshmfence1, libdrm2, libgbm1, libsecret-1-0, dbus-user-session
+          Depends: libstdc++6, libgcc-s1, libxcb-cursor0, libxcb-icccm4,
+            libxcb-image0, libxcb-keysyms1, libxcb-randr0, libxcb-render-util0,
+            libxcb-shape0, libxcb-xfixes0, libxcb-xkb1, libxkbcommon0,
+            libxkbcommon-x11-0, libx11-xcb1, libnss3, libglib2.0-0 | libglib2.0-0t64,
+            libdbus-1-3, libfontconfig1, libegl1, libgl1,
+            libasound2 | libasound2t64, libxcomposite1, libxdamage1, libxrandr2,
+            libxtst6, libxkbfile1, libxshmfence1, libdrm2,
+            libgbm1, libsecret-1-0, dbus-user-session
           Recommends: gnome-keyring | kwalletmanager
           Maintainer: RBC Community Map Team <rbc-map@users.noreply.github.com>
           Description: RBC Community Map desktop application
@@ -363,12 +406,20 @@ jobs:
           mkdir -p "$artifact_dir"
           printf '%s\n' '${{ github.sha }}' > "$artifact_dir/BUILD-SHA.txt"
           cp build/RBC-Map-${{ env.RELEASE_VERSION }}-amd64.deb "$artifact_dir/"
-          (cd "$artifact_dir" && sha256sum RBC-Map-${{ env.RELEASE_VERSION }}-amd64.deb > RBC-Map-${{ env.RELEASE_VERSION }}-amd64.deb.sha256)
+          package="RBC-Map-${{ env.RELEASE_VERSION }}-amd64.deb"
+          (cd "$artifact_dir" && sha256sum "$package" > "$package".sha256)
           command -v rbc-map
-          timeout 180 dbus-run-session -- sh -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ rbc-map --self-check="$artifact_dir/installed-self-check.txt"
-          grep -E '^keyring_backend=keyring\.(backends\.(SecretService\.Keyring|chainer\.ChainerBackend))' "$artifact_dir/installed-self-check.txt"
-          timeout 180 dbus-run-session -- sh -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec env QT_QPA_PLATFORM=offscreen "$@"' _ rbc-map --self-check-gui=load
-          timeout 180 dbus-run-session -- sh -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec xvfb-run -a env QT_QPA_PLATFORM=xcb "$@"' _ rbc-map --self-check-gui
+          timeout 180 dbus-run-session -- sh -c \
+            'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ \
+            rbc-map --self-check="$artifact_dir/installed-self-check.txt"
+          grep -E '^keyring_backend=keyring\.(backends\.(SecretService\.Keyring|chainer\.ChainerBackend))' \
+            "$artifact_dir/installed-self-check.txt"
+          timeout 180 dbus-run-session -- sh -c \
+            'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ \
+            env QT_QPA_PLATFORM=offscreen rbc-map --self-check-gui=load
+          timeout 180 dbus-run-session -- sh -c \
+            'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ \
+            xvfb-run -a env QT_QPA_PLATFORM=xcb rbc-map --self-check-gui
           timeout 60 rbc-map --self-check-gui=negative
       - name: Validate Debian package on clean Ubuntu 24.04
         run: |
@@ -404,7 +455,8 @@ jobs:
           apt-get install -y --no-install-recommends xvfb xauth dbus-x11 gnome-keyring
           useradd --create-home smoke
           cd /home/smoke
-          runuser -u smoke -- timeout 180 dbus-run-session -- sh -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ \
+          runuser -u smoke -- timeout 180 dbus-run-session -- sh -c \
+            'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ \
             xvfb-run -a env QT_QPA_PLATFORM=xcb rbc-map --self-check-gui
           NOBLE
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -446,18 +498,22 @@ jobs:
           test "$(grep -Ec '^resource_(images|css|help)=True:' "$check")" -eq 3
           grep -E '^keyring_entry_points=.*macOS' "$check"
           perl -e 'alarm 180; exec @ARGV' "dist/RBC Community Map.app/Contents/MacOS/RBC Community Map" --self-check-gui
-          perl -e 'alarm 60; exec @ARGV' "dist/RBC Community Map.app/Contents/MacOS/RBC Community Map" --self-check-gui=negative
+          perl -e 'alarm 60; exec @ARGV' "dist/RBC Community Map.app/Contents/MacOS/RBC Community Map" \
+            --self-check-gui=negative
       - name: Create unsigned DMG
         run: |
           mkdir -p build/dmg
           cp -a "dist/RBC Community Map.app" build/dmg/
           ln -s /Applications build/dmg/Applications
-          hdiutil create -volname "RBC Community Map ${{ env.RELEASE_VERSION }}" -srcfolder build/dmg -ov -format UDZO build/RBC-Map-${{ env.RELEASE_VERSION }}-macos-${{ matrix.arch }}.dmg
+          hdiutil create -volname "RBC Community Map ${{ env.RELEASE_VERSION }}" \
+            -srcfolder build/dmg -ov -format UDZO \
+            build/RBC-Map-${{ env.RELEASE_VERSION }}-macos-${{ matrix.arch }}.dmg
           artifact_dir=build/macos/artifacts
           mkdir -p "$artifact_dir"
           printf '%s\n' '${{ github.sha }}' > "$artifact_dir/BUILD-SHA.txt"
           cp build/RBC-Map-${{ env.RELEASE_VERSION }}-macos-${{ matrix.arch }}.dmg "$artifact_dir/"
-          (cd "$artifact_dir" && shasum -a 256 RBC-Map-${{ env.RELEASE_VERSION }}-macos-${{ matrix.arch }}.dmg > RBC-Map-${{ env.RELEASE_VERSION }}-macos-${{ matrix.arch }}.dmg.sha256)
+          package="RBC-Map-${{ env.RELEASE_VERSION }}-macos-${{ matrix.arch }}.dmg"
+          (cd "$artifact_dir" && shasum -a 256 "$package" > "$package".sha256)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: RBC-Map-macos-${{ env.RELEASE_VERSION }}-${{ matrix.arch }}
@@ -472,13 +528,21 @@ jobs:
           persist-credentials: false
           ref: ${{ github.sha }}
       - name: Install Fedora build dependencies
-        run: dnf install -y python3 python3-pip gcc gcc-c++ make rpm-build libxcb libxkbcommon nss alsa-lib mesa-libEGL mesa-libgbm libXcomposite libXdamage libXrandr libXtst libX11-xcb libxkbfile libxshmfence libdrm gnome-keyring libsecret dbus-daemon dbus-tools xdg-utils util-linux xorg-x11-server-Xvfb xorg-x11-xauth
+        run: >-
+          dnf install -y python3 python3-pip gcc gcc-c++ make rpm-build libxcb libxkbcommon nss alsa-lib
+          mesa-libEGL mesa-libgbm libXcomposite libXdamage libXrandr libXtst libX11-xcb libxkbfile libxshmfence
+          libdrm gnome-keyring libsecret dbus-daemon dbus-tools xdg-utils util-linux xorg-x11-server-Xvfb
+          xorg-x11-xauth
       - name: Build PyInstaller bundle
-        run: python3 -m pip install --break-system-packages -r requirements.txt pyinstaller && python3 -m PyInstaller --clean --noconfirm tools/packaging/rbc-map.spec
+        run: >-
+          python3 -m pip install --break-system-packages -r requirements.txt pyinstaller && python3 -m PyInstaller
+          --clean --noconfirm tools/packaging/rbc-map.spec
       - name: Verify frozen bundle
         run: |
           check=build/rbc-map-self-check.txt
-          timeout 180 dbus-run-session -- sh -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ dist/'RBC-Map'/'RBC Community Map' --self-check="$check"
+          timeout 180 dbus-run-session -- sh -c \
+            'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ \
+            dist/'RBC-Map'/'RBC Community Map' --self-check="$check"
           test -s "$check"
           grep -Fx 'version=${{ env.RELEASE_VERSION }}' "$check"
           test "$(grep -Ec '^resource_(images|css|help)=True:' "$check")" -eq 3
@@ -487,7 +551,8 @@ jobs:
         run: |
           set -eux
           mkdir -p ~/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
-          mkdir -p build/rpm/root/opt/rbc-map build/rpm/root/usr/bin build/rpm/root/usr/share/applications build/rpm/root/usr/share/pixmaps
+          mkdir -p build/rpm/root/opt/rbc-map build/rpm/root/usr/bin build/rpm/root/usr/share/applications \
+              build/rpm/root/usr/share/pixmaps
           cp -a dist/RBC-Map/. build/rpm/root/opt/rbc-map/
           install -m 644 tools/packaging/rbc-map.png build/rpm/root/usr/share/pixmaps/rbc-map.png
           printf '%s\n' '#!/bin/sh' 'exec "/opt/rbc-map/RBC Community Map" "$@"' > build/rpm/root/usr/bin/rbc-map
@@ -510,7 +575,9 @@ jobs:
           Summary: RBC Community Map desktop application
           License: Apache-2.0
           BuildArch: x86_64
-          Requires: libstdc++ libgcc glib2 xcb-util-cursor xcb-util-wm xcb-util-image xcb-util-keysyms xcb-util-renderutil libxkbcommon-x11 libxkbcommon libXcomposite libXdamage libXrandr libXtst libX11-xcb libxkbfile libxshmfence libdrm nss alsa-lib mesa-libEGL mesa-libgbm libsecret
+          Requires: libstdc++ libgcc glib2 xcb-util-cursor xcb-util-wm xcb-util-image xcb-util-keysyms
+          Requires: xcb-util-renderutil libxkbcommon-x11 libxkbcommon libXcomposite libXdamage libXrandr libXtst
+          Requires: libX11-xcb libxkbfile libxshmfence libdrm nss alsa-lib mesa-libEGL mesa-libgbm libsecret
           %description
           RBC Community Map desktop application.
           %prep
@@ -534,10 +601,17 @@ jobs:
           cp build/*.rpm "$artifact_dir/"
           (cd "$artifact_dir" && sha256sum ./*.rpm > RBC-Map-${{ env.RELEASE_VERSION }}-rpm.sha256)
           command -v rbc-map
-          timeout 180 dbus-run-session -- sh -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ rbc-map --self-check="$artifact_dir/installed-self-check.txt"
-          grep -E '^keyring_backend=keyring\.(backends\.(SecretService\.Keyring|chainer\.ChainerBackend))' "$artifact_dir/installed-self-check.txt"
-          timeout 180 dbus-run-session -- sh -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec env QT_QPA_PLATFORM=offscreen "$@"' _ rbc-map --self-check-gui=load
-          timeout 180 dbus-run-session -- sh -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec xvfb-run -a env QT_QPA_PLATFORM=xcb "$@"' _ rbc-map --self-check-gui
+          timeout 180 dbus-run-session -- sh -c \
+            'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ \
+            rbc-map --self-check="$artifact_dir/installed-self-check.txt"
+          grep -E '^keyring_backend=keyring\.(backends\.(SecretService\.Keyring|chainer\.ChainerBackend))' \
+            "$artifact_dir/installed-self-check.txt"
+          timeout 180 dbus-run-session -- sh -c \
+            'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ \
+            env QT_QPA_PLATFORM=offscreen rbc-map --self-check-gui=load
+          timeout 180 dbus-run-session -- sh -c \
+            'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ \
+            xvfb-run -a env QT_QPA_PLATFORM=xcb rbc-map --self-check-gui
           timeout 60 rbc-map --self-check-gui=negative
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -553,7 +627,11 @@ jobs:
           persist-credentials: false
           ref: ${{ github.sha }}
       - name: Install Arch build dependencies
-        run: pacman -Syu --noconfirm python python-pip uv base-devel libxcb libxkbcommon libxkbcommon-x11 xcb-util-cursor xcb-util-wm xcb-util-image xcb-util-keysyms xcb-util-renderutil libxcomposite libxdamage libxrandr libxtst libxkbfile libxshmfence libdrm nss alsa-lib mesa dbus gnome-keyring libcap libsecret xdg-utils xorg-server-xvfb xorg-xauth
+        run: >-
+          pacman -Syu --noconfirm python python-pip uv base-devel libxcb libxkbcommon libxkbcommon-x11
+          xcb-util-cursor xcb-util-wm xcb-util-image xcb-util-keysyms xcb-util-renderutil libxcomposite libxdamage
+          libxrandr libxtst libxkbfile libxshmfence libdrm nss alsa-lib mesa dbus gnome-keyring libcap libsecret
+          xdg-utils xorg-server-xvfb xorg-xauth
       - name: Prepare GNOME Keyring for container smoke tests
         run: |
           daemon=$(command -v gnome-keyring-daemon)
@@ -563,12 +641,17 @@ jobs:
           fi
           useradd --create-home builder
       - name: Build PyInstaller bundle
-        run: uv python install 3.13 && uv venv --python 3.13 .venv && uv pip install --python .venv/bin/python -r requirements.txt pyinstaller && .venv/bin/python -m PyInstaller --clean --noconfirm tools/packaging/rbc-map.spec
+        run: >-
+          uv python install 3.13 && uv venv --python 3.13 .venv && uv pip install --python .venv/bin/python -r
+          requirements.txt pyinstaller && .venv/bin/python -m PyInstaller --clean --noconfirm
+          tools/packaging/rbc-map.spec
       - name: Verify frozen bundle
         run: |
           check=build/rbc-map-self-check.txt
           install -o builder -m 600 /dev/null "$check"
-          runuser -u builder -- timeout 180 dbus-run-session -- sh -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ dist/'RBC-Map'/'RBC Community Map' --self-check="$check"
+          runuser -u builder -- timeout 180 dbus-run-session -- sh -c \
+            'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ \
+            dist/'RBC-Map'/'RBC Community Map' --self-check="$check"
           test -s "$check"
           grep -Fx 'version=${{ env.RELEASE_VERSION }}' "$check"
           test "$(grep -Ec '^resource_(images|css|help)=True:' "$check")" -eq 3
@@ -586,16 +669,22 @@ jobs:
           pkgdesc='RBC Community Map desktop application'
           arch=('x86_64')
           license=('Apache')
-          depends=('libstdc++' 'libgcc' 'glib2' 'xcb-util-cursor' 'xcb-util-wm' 'xcb-util-image' 'xcb-util-keysyms' 'xcb-util-renderutil' 'libxkbcommon-x11' 'libxkbcommon' 'libxcomposite' 'libxdamage' 'libxrandr' 'libxtst' 'libxkbfile' 'libxshmfence' 'libdrm' 'nss' 'alsa-lib' 'mesa' 'libsecret')
+          depends=('libstdc++' 'libgcc' 'glib2' 'xcb-util-cursor' 'xcb-util-wm' 'xcb-util-image'
+            'xcb-util-keysyms' 'xcb-util-renderutil' 'libxkbcommon-x11' 'libxkbcommon' 'libxcomposite'
+            'libxdamage' 'libxrandr' 'libxtst' 'libxkbfile' 'libxshmfence' 'libdrm' 'nss' 'alsa-lib' 'mesa'
+            'libsecret')
           optdepends=('gnome-keyring: Secret Service credential storage' 'kwallet: KDE credential storage')
           options=('!strip' '!debug')
           package() {
-            install -d "$pkgdir/opt/rbc-map" "$pkgdir/usr/bin" "$pkgdir/usr/share/applications" "$pkgdir/usr/share/pixmaps"
+            install -d "$pkgdir/opt/rbc-map" "$pkgdir/usr/bin" "$pkgdir/usr/share/applications" \
+              "$pkgdir/usr/share/pixmaps"
             cp -a "$startdir/rbc-map/." "$pkgdir/opt/rbc-map/"
             install -m 644 "$startdir/rbc-map.png" "$pkgdir/usr/share/pixmaps/rbc-map.png"
             printf '%s\n' '#!/bin/sh' 'exec "/opt/rbc-map/RBC Community Map" "$@"' > "$pkgdir/usr/bin/rbc-map"
             chmod 755 "$pkgdir/usr/bin/rbc-map"
-            printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=RBC Community Map' 'Exec=rbc-map' 'Icon=rbc-map' 'Categories=Game;' > "$pkgdir/usr/share/applications/rbc-map.desktop"
+            printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=RBC Community Map' \
+              'Exec=rbc-map' 'Icon=rbc-map' 'Categories=Game;' \
+              > "$pkgdir/usr/share/applications/rbc-map.desktop"
           }
           EOF
           chown -R builder:builder build/arch
@@ -608,10 +697,17 @@ jobs:
           (cd "$artifact_dir" && sha256sum ./*.pkg.tar.zst > RBC-Map-${{ env.RELEASE_VERSION }}-arch.sha256)
           command -v rbc-map
           install -o builder -m 600 /dev/null "$artifact_dir/installed-self-check.txt"
-          runuser -u builder -- timeout 180 dbus-run-session -- sh -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ rbc-map --self-check="$artifact_dir/installed-self-check.txt"
-          grep -E '^keyring_backend=keyring\.(backends\.(SecretService\.Keyring|chainer\.ChainerBackend))' "$artifact_dir/installed-self-check.txt"
-          runuser -u builder -- timeout 180 dbus-run-session -- sh -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec env QT_QPA_PLATFORM=offscreen "$@"' _ rbc-map --self-check-gui=load
-          runuser -u builder -- timeout 180 dbus-run-session -- sh -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec xvfb-run -a env QT_QPA_PLATFORM=xcb "$@"' _ rbc-map --self-check-gui
+          runuser -u builder -- timeout 180 dbus-run-session -- sh -c \
+            'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ \
+            rbc-map --self-check="$artifact_dir/installed-self-check.txt"
+          grep -E '^keyring_backend=keyring\.(backends\.(SecretService\.Keyring|chainer\.ChainerBackend))' \
+            "$artifact_dir/installed-self-check.txt"
+          runuser -u builder -- timeout 180 dbus-run-session -- sh -c \
+            'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ \
+            env QT_QPA_PLATFORM=offscreen rbc-map --self-check-gui=load
+          runuser -u builder -- timeout 180 dbus-run-session -- sh -c \
+            'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec "$@"' _ \
+            xvfb-run -a env QT_QPA_PLATFORM=xcb rbc-map --self-check-gui
           runuser -u builder -- timeout 60 rbc-map --self-check-gui=negative
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

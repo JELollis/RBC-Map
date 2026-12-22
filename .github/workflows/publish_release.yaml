@@ -18,8 +18,8 @@ name: Publish release
 
 on:
   workflow_run:
-    workflows: ["Release builds"]
-    types: [completed]
+    workflows: [ "Release builds" ]
+    types: [ completed ]
   workflow_dispatch:
     inputs:
       run_id:
@@ -72,7 +72,8 @@ jobs:
             exit 0
           }
 
-          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$WORKFLOW_REF" != "refs/heads/dev" && "$WORKFLOW_REF" != "refs/heads/release" ]]; then
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && \
+              "$WORKFLOW_REF" != "refs/heads/dev" && "$WORKFLOW_REF" != "refs/heads/release" ]]; then
             echo "Run this workflow from dev or release; $WORKFLOW_REF is not a branch that publishes." >&2
             exit 1
           fi
@@ -91,7 +92,8 @@ jobs:
           source_branch="$(jq -r '.head_branch // ""' <<<"$run_json")"
           build_sha="$(jq -r '.head_sha // ""' <<<"$run_json")"
 
-          if [[ "$workflow_name" != "Release builds" || "$workflow_path" != ".github/workflows/release-build.yml" ]]; then
+          if [[ "$workflow_name" != "Release builds" || \
+              "$workflow_path" != ".github/workflows/release-build.yml" ]]; then
             echo "Run $REQUESTED_RUN_ID is not the repository's Release builds workflow." >&2
             exit 1
           fi
@@ -123,7 +125,8 @@ jobs:
           workflow_content="$(gh api \
             "repos/$GITHUB_REPOSITORY/contents/.github/workflows/release-build.yml?ref=$build_sha" \
             -H "Accept: application/vnd.github.raw")"
-          version="$(printf '%s\n' "$workflow_content" | sed -nE 's/^  RELEASE_VERSION: "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p')"
+          version="$(printf '%s\n' "$workflow_content" | \
+              sed -nE 's/^  RELEASE_VERSION: "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p')"
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Could not resolve one valid RELEASE_VERSION from the source build workflow." >&2
             exit 1
@@ -160,7 +163,7 @@ jobs:
               exit 1
             fi
             if [[ "$tagged_sha" != "$build_sha" ]]; then
-              echo "Tag $tag already points to $tagged_sha, not source commit $build_sha. Bump RELEASE_VERSION for a new release." >&2
+              echo "Tag $tag points to $tagged_sha, not $build_sha. Bump RELEASE_VERSION." >&2
               exit 1
             fi
           elif ! grep -Fq "HTTP 404" "$tag_error"; then
@@ -411,7 +414,7 @@ jobs:
             if [[ "$tag_exists" != "true" ]]; then
               target="$(jq -r '.target_commitish // ""' <<<"$release_json")"
               if [[ "$target" != "$BUILD_SHA" ]]; then
-                echo "Release $RELEASE_TAG would create tag $RELEASE_TAG at '$target', not source commit $BUILD_SHA." >&2
+                echo "Release would create tag $RELEASE_TAG at '$target', not source commit $BUILD_SHA." >&2
                 exit 1
               fi
             fi
@@ -505,7 +508,8 @@ jobs:
           missing=""
           while IFS= read -r file; do
             name="${file##*/}"
-            if [[ -z "$(jq -r --arg name "$name" '[.[] | select(.name == $name)][0] // empty' <<<"$asset_data")" ]]; then
+            if [[ -z "$(jq -r --arg \
+              name "$name" '[.[] | select(.name == $name)][0] // empty' <<<"$asset_data")" ]]; then
               missing="$missing $name"
             fi
           done < <(find staging/assets -maxdepth 1 -type f -print | sort)
