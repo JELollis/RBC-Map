@@ -870,8 +870,8 @@ Discord bot-powered JSON endpoint (`locations.json`).
   Discord bot.
 - 🧭 **Countdown Timers**: Set Destination and Powers dialogs now show **next shop/guild move time** and **live
   countdowns**.
-- 🏷️ **Nickname-Based Dropdowns**: Canonical building names now normalized to internal nicknames in all dropdowns
-  (e.g., "Ace Pawn" → "Ace Porn").
+- 🏷️ **Nickname-Based Dropdowns**: Canonical building names now normalized to internal nicknames in all dropdowns (e.g.,
+  "Ace Pawn" → "Ace Porn").
 - 🖌️ **Minimap Rendering Stabilized**: Refined `draw_minimap()` logic ensures label rendering is clean and
   consistent at all zoom levels.
 - 🪵 **Log Viewer Improved**: Filterable logs now support persistent logging level preference and visibility toggling
