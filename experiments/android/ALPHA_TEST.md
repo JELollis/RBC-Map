@@ -28,7 +28,7 @@ This is an alpha test build. It is not on Google Play.
 3. Add your character (game name and password). The password is stored in the
    Android Keystore, encrypted, in app-private storage.
 4. Log in on the game page.
-5. Tap **Map** in the toolbar to show the map panel. Tap **Game** to go back
+5. Tap **GPS** in the toolbar to show the map panel. Tap **Game** to go back
    to the game page.
 
 ## What to test
@@ -48,7 +48,7 @@ This is an alpha test build. It is not on Google Play.
 - HttpOnly login cookies (such as the game `ip` cookie) cannot be read by the
   app, so the password from the Android Keystore is used to log in again.
 - The full in-page map panel is not part of this alpha. The map is a
-  separate panel, opened with the **Map** button. Route lines are drawn over
+  separate panel, opened with the **GPS** button. Route lines are drawn over
   the 3x3 grid on the game page.
 - Auto-update is not part of this alpha. Install new APKs by hand.
 - The game website must be reachable from the device. The map data update

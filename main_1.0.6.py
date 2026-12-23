@@ -179,6 +179,31 @@ import PySide6.QtGui  # kept for dynamic access
 from PySide6 import QtCore
 
 
+def open_external_url(url: str) -> bool:
+    """Open a link in the system default browser."""
+    if IS_ANDROID:
+        # Python's webbrowser module has no browser on Android: start the
+        # system browser with a VIEW intent.
+        try:
+            from jnius import autoclass
+
+            Intent = autoclass("android.content.Intent")
+            Uri = autoclass("android.net.Uri")
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            PythonActivity.mActivity.startActivity(intent)
+            return True
+        except Exception as exc:
+            logging.error("Failed to open URL %s on Android: %s", url, exc)
+            return False
+    try:
+        return bool(webbrowser.open(url))
+    except Exception as exc:
+        logging.error("Failed to open URL %s: %s", url, exc)
+        return False
+
+
 # -----------------------
 # Global Constants
 # -----------------------
@@ -6053,16 +6078,60 @@ class RBCCommunityMap(QMainWindow):
             self._apply_android_layout_mode()
         self._update_navigation_sizes()
 
+    @staticmethod
+    def _screen_is_large(screen) -> bool:
+        """True when a screen's short side is at least 600 logical px."""
+        if screen is None:
+            return False
+        try:
+            geometry = screen.availableGeometry()
+        except Exception:
+            return False
+        return min(geometry.width(), geometry.height()) >= 600
+
+    def _android_large_screen(self) -> bool:
+        """True on an Android tablet or an external monitor (DeX)."""
+        if not IS_ANDROID:
+            return False
+        screen = None
+        try:
+            handle = self.windowHandle()
+            if handle is not None:
+                screen = handle.screen()
+            if screen is None:
+                screen = self.screen()
+        except Exception:
+            screen = None
+        if screen is not None:
+            return self._screen_is_large(screen)
+        return min(self.width(), self.height()) >= 600
+
+    def _update_android_large_screen_actions(self) -> None:
+        """Show the touch pad and pin options only on large screens."""
+        if not IS_ANDROID:
+            return
+        large = self._android_large_screen()
+        for attr in ("pin_map_action", "touch_pad_action"):
+            action = getattr(self, attr, None)
+            if action is not None:
+                action.setVisible(large)
+
+        changed = large != getattr(self, "_android_large_screen_state", None)
+        self._android_large_screen_state = large
+        if changed:
+            QTimer.singleShot(0, self.update_web_nav_lines)
+
     def _android_dock_ok(self) -> bool:
-        """True for an Android tablet held in landscape."""
+        """True for an Android tablet or DeX monitor in landscape."""
         if not IS_ANDROID:
             return False
         width, height = self.width(), self.height()
-        # Tablets have a short side of about 600 logical px or more;
-        # phones are about 360 logical px in landscape.
+        # Only large screens can pin the map: tablets and DeX monitors.
+        if not self._android_large_screen():
+            return False
         if not getattr(self, "pin_map_landscape", True):
             return False
-        return width > height and min(width, height) >= 600
+        return width > height
 
     def _apply_map_panel_compact(self, compact: bool) -> None:
         """Tablet landscape: use desktop-like compact map panel controls."""
@@ -6159,6 +6228,7 @@ class RBCCommunityMap(QMainWindow):
         """Dock the map on the left on tablet landscape; single page otherwise."""
         if not IS_ANDROID or not hasattr(self, "mobile_splitter"):
             return
+        self._update_android_large_screen_actions()
         docked = self._android_dock_ok()
         if (
             not force
@@ -6202,7 +6272,7 @@ class RBCCommunityMap(QMainWindow):
             webview_container.setVisible(True)
             if hasattr(self, "mobile_map_button"):
                 self.mobile_map_button.setVisible(True)
-                self.mobile_map_button.setText("Map")
+                self.mobile_map_button.setText("GPS")
             if game_bar is not None:
                 game_bar.setVisible(True)
             QTimer.singleShot(0, self._update_navigation_sizes)
@@ -7646,7 +7716,7 @@ class RBCCommunityMap(QMainWindow):
         self.browser_controls_layout.addWidget(refresh_button)
 
         if IS_ANDROID:
-            self.mobile_map_button = QPushButton("Map")
+            self.mobile_map_button = QPushButton("GPS")
             self.mobile_map_button.setCursor(Qt.CursorShape.PointingHandCursor)
             self.mobile_map_button.setMinimumHeight(44)
             self.mobile_map_button.clicked.connect(self.toggle_mobile_map)
@@ -7731,9 +7801,7 @@ class RBCCommunityMap(QMainWindow):
         kofi_button.setCursor(Qt.CursorShape.PointingHandCursor)
         kofi_button.setFlat(True)
         kofi_button.clicked.connect(
-            lambda: PySide6.QtGui.QDesktopServices.openUrl(
-                QUrl("https://ko-fi.com/jelollis")
-            )
+            lambda: open_external_url("https://ko-fi.com/jelollis")
         )
 
         # Set spacing between buttons to make them closer together
@@ -8249,6 +8317,7 @@ class RBCCommunityMap(QMainWindow):
 
         # Settings menu
         settings_menu = menu_bar.addMenu("Settings")
+        self.settings_menu = settings_menu
 
         theme_action = PySide6.QtGui.QAction("Change Theme", self)
         theme_action.triggered.connect(self.change_theme)
@@ -8284,19 +8353,19 @@ class RBCCommunityMap(QMainWindow):
             self.pin_map_action.toggled.connect(self.on_pin_map_toggled)
             settings_menu.addAction(self.pin_map_action)
 
-        # Keybindings Submenu
-        keybindings_menu = settings_menu.addMenu("Keybindings")
-
         if IS_ANDROID:
-            # Android has no keyboard: only the on-screen touch pad toggle.
+            # Android has no keyboard keybindings: show only the touch pad
+            # toggle, directly in Settings, and no Keybindings submenu.
             self.touch_pad_enabled = self.load_touch_pad_enabled()
             self.touch_pad_action = PySide6.QtGui.QAction(
                 "On-screen Movement Pad", self, checkable=True
             )
             self.touch_pad_action.setChecked(bool(self.touch_pad_enabled))
             self.touch_pad_action.toggled.connect(self.on_touch_pad_toggled)
-            keybindings_menu.addAction(self.touch_pad_action)
+            settings_menu.addAction(self.touch_pad_action)
         else:
+            # Keybindings Submenu
+            keybindings_menu = settings_menu.addMenu("Keybindings")
             self.keybind_wasd_action = PySide6.QtGui.QAction(
                 "WASD", self, checkable=True
             )
@@ -8327,6 +8396,7 @@ class RBCCommunityMap(QMainWindow):
 
         # Logging Level Submenu
         log_level_menu = settings_menu.addMenu("Logging Level")
+        self.log_level_menu = log_level_menu
 
         self.log_level_actions = {}
 
@@ -8375,13 +8445,13 @@ class RBCCommunityMap(QMainWindow):
 
         avitd_action = PySide6.QtGui.QAction("AVITD", self)
         avitd_action.triggered.connect(
-            lambda: webbrowser.open("https://aviewinthedark.net/")
+            lambda: open_external_url("https://aviewinthedark.net/")
         )
         resources_menu.addAction(avitd_action)
 
         rb_wiki_action = PySide6.QtGui.QAction("RB Wiki", self)
         rb_wiki_action.triggered.connect(
-            lambda: webbrowser.open("https://ravenblack.city/")
+            lambda: open_external_url("https://ravenblack.city/")
         )
         resources_menu.addAction(rb_wiki_action)
 
@@ -8390,13 +8460,13 @@ class RBCCommunityMap(QMainWindow):
 
         faq_action = PySide6.QtGui.QAction("FAQ", self)
         faq_action.triggered.connect(
-            lambda: webbrowser.open("https://quiz.ravenblack.net/faq.pl")
+            lambda: open_external_url("https://quiz.ravenblack.net/faq.pl")
         )
         help_menu.addAction(faq_action)
 
         how_to_play_action = PySide6.QtGui.QAction("How to Play", self)
         how_to_play_action.triggered.connect(
-            lambda: webbrowser.open("https://quiz.ravenblack.net/bloodhowto.html")
+            lambda: open_external_url("https://quiz.ravenblack.net/bloodhowto.html")
         )
         help_menu.addAction(how_to_play_action)
 
@@ -8410,7 +8480,7 @@ class RBCCommunityMap(QMainWindow):
 
         report_issue_action = PySide6.QtGui.QAction("Report an Issue", self)
         report_issue_action.triggered.connect(
-            lambda: webbrowser.open("https://github.com/JELollis/RBC-Map/issues/new")
+            lambda: open_external_url("https://github.com/JELollis/RBC-Map/issues/new")
         )
         help_menu.addAction(report_issue_action)
 
@@ -8504,11 +8574,11 @@ class RBCCommunityMap(QMainWindow):
             menu.popup(self.cursor().pos())
 
     def _android_tablet_landscape_geometry(self) -> bool:
-        """True on an Android tablet in landscape (pin setting ignored)."""
+        """True on a large Android screen in landscape (pin setting ignored)."""
         if not IS_ANDROID:
             return False
         width, height = self.width(), self.height()
-        return width > height and min(width, height) >= 600
+        return width > height and self._android_large_screen()
 
     def _reset_mobile_map_width(self) -> None:
         """Let the map panel fill its container again."""
@@ -8537,7 +8607,7 @@ class RBCCommunityMap(QMainWindow):
             self._apply_map_panel_compact(False)
             self.mobile_map_scroll.setVisible(False)
             self.mobile_webview_container.setVisible(True)
-            self.mobile_map_button.setText("Map")
+            self.mobile_map_button.setText("GPS")
             QTimer.singleShot(0, self._update_navigation_sizes)
         else:
             self._mobile_map_visible = True
@@ -9672,6 +9742,10 @@ class RBCCommunityMap(QMainWindow):
         page.toHtml(process_loaded_html)
         css = self.load_current_css()
         self.apply_custom_css(css)
+        if IS_ANDROID:
+            # Re-apply the touch pad and route overlay once the page is ready.
+            QTimer.singleShot(150, self.update_web_nav_lines)
+            QTimer.singleShot(600, self.update_web_nav_lines)
 
         if self._pending_cookie_character:
             request_id = self._pending_cookie_request_id
@@ -11723,7 +11797,10 @@ class RBCCommunityMap(QMainWindow):
         if IS_ANDROID:
             try:
                 pad_payload = {
-                    "enabled": bool(getattr(self, "touch_pad_enabled", False))
+                    "enabled": bool(
+                        getattr(self, "touch_pad_enabled", False)
+                    )
+                    and self._android_large_screen()
                 }
                 pad_script = (
                     f"({ANDROID_TOUCH_PAD_JS})({json.dumps(pad_payload)})"
@@ -12387,7 +12464,7 @@ class RBCCommunityMap(QMainWindow):
     @staticmethod
     def open_website():
         """Open the RBC Website in the system's default web browser."""
-        webbrowser.open("https://lollis-home.ddns.net/viewpage.php?page_id=2")
+        open_external_url("https://lollis-home.ddns.net/viewpage.php?page_id=2")
 
     def show_about_dialog(self):
         """
@@ -17632,10 +17709,7 @@ class DiscordServerDialog(QDialog):
 
     @staticmethod
     def _open_link(url: str) -> None:
-        try:
-            webbrowser.open(url)
-        except Exception as exc:
-            logging.error("Failed to open URL %s: %s", url, exc)
+        open_external_url(url)
 
     def _show_empty_state(self) -> None:
         label = QLabel("No Discord servers are currently configured.")
