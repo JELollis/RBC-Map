@@ -353,3 +353,57 @@ buttons and destination combo box are fully visible.
 Note: the first launch after installing a debug APK can take long enough that
 a tap during startup triggers an Android ANR dialog. Relaunching (extraction is
 cached) avoids it.
+
+## Alpha app test record (real devices, arm64-v8a release APK)
+
+App: `org.rbcmap.app`, version 0.1.0, minSdk 29, targetSdk 36, signed alpha
+release. Test build SHA-256 `060a32834e0c3434cc5f99f97ebb69597a96fda698016620d38a0886e620ede5`
+(2026-12-23).
+
+| Device | Android | API | Size / layout | Result |
+|--------|---------|-----|---------------|--------|
+| Galaxy Tab S6 (`R52N90Q1XCD`) | 13 | 33 | Tablet 2560x1600 landscape, pinned sidebar | Pass (2026-12-23) |
+| Galaxy S26 | 17 | 37 | Phone 1080x2340 portrait | Earlier alpha build passed. 2026-12-23 rebuild installed; device was locked at PIN screen, so this build was not retested. |
+
+Galaxy Tab S6 checks on 2026-12-23 (build `060a3283...`):
+
+- Launch, login, pinned map panel and sidebar width. The sidebar stays at the
+  computed 20% docked width and is not clipped after relayout.
+- Map data, nearest bank/transit/tavern AP info, destination bar, route line on
+  the minimap and over the 3x3 grid, compass text.
+- Column and Row drop-downs: they are non-editable on Android, so a tap opens
+  the list without the keyboard. Picked Cedar and 15th, tapped Go, the minimap
+  recentered on Cedar & 15th.
+- Character List: raised the compact list to about three rows (104 dp). Both
+  characters (Nesmuth, Corbine) show and can be tapped. The list scroll bar is
+  always visible in compact mode.
+- Zoom In at max zoom does nothing; Zoom Out works and shows the full city map.
+  Refresh redraws the map. Website and Resources > RB Wiki open Chrome.
+- Pin Map Panel (Landscape) off: the map hides, the game fills the screen and
+  the toolbar shows GPS. On again: the pinned sidebar returns.
+- Menu > File > Exit closes the app (process gone, launcher on top). Relaunch
+  keeps characters and settings; Column/Row reset to the placeholder text.
+- Help submenu opens (FAQ, How to Play, About, Credits, Report an Issue, View
+  Help). Menu > Settings submenu opens.
+- Earlier on the same tablet: Set Destination dialog, validation and
+  autocomplete (`The Booze Hall`), Tools dialogs (Database Viewer, Shopping
+  List, Damage Calculator, Power Reference, Log Viewer), touch pad movement,
+  character switch, scrollbar drag, no logcat errors.
+
+Not retested on the tablet for this build: portrait rotation (the tablet
+ignored `wm user-rotation lock 1` and settings `user_rotation 1`; settings were
+restored to `accelerometer_rotation 1`, `user_rotation 0`, `wm user-rotation
+free`), theme/CSS dialogs, and the On-screen Movement Pad toggle. Check these
+on an emulator or at the next device pass.
+
+Remaining Android API and size coverage (APIs 29, 30, 31, 32, 34, 35, 36 and
+Foldable / Freeform sizes) needs emulators. The Linux host has 9 GB RAM, 16 GB
+disk free, only an API 37 Play Store x86_64 image, and the alpha APK is
+arm64-only; the emulator tests are handed to the Windows iteration. See
+`WINDOWS_EMULATOR_TEST.md` for the exact steps, AVD table, and checklist.
+
+x86_64 alpha APK for emulators (same source, `verify_apk.sh` passed, minSdk 29,
+targetSdk 36): `experiments/android/RBCMap-0.1.0-x86_64-alpha.apk`, SHA-256
+`c57aec4abbaf53e8aae97874cc71f9a48cdcb827666de70d5a009da8e22f7fed`. Copy on the
+ISO share: `software/Android Packages/RBCMap-0.1.0-x86_64-alpha.apk`. It has
+not been run on an emulator yet; the Windows iteration does that.

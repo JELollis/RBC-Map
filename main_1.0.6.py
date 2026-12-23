@@ -991,6 +991,41 @@ from PySide6.QtWidgets import (
     QSplitter,
 )
 
+
+class AndroidComboPopupFilter(QtCore.QObject):
+    """Android: open an editable combo's list on an arrow tap.
+
+    An editable QComboBox gives the tap to its line edit, which opens the
+    keyboard instead of the list. A tap in the arrow area opens the list
+    after the finger lifts, so the same tap cannot pick an item.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._armed = None
+
+    def eventFilter(self, source, event):
+        """Open the list when the combo arrow receives a tap."""
+        if IS_ANDROID and isinstance(source, QComboBox):
+            etype = event.type()
+            if etype == QEvent.Type.MouseButtonPress:
+                try:
+                    x_pos = event.position().x()
+                except AttributeError:
+                    x_pos = event.pos().x()
+                width = max(1, source.width())
+                arrow_zone = min(64, max(40, width // 6))
+                if x_pos >= width - arrow_zone:
+                    self._armed = source
+                    return True
+            elif etype == QEvent.Type.MouseButtonRelease:
+                if self._armed is source:
+                    self._armed = None
+                    QTimer.singleShot(0, source.showPopup)
+                    return True
+        return super().eventFilter(source, event)
+
+
 if IS_ANDROID:
     # PySide6 Android wheel has no QtWebEngine/QtNetwork/keyring; use the
     # validated Android backends through a QWebEngine-compatible shim.
@@ -6076,6 +6111,17 @@ class RBCCommunityMap(QMainWindow):
         super().resizeEvent(event)
         if IS_ANDROID:
             self._apply_android_layout_mode()
+            if getattr(self, "_mobile_docked", False):
+                # Keep the pinned panel at its planned width after a resize;
+                # the first layout pass can see a smaller window size.
+                total = max(1, self.mobile_splitter.width() or self.width())
+                panel = max(200, min(320, int(total * 0.20)))
+                self.mobile_map_scroll.setMinimumWidth(panel)
+                sizes = self.mobile_splitter.sizes()
+                if abs(sizes[0] - panel) > 4:
+                    self.mobile_splitter.setSizes(
+                        [panel, max(200, total - panel)]
+                    )
         self._update_navigation_sizes()
 
     @staticmethod
@@ -6191,8 +6237,8 @@ class RBCCommunityMap(QMainWindow):
             )
         if hasattr(self, "character_list"):
             self.character_list.setMinimumHeight(24 if compact else 0)
-            # A small list keeps the panel's size hint below the screen height.
-            self.character_list.setMaximumHeight(36 if compact else 16777215)
+            # Show about three rows on Android so finger taps and swipes work.
+            self.character_list.setMaximumHeight(104 if compact else 16777215)
             # The compact list scrolls inside, so keep its scroll bar visible.
             if compact:
                 self.character_list.setVerticalScrollBarPolicy(
@@ -6213,6 +6259,18 @@ class RBCCommunityMap(QMainWindow):
                     Qt.ScrollBarPolicy.ScrollBarAsNeeded
                 )
                 self.character_list.setStyleSheet("")
+        if hasattr(self, "character_list"):
+            # Let a finger drag the list itself in the narrow docked panel.
+            try:
+                if compact:
+                    QScroller.grabGesture(
+                        self.character_list.viewport(),
+                        QScroller.ScrollerGestureType.TouchGesture,
+                    )
+                else:
+                    QScroller.ungrabGesture(self.character_list.viewport())
+            except Exception as exc:
+                logging.debug("Character list scroller setup skipped: %s", exc)
         for combo, short_text, long_text in (
             (getattr(self, "combo_columns", None), "Column", "Select Column"),
             (getattr(self, "combo_rows", None), "Row", "Select Row"),
@@ -6257,6 +6315,7 @@ class RBCCommunityMap(QMainWindow):
                 game_bar.setVisible(False)
             total = max(1, self.mobile_splitter.width() or self.width())
             panel = max(200, min(320, int(total * 0.20)))
+            self.mobile_map_scroll.setMinimumWidth(panel)
             self.mobile_splitter.setSizes([panel, max(200, total - panel)])
             map_scroll.verticalScrollBar().setValue(0)
             QTimer.singleShot(0, self._update_navigation_sizes)
@@ -6264,6 +6323,8 @@ class RBCCommunityMap(QMainWindow):
             self.update_minimap()
         else:
             # Portrait or phone: one page at a time, start on the game page.
+            if hasattr(self, "mobile_map_scroll"):
+                self.mobile_map_scroll.setMinimumWidth(0)
             self._mobile_map_visible = False
             self._mobile_compact_map = False
             self._reset_mobile_map_width()
@@ -7970,9 +8031,9 @@ class RBCCommunityMap(QMainWindow):
         combo_go_layout = QHBoxLayout()
         combo_go_layout.setSpacing(5)
 
-        # --- Editable, searchable COLUMN ComboBox ---
+        # --- Editable, searchable COLUMN ComboBox (Android picks from the list) ---
         self.combo_columns = QComboBox()
-        self.combo_columns.setEditable(True)
+        self.combo_columns.setEditable(not IS_ANDROID)
         self.combo_columns.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.combo_columns.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
@@ -8001,10 +8062,12 @@ class RBCCommunityMap(QMainWindow):
         if column_edit is not None:
             column_edit.installEventFilter(self)
         self.combo_columns.installEventFilter(self)
+        self._combo_popup_filter = AndroidComboPopupFilter(self)
+        self.combo_columns.installEventFilter(self._combo_popup_filter)
 
-        # --- Editable, searchable ROW ComboBox ---
+        # --- Editable, searchable ROW ComboBox (Android picks from the list) ---
         self.combo_rows = QComboBox()
-        self.combo_rows.setEditable(True)
+        self.combo_rows.setEditable(not IS_ANDROID)
         self.combo_rows.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.combo_rows.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
@@ -8031,6 +8094,7 @@ class RBCCommunityMap(QMainWindow):
         if row_edit is not None:
             row_edit.installEventFilter(self)
         self.combo_rows.installEventFilter(self)
+        self.combo_rows.installEventFilter(self._combo_popup_filter)
 
         self._map_combos = [self.combo_columns, self.combo_rows]
 
@@ -8584,6 +8648,7 @@ class RBCCommunityMap(QMainWindow):
         """Let the map panel fill its container again."""
         if not hasattr(self, "mobile_map_scroll"):
             return
+        self.mobile_map_scroll.setMinimumWidth(0)
         self.mobile_map_scroll.setWidgetResizable(True)
         self.mobile_map_scroll.setAlignment(Qt.AlignmentFlag(0))
         frame = getattr(self, "left_frame", None)
@@ -15455,10 +15520,12 @@ class SetDestinationDialog(QDialog):
             "QComboBox { border: 2px solid #5F6368; padding: 5px; border-radius: 4px; }"
         )
 
+        self._combo_popup_filter = AndroidComboPopupFilter(self)
         for dropdown in dropdowns:
             dropdown.setStyleSheet(style)
             dropdown.setEditable(True)
             dropdown.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+            dropdown.installEventFilter(self._combo_popup_filter)
             if IS_ANDROID:
                 # Keep long destination names inside the phone screen width.
                 dropdown.setSizeAdjustPolicy(
