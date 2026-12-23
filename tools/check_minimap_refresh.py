@@ -35,16 +35,17 @@ def _load_methods(names):
     ]
     # noinspection PyUnresolvedReferences
     assert {node.name for node in wanted} == set(names)
-    building_map = next(
-        # noinspection PyUnresolvedReferences
-        ast.literal_eval(node.value)
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Assign)
-               and any(
-            isinstance(target, ast.Name) and target.id == "BUILDING_CLASS_MAP"
-                for target in node.targets
-        )
-    )
+
+    def literal_setting(name: str) -> Any:
+        """Read a module constant without running application startup."""
+        for statement in tree.body:
+            if not isinstance(statement, ast.Assign):
+                continue
+            for target in statement.targets:
+                if isinstance(target, ast.Name) and target.id == name:
+                    return ast.literal_eval(statement.value)
+        raise AssertionError(f"Missing application constant {name}")
+
     helper_nodes = [
         node
         for node in tree.body
@@ -52,19 +53,10 @@ def _load_methods(names):
            and node.name
            in {"canonical_street_label", "canonical_street_names_by_coordinate"}
     ]
-    aliases_node = next(
-        node
-            for node in tree.body
-            if isinstance(node, ast.Assign)
-               and any(
-            isinstance(target, ast.Name) and target.id == "CITY_LIMIT_ALIASES"
-                for target in node.targets
-        )
-    )
     namespace: dict[str, Any] = {
-        "CITY_LIMIT_ALIASES": ast.literal_eval(aliases_node.value),
+        "CITY_LIMIT_ALIASES": literal_setting("CITY_LIMIT_ALIASES"),
         "BeautifulSoup": BeautifulSoup,
-        "BUILDING_CLASS_MAP": building_map,
+        "BUILDING_CLASS_MAP": literal_setting("BUILDING_CLASS_MAP"),
         "datetime": datetime,
         "utc_now_text": lambda: "2026-01-01 00:00:00",
         "logging": logging,

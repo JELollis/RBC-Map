@@ -69,6 +69,31 @@ else:
     print("already patched", path)
 PY
 
+# Android's extractNativeLibs only extracts APK lib/<abi> files whose names
+# match lib*.so (API <= 35, non-debuggable apps). The PySide6 recipe copies the
+# Qt binding modules as libQt*.abi3.so; list those same names in the Qt
+# bootstrap's libs.xml template so QtLoader finds them in nativeLibraryDir.
+TEMPLATE="$P4A/pythonforandroid/bootstraps/qt/build/templates/libs.tmpl.xml"
+if [ ! -f "$TEMPLATE" ]; then
+  echo "missing Qt bootstrap libs template: $TEMPLATE" >&2
+  exit 1
+fi
+python3 - "$TEMPLATE" <<'PY'
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+text = path.read_text()
+old = '<item>{{ arch }};Qt{{ qt_lib }}.abi3.so</item>'
+new = '<item>{{ arch }};libQt{{ qt_lib }}.abi3.so</item>'
+if old in text:
+    path.write_text(text.replace(old, new))
+    print("patched", path)
+elif new in text:
+    print("already patched", path)
+else:
+    raise SystemExit("unexpected libs.tmpl.xml content")
+PY
+
 # Drop the cached bootstrap build so libmain is rebuilt with pyjniusjni.c.
 PLATFORM_DIR="$(cd "$P4A/.." && pwd)"
 for BUILD_DIR in "$PLATFORM_DIR"/build-*/build/bootstrap_builds/qt; do

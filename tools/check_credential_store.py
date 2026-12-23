@@ -1221,9 +1221,12 @@ def main() -> int:
         # Android also reports Linux on some runtimes, but has no desktop keyring.
         with (
             patch.object(sys, "platform", "linux"),
-            patch.multiple(credential_store, IS_ANDROID=True, _linux_keyring_disabled=True),
+            patch.multiple(
+                credential_store, IS_ANDROID=True, _linux_keyring_disabled=True
+            ),
+            patch.object(FakeKeyring, "get_password", return_value="mobile"),
         ):
-            assert credential_store._run_keyring(lambda: "mobile") == "mobile"
+            assert get_secret("test", "account") == "mobile"
         set_secret("test", "account", "secret")
         assert get_secret("test", "account") == "secret"
         delete_secret("test", "account")

@@ -90,6 +90,7 @@ android.minapi = 29
 android.ndk_api = 29
 android.no-byte-compile-python = True
 android.debug = 0
+android.release_artifact = apk
 p4a.bootstrap = qt
 p4a.local_recipes = $PROJECT/deployment/recipes
 p4a.branch = master

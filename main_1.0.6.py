@@ -915,6 +915,7 @@ from PySide6.QtCore import (
     QDateTime,
     QEasingCurve,
     QEvent,
+    QMetaObject,
     QMimeData,
     QPropertyAnimation,
     QRect,
@@ -946,6 +947,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -1260,6 +1262,322 @@ LOGIN_FORM_FINDER_JS = f"""
 }})()
 """
 
+# Draw the minimap navigation lines over the 3x3 city grid in the game page.
+# The page's grid cells carry hidden x/y move coordinates; those are one less
+# than the map coordinates used by the minimap (player square, destinations).
+# Lines are clipped to the grid table and never take pointer input, so the
+# move forms stay usable.
+WEB_NAV_LINES_JS = r"""
+function (payload) {
+    var NS = "http://www.w3.org/2000/svg";
+    function clearOverlay() {
+        var node = document.getElementById("rbc-nav-lines");
+        if (node && node.parentNode) node.parentNode.removeChild(node);
+    }
+    function render(data) {
+        window.__rbcNavLinesPayload = data;
+        if (!data || !data.lines || !data.lines.length) {
+            clearOverlay();
+            return "cleared";
+        }
+        // The view can be hidden during startup (0x0 viewport). Do not store
+        // stale coordinates; retry until the view has a real size.
+        if (!(window.innerWidth > 0) || !(window.innerHeight > 0)) {
+            clearOverlay();
+            if (!window.__rbcNavLinesRetry) {
+                window.__rbcNavLinesRetry = window.setTimeout(function () {
+                    window.__rbcNavLinesRetry = 0;
+                    if (window.__rbcNavLinesPayload) {
+                        try {
+                            window.__rbcNavLinesRender(
+                                window.__rbcNavLinesPayload
+                            );
+                        } catch (e) {}
+                    }
+                }, 500);
+            }
+            return "hidden";
+        }
+        var table = document.querySelector("table table");
+        if (!table) {
+            clearOverlay();
+            return "no table";
+        }
+        var tds = Array.prototype.slice.call(table.querySelectorAll("td"));
+        var colSamples = {}, rowSamples = {}, cellCount = 0;
+        for (var i = 0; i < tds.length; i++) {
+            var xi = tds[i].querySelector('input[name="x"]');
+            var yi = tds[i].querySelector('input[name="y"]');
+            if (!xi || !yi) continue;
+            var fx = parseInt(xi.value, 10);
+            var fy = parseInt(yi.value, 10);
+            if (isNaN(fx) || isNaN(fy)) continue;
+            var rc = tds[i].getBoundingClientRect();
+            if (!(rc.width > 0) || !(rc.height > 0)) continue;
+            if (!colSamples[fx]) colSamples[fx] = [];
+            if (!rowSamples[fy]) rowSamples[fy] = [];
+            colSamples[fx].push(rc.left + rc.width / 2);
+            rowSamples[fy].push(rc.top + rc.height / 2);
+            cellCount++;
+        }
+        if (cellCount < 4) {
+            clearOverlay();
+            return "no grid";
+        }
+        function average(values) {
+            var total = 0;
+            for (var n = 0; n < values.length; n++) total += values[n];
+            return total / values.length;
+        }
+        function axisPositions(samples) {
+            var keys = Object.keys(samples).map(Number).sort(function (a, b) {
+                return a - b;
+            });
+            var positions = {};
+            for (var i = 0; i < keys.length; i++) {
+                positions[keys[i]] = average(samples[keys[i]]);
+            }
+            return { keys: keys, pos: positions };
+        }
+        var colAxis = axisPositions(colSamples);
+        var rowAxis = axisPositions(rowSamples);
+        function axisPos(axis, value) {
+            var keys = axis.keys;
+            if (axis.pos[value] !== undefined) return axis.pos[value];
+            if (!keys.length) return 0;
+            if (keys.length === 1) {
+                return axis.pos[keys[0]] + (value - keys[0]) * 100;
+            }
+            var first = keys[0], last = keys[keys.length - 1];
+            if (value < first) {
+                var step = (axis.pos[keys[1]] - axis.pos[first]) /
+                    (keys[1] - first);
+                return axis.pos[first] + (value - first) * step;
+            }
+            var prev = keys[keys.length - 2];
+            var endStep = (axis.pos[last] - axis.pos[prev]) / (last - prev);
+            return axis.pos[last] + (value - last) * endStep;
+        }
+        var tr = table.getBoundingClientRect();
+        var svg = document.getElementById("rbc-nav-lines");
+        if (!svg) {
+            svg = document.createElementNS(NS, "svg");
+            svg.setAttribute("id", "rbc-nav-lines");
+            svg.setAttribute("aria-hidden", "true");
+            svg.style.position = "fixed";
+            svg.style.left = "0";
+            svg.style.top = "0";
+            svg.style.pointerEvents = "none";
+            svg.style.zIndex = "2147482000";
+            svg.style.overflow = "hidden";
+            (document.body || document.documentElement).appendChild(svg);
+        }
+        // The app can zoom the page with CSS zoom on the root element
+        // (Android default 0.75). Rects and fixed elements are then scaled
+        // by that zoom, so cancel it on the overlay to keep SVG coordinates
+        // in viewport pixels.
+        var pageZoom = 1;
+        try {
+            var parsedZoom = parseFloat(
+                window.getComputedStyle(document.documentElement).zoom
+            );
+            if (isFinite(parsedZoom) && parsedZoom > 0) pageZoom = parsedZoom;
+        } catch (e) {}
+        svg.style.width = window.innerWidth + "px";
+        svg.style.height = window.innerHeight + "px";
+        svg.style.zoom = pageZoom === 1 ? "" : String(1 / pageZoom);
+        while (svg.firstChild) svg.removeChild(svg.firstChild);
+        var defs = document.createElementNS(NS, "defs");
+        var clip = document.createElementNS(NS, "clipPath");
+        clip.setAttribute("id", "rbc-nav-lines-clip");
+        var rect = document.createElementNS(NS, "rect");
+        rect.setAttribute("x", tr.left);
+        rect.setAttribute("y", tr.top);
+        rect.setAttribute("width", tr.width);
+        rect.setAttribute("height", tr.height);
+        clip.appendChild(rect);
+        defs.appendChild(clip);
+        svg.appendChild(defs);
+        var group = document.createElementNS(NS, "g");
+        group.setAttribute("clip-path", "url(#rbc-nav-lines-clip)");
+        var colorRe = /^#[0-9a-fA-F]{3,8}$/;
+        for (var k = 0; k < data.lines.length; k++) {
+            var ln = data.lines[k];
+            if (!ln || !colorRe.test(String(ln.color))) continue;
+            var line = document.createElementNS(NS, "line");
+            line.setAttribute("x1", axisPos(colAxis, ln.x1 - 1));
+            line.setAttribute("y1", axisPos(rowAxis, ln.y1 - 1));
+            line.setAttribute("x2", axisPos(colAxis, ln.x2 - 1));
+            line.setAttribute("y2", axisPos(rowAxis, ln.y2 - 1));
+            line.setAttribute("stroke", ln.color);
+            line.setAttribute("stroke-width", "3");
+            line.setAttribute("stroke-linecap", "round");
+            line.setAttribute("opacity", "0.9");
+            group.appendChild(line);
+        }
+        svg.appendChild(group);
+        return "ok";
+    }
+    window.__rbcNavLinesRender = render;
+    if (!window.__rbcNavLinesHooked) {
+        window.__rbcNavLinesHooked = true;
+        var redraw = function () {
+            if (window.__rbcNavLinesPayload) {
+                try {
+                    window.__rbcNavLinesRender(window.__rbcNavLinesPayload);
+                } catch (e) {}
+            }
+        };
+        window.addEventListener("resize", redraw);
+        window.addEventListener("scroll", redraw, true);
+        // Redraw when the app changes the page zoom (root CSS zoom).
+        try {
+            if (window.MutationObserver) {
+                new MutationObserver(redraw).observe(
+                    document.documentElement,
+                    { attributes: true, attributeFilter: ["style"] }
+                );
+            }
+        } catch (e) {}
+    }
+    return render(payload);
+}
+"""
+
+
+# 8-direction touch pad for the game page on Android. It is a fixed HTML/CSS
+# overlay on top of the game page; each button submits the move form of that
+# neighboring cell (same form submit as the keyboard keybindings). It cancels
+# the app's CSS page zoom like the route-line overlay so it stays on screen.
+ANDROID_TOUCH_PAD_JS = r"""
+function (payload) {
+    var ID = "rbc-touch-pad";
+    function remove() {
+        var node = document.getElementById(ID);
+        if (node && node.parentNode) node.parentNode.removeChild(node);
+    }
+    function submitMove(index) {
+        var table = document.querySelector("table table");
+        if (!table) return "No table";
+        var spaces = Array.prototype.slice.call(table.querySelectorAll("td"));
+        if (spaces.length !== 9) return "Invalid grid";
+        var target = spaces[index];
+        if (!target) return "Invalid target";
+        var form = target.querySelector(
+            'form[action="/blood.pl"][method="POST"]'
+        );
+        if (!form) return "No form";
+        form.submit();
+        return "Move submitted";
+    }
+    window.__rbcTouchPadSubmit = submitMove;
+    if (!payload || !payload.enabled) {
+        window.__rbcTouchPadEnabled = false;
+        remove();
+        return "off";
+    }
+    window.__rbcTouchPadEnabled = true;
+    var pad = document.getElementById(ID);
+    if (!pad) {
+        pad = document.createElement("div");
+        pad.id = ID;
+        pad.style.position = "fixed";
+        pad.style.right = "12px";
+        pad.style.bottom = "12px";
+        pad.style.display = "grid";
+        pad.style.gridTemplateColumns = "repeat(3, 46px)";
+        pad.style.gridTemplateRows = "repeat(3, 46px)";
+        pad.style.gap = "4px";
+        pad.style.zIndex = "2147482100";
+        pad.style.opacity = "0.85";
+        pad.style.touchAction = "none";
+        pad.style.pointerEvents = "auto";
+        var cells = [
+            [0, "\u2196"], [1, "\u2191"], [2, "\u2197"],
+            [3, "\u2190"], [4, ""], [5, "\u2192"],
+            [6, "\u2199"], [7, "\u2193"], [8, "\u2198"]
+        ];
+        for (var i = 0; i < cells.length; i++) {
+            var idx = cells[i][0];
+            var cell = document.createElement("button");
+            cell.type = "button";
+            cell.style.width = "46px";
+            cell.style.height = "46px";
+            cell.style.padding = "0";
+            cell.style.border = "1px solid rgba(255,255,255,0.55)";
+            cell.style.borderRadius = "8px";
+            cell.style.background = "rgba(0,0,0,0.62)";
+            cell.style.color = "#ffffff";
+            cell.style.fontSize = "20px";
+            cell.style.fontWeight = "700";
+            cell.style.lineHeight = "46px";
+            cell.style.touchAction = "manipulation";
+            cell.style.userSelect = "none";
+            cell.style.webkitUserSelect = "none";
+            if (idx === 4) {
+                cell.textContent = "\u2022";
+                cell.style.opacity = "0.45";
+                cell.disabled = true;
+            } else {
+                cell.textContent = cells[i][1];
+                cell.setAttribute("aria-label", "Move " + cells[i][1]);
+                cell.addEventListener("click", (function (moveIndex) {
+                    return function (ev) {
+                        ev.preventDefault();
+                        submitMove(moveIndex);
+                    };
+                })(idx));
+            }
+            pad.appendChild(cell);
+        }
+        (document.body || document.documentElement).appendChild(pad);
+    }
+    function applyZoom() {
+        var pageZoom = 1;
+        try {
+            var parsed = parseFloat(
+                window.getComputedStyle(document.documentElement).zoom
+            );
+            if (isFinite(parsed) && parsed > 0) pageZoom = parsed;
+        } catch (e) {}
+        pad.style.zoom = pageZoom === 1 ? "" : String(1 / pageZoom);
+    }
+    applyZoom();
+    window.__rbcTouchPadRender = function (data) {
+        var payload2 = data || { enabled: true };
+        if (!payload2.enabled) {
+            window.__rbcTouchPadEnabled = false;
+            remove();
+            return "off";
+        }
+        applyZoom();
+        return "on";
+    };
+    if (!window.__rbcTouchPadHooked) {
+        window.__rbcTouchPadHooked = true;
+        var redrawPad = function () {
+            if (window.__rbcTouchPadEnabled &&
+                    document.getElementById(ID) &&
+                    window.__rbcTouchPadRender) {
+                try {
+                    window.__rbcTouchPadRender({ enabled: true });
+                } catch (e) {}
+            }
+        };
+        window.addEventListener("resize", redrawPad);
+        try {
+            if (window.MutationObserver) {
+                new MutationObserver(redrawPad).observe(
+                    document.documentElement,
+                    { attributes: true, attributeFilter: ["style"] }
+                );
+            }
+        } catch (e) {}
+    }
+    return "on";
+}
+"""
+
 
 def ensure_credential_namespace(connection: sqlite3.Connection) -> str:
     """Load or create the persistent namespace owned by this database."""
@@ -1470,16 +1788,30 @@ APP_ICON = PySide6.QtGui.QIcon()
 def apply_theme_to_widget(widget: QWidget, color_mappings: dict) -> None:
     """Apply the selected theme colors to the given widget's stylesheet."""
     try:
-        bg_color = (
-            color_mappings.get(
-                "background", PySide6.QtGui.QColor("white")
-            ).name()
+        bg_qcolor = color_mappings.get(
+            "background", PySide6.QtGui.QColor("white")
         )
-        text_color = (
-            color_mappings.get(
-                "text_color", PySide6.QtGui.QColor("black")
-            ).name()
+        if not isinstance(bg_qcolor, PySide6.QtGui.QColor):
+            bg_qcolor = PySide6.QtGui.QColor(bg_qcolor)
+        text_qcolor = color_mappings.get(
+            "text_color", PySide6.QtGui.QColor("black")
         )
+        if not isinstance(text_qcolor, PySide6.QtGui.QColor):
+            text_qcolor = PySide6.QtGui.QColor(text_qcolor)
+        bg_color = bg_qcolor.name()
+        text_color = text_qcolor.name()
+        # Slightly lifted input background and selection shade, same as the
+        # main window theme, so lists, tables and text areas stay readable.
+        field_bg_color = PySide6.QtGui.QColor(
+            round(bg_qcolor.red() * 0.9 + text_qcolor.red() * 0.1),
+            round(bg_qcolor.green() * 0.9 + text_qcolor.green() * 0.1),
+            round(bg_qcolor.blue() * 0.9 + text_qcolor.blue() * 0.1),
+        ).name()
+        select_bg_color = PySide6.QtGui.QColor(
+            round(bg_qcolor.red() * 0.65 + text_qcolor.red() * 0.35),
+            round(bg_qcolor.green() * 0.65 + text_qcolor.green() * 0.35),
+            round(bg_qcolor.blue() * 0.65 + text_qcolor.blue() * 0.35),
+        ).name()
         btn_color = (
             color_mappings.get(
                 "button_color", PySide6.QtGui.QColor("lightgrey")
@@ -1525,15 +1857,70 @@ def apply_theme_to_widget(widget: QWidget, color_mappings: dict) -> None:
                 padding: 4px;
             }}
             QListWidget {{
-                background-color: {bg_color};
+                background-color: {field_bg_color};
                 color: {text_color};
                 border: 1px solid {btn_border_color};
             }}
-            QLineEdit {{
-                background-color: {bg_color};
+            QListWidget::item, QTableWidget::item, QTreeWidget::item {{
+                color: {text_color};
+            }}
+            QListWidget::item:selected, QTableWidget::item:selected,
+            QTreeWidget::item:selected {{
+                background-color: {select_bg_color};
+                color: {text_color};
+            }}
+            QLineEdit, QTextEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox {{
+                background-color: {field_bg_color};
                 color: {text_color};
                 border: 1px solid {btn_border_color};
                 padding: 3px;
+            }}
+            QTableWidget, QTableView, QTreeWidget {{
+                background-color: {field_bg_color};
+                color: {text_color};
+                alternate-background-color: {bg_color};
+                gridline-color: {btn_border_color};
+                border: 1px solid {btn_border_color};
+            }}
+            QHeaderView::section {{
+                background-color: {btn_color};
+                color: {text_color};
+                border: 1px solid {btn_border_color};
+                padding: 3px;
+            }}
+            QTableCornerButton::section {{
+                background-color: {btn_color};
+                border: 1px solid {btn_border_color};
+            }}
+            QAbstractItemView {{
+                background-color: {field_bg_color};
+                color: {text_color};
+                selection-background-color: {select_bg_color};
+                selection-color: {text_color};
+            }}
+            QComboBox QAbstractItemView {{
+                background-color: {field_bg_color};
+                color: {text_color};
+                selection-background-color: {select_bg_color};
+                selection-color: {text_color};
+            }}
+            QTabWidget::pane {{
+                border: 1px solid {btn_border_color};
+            }}
+            QTabBar::tab {{
+                background-color: {btn_color};
+                color: {text_color};
+                border: 1px solid {btn_border_color};
+                padding: 5px 8px;
+            }}
+            QTabBar::tab:selected {{
+                background-color: {select_bg_color};
+                color: {text_color};
+            }}
+            QGroupBox {{
+                color: {text_color};
+                border: 1px solid {btn_border_color};
+                margin-top: 8px;
             }}
             """
         )
@@ -1545,6 +1932,25 @@ def apply_theme_to_widget(widget: QWidget, color_mappings: dict) -> None:
             exc,
         )
         widget.setStyleSheet("")
+
+
+def configure_android_dialog(dialog: QDialog) -> None:
+    """Android: let a dialog use the full screen and never exceed it."""
+    if not IS_ANDROID:
+        return
+    try:
+        dialog.setMinimumSize(0, 0)
+        dialog.setMaximumSize(16777215, 16777215)
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            size = screen.availableSize()
+            dialog.setMaximumWidth(max(0, size.width()))
+            dialog.setMaximumHeight(max(0, size.height()))
+        dialog.setWindowState(
+            dialog.windowState() | Qt.WindowState.WindowMaximized
+        )
+    except Exception as exc:
+        logging.debug("Android dialog fit skipped: %s", exc)
 
 
 # -----------------------
@@ -5547,7 +5953,15 @@ class RBCCommunityMap(QMainWindow):
     @splash_message(lambda self: self.splash, "Finalizing startup")
     def _finalize_setup(self) -> None:
         if IS_ANDROID:
-            self.showMaximized()
+            # Show from the Qt event loop, not a direct Python call. On older
+            # Android versions the first paint waits for the Java UI thread to
+            # create the EGL surface, while the Java UI thread can be inside a
+            # QtWebView JavaScript result callback that needs the GIL. A direct
+            # call holds the GIL and deadlocks the app (ANR). A queued slot call
+            # runs with the GIL free.
+            QMetaObject.invokeMethod(
+                self, "showMaximized", Qt.ConnectionType.QueuedConnection
+            )
         else:
             self.show()
 
@@ -5635,7 +6049,164 @@ class RBCCommunityMap(QMainWindow):
     def resizeEvent(self, event) -> None:
         """Keep the navigation panel usable as the window is resized."""
         super().resizeEvent(event)
+        if IS_ANDROID:
+            self._apply_android_layout_mode()
         self._update_navigation_sizes()
+
+    def _android_dock_ok(self) -> bool:
+        """True for an Android tablet held in landscape."""
+        if not IS_ANDROID:
+            return False
+        width, height = self.width(), self.height()
+        # Tablets have a short side of about 600 logical px or more;
+        # phones are about 360 logical px in landscape.
+        if not getattr(self, "pin_map_landscape", True):
+            return False
+        return width > height and min(width, height) >= 600
+
+    def _apply_map_panel_compact(self, compact: bool) -> None:
+        """Tablet landscape: use desktop-like compact map panel controls."""
+        if not IS_ANDROID:
+            return
+        go_button = getattr(self, "_map_go_button", None)
+        if go_button is not None:
+            go_button.setFixedSize(44, 24) if compact else go_button.setFixedSize(64, 56)
+            button_font = go_button.font()
+            button_font.setPointSize(8 if compact else 12)
+            go_button.setFont(button_font)
+        for button in getattr(self, "_map_action_buttons", []):
+            button.setFixedHeight(24 if compact else 56)
+            button_font = button.font()
+            button_font.setPointSize(8 if compact else 12)
+            button.setFont(button_font)
+        set_destination = getattr(self, "_map_set_destination_button", None)
+        if set_destination is not None:
+            set_destination.setText("Set Dest." if compact else "Set Destination")
+        for button in getattr(self, "_map_character_buttons", []):
+            if compact:
+                button.setMinimumHeight(24)
+                button.setMaximumHeight(24)
+            else:
+                button.setMinimumHeight(56)
+                button.setMaximumHeight(16777215)
+            button_font = button.font()
+            button_font.setPointSize(8 if compact else 12)
+            button.setFont(button_font)
+        style_template = getattr(self, "_map_label_style", "")
+        if style_template:
+            style = style_template
+            if compact:
+                style = style.replace("padding: 5px;", "padding: 1px;").replace(
+                    "font-size: 12px;", "font-size: 10px;"
+                )
+            for label, color in getattr(self, "_map_info_labels", []):
+                label.setStyleSheet(style.format(color=color))
+                label.setMinimumHeight(14 if compact else 32)
+        info_layout = getattr(self, "_map_info_layout", None)
+        if info_layout is not None:
+            info_layout.setSpacing(2 if compact else 5)
+        left_layout = getattr(self, "_left_layout", None)
+        if left_layout is not None:
+            if compact:
+                left_layout.setContentsMargins(3, 3, 3, 3)
+                left_layout.setSpacing(2)
+            else:
+                left_layout.setContentsMargins(5, 5, 5, 5)
+                left_layout.setSpacing(4)
+        dropdown = getattr(self, "_map_dropdown_label", None)
+        if dropdown is not None:
+            dropdown.setStyleSheet(
+                "font-size: 9px; padding: 0px;"
+                if compact
+                else "font-size: 12px; padding: 5px;"
+            )
+        if hasattr(self, "character_list"):
+            self.character_list.setMinimumHeight(24 if compact else 0)
+            # A small list keeps the panel's size hint below the screen height.
+            self.character_list.setMaximumHeight(36 if compact else 16777215)
+            # The compact list scrolls inside, so keep its scroll bar visible.
+            if compact:
+                self.character_list.setVerticalScrollBarPolicy(
+                    Qt.ScrollBarPolicy.ScrollBarAlwaysOn
+                )
+                self.character_list.setStyleSheet(
+                    "QScrollBar:vertical { width: 12px; background: #3a3a3a;"
+                    " margin: 0px; }"
+                    "QScrollBar::handle:vertical { background: #c8c8c8;"
+                    " min-height: 14px; border-radius: 3px; }"
+                    "QScrollBar::add-line:vertical,"
+                    " QScrollBar::sub-line:vertical { height: 0px; }"
+                    "QScrollBar::add-page:vertical,"
+                    " QScrollBar::sub-page:vertical { background: #3a3a3a; }"
+                )
+            else:
+                self.character_list.setVerticalScrollBarPolicy(
+                    Qt.ScrollBarPolicy.ScrollBarAsNeeded
+                )
+                self.character_list.setStyleSheet("")
+        for combo, short_text, long_text in (
+            (getattr(self, "combo_columns", None), "Column", "Select Column"),
+            (getattr(self, "combo_rows", None), "Row", "Select Row"),
+        ):
+            if combo is None:
+                continue
+            # The narrow docked panel needs shorter combo boxes to fit across.
+            combo.setMinimumContentsLength(3 if compact else 6)
+            if combo.itemText(0) in (short_text, long_text):
+                combo.setItemText(0, short_text if compact else long_text)
+
+    def _apply_android_layout_mode(self, force: bool = False) -> None:
+        """Dock the map on the left on tablet landscape; single page otherwise."""
+        if not IS_ANDROID or not hasattr(self, "mobile_splitter"):
+            return
+        docked = self._android_dock_ok()
+        if (
+            not force
+            and getattr(self, "_mobile_layout_ready", False)
+            and docked == getattr(self, "_mobile_docked", False)
+        ):
+            return
+        self._mobile_layout_ready = True
+        self._mobile_docked = docked
+        webview_container = self.mobile_webview_container
+        map_scroll = self.mobile_map_scroll
+        game_bar = getattr(self, "mobile_game_bar", None)
+        if docked:
+            # Tablet landscape: map panel pinned left, game page on the right.
+            # The panel is narrow (about 20% of the screen) and its controls use
+            # compact heights so the whole panel fits without scrolling.
+            self._mobile_map_visible = True
+            self._reset_mobile_map_width()
+            self._mobile_compact_map = True
+            self._apply_map_panel_compact(True)
+            webview_container.setVisible(True)
+            map_scroll.setVisible(True)
+            if hasattr(self, "mobile_map_button"):
+                self.mobile_map_button.setVisible(False)
+            if game_bar is not None:
+                game_bar.setVisible(False)
+            total = max(1, self.mobile_splitter.width() or self.width())
+            panel = max(200, min(320, int(total * 0.20)))
+            self.mobile_splitter.setSizes([panel, max(200, total - panel)])
+            map_scroll.verticalScrollBar().setValue(0)
+            QTimer.singleShot(0, self._update_navigation_sizes)
+            QTimer.singleShot(150, self._update_navigation_sizes)
+            self.update_minimap()
+        else:
+            # Portrait or phone: one page at a time, start on the game page.
+            self._mobile_map_visible = False
+            self._mobile_compact_map = False
+            self._reset_mobile_map_width()
+            self._apply_map_panel_compact(False)
+            map_scroll.setVisible(False)
+            webview_container.setVisible(True)
+            if hasattr(self, "mobile_map_button"):
+                self.mobile_map_button.setVisible(True)
+                self.mobile_map_button.setText("Map")
+            if game_bar is not None:
+                game_bar.setVisible(True)
+            QTimer.singleShot(0, self._update_navigation_sizes)
+            QTimer.singleShot(120, self._update_navigation_sizes)
 
     def _update_navigation_sizes(self) -> None:
         """Scale the minimap to the available navigation-panel space."""
@@ -5651,7 +6222,26 @@ class RBCCommunityMap(QMainWindow):
             # child must never make the map wider than the screen.
             if hasattr(self, "mobile_map_scroll"):
                 panel_width = max(0, self.mobile_map_scroll.viewport().width() - 16)
-            target_size = max(160, panel_width)
+            compact_map = getattr(self, "_mobile_compact_map", False)
+            if compact_map and hasattr(self, "mobile_map_scroll"):
+                # Tablet landscape (pinned or full-screen map page): every
+                # section matches the narrow column width and the whole panel
+                # fits on screen without scrolling, so the map fills the
+                # column width like the other controls.
+                if not getattr(self, "_mobile_docked", False):
+                    # Unpinned full-screen map page: center a narrow column.
+                    viewport = self.mobile_map_scroll.viewport()
+                    column = max(200, min(320, int(self.width() * 0.20)))
+                    column = min(column, max(160, viewport.width()))
+                    self.mobile_map_scroll.setWidgetResizable(False)
+                    self.mobile_map_scroll.setAlignment(
+                        Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop
+                    )
+                    self.left_frame.setFixedSize(column, max(200, viewport.height()))
+                    panel_width = max(0, column - 16)
+                target_size = max(120, panel_width)
+            else:
+                target_size = max(160, panel_width)
         else:
             # Keep the square minimap readable while leaving room for the controls
             # below it. The panel itself follows the window height automatically.
@@ -5857,6 +6447,82 @@ class RBCCommunityMap(QMainWindow):
         except sqlite3.Error as exc:
             logging.error("Failed to load keybind config: %s", exc)
             return 1
+
+    @staticmethod
+    def load_touch_pad_enabled() -> bool:
+        """Load the Android on-screen movement pad setting (default on)."""
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                row = conn.execute(
+                    "SELECT setting_value FROM settings WHERE setting_name = "
+                    "'android_touch_pad'"
+                ).fetchone()
+                if row is None:
+                    return True
+                return str(row[0]) != "0"
+        except sqlite3.Error as exc:
+            logging.error("Failed to load touch pad setting: %s", exc)
+            return True
+
+    def on_touch_pad_toggled(self, enabled: bool) -> None:
+        """Android: turn the on-screen movement pad on or off and save it."""
+        self.touch_pad_enabled = bool(enabled)
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO settings (setting_name, setting_value)
+                    VALUES ('android_touch_pad', ?)
+                    """,
+                    ("1" if enabled else "0",),
+                )
+                conn.commit()
+        except sqlite3.Error as exc:
+            logging.error("Failed to save touch pad setting: %s", exc)
+        logging.info("Android on-screen movement pad: %s", "on" if enabled else "off")
+        self.update_web_nav_lines()
+        # The menu popup may still hold focus when the action fires; repeat
+        # the page update shortly after so the pad appears/disappears at once.
+        QTimer.singleShot(150, self.update_web_nav_lines)
+        QTimer.singleShot(600, self.update_web_nav_lines)
+
+    @staticmethod
+    def load_pin_map_enabled() -> bool:
+        """Load the Android tablet pin-map-in-landscape setting (default on)."""
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                row = conn.execute(
+                    "SELECT setting_value FROM settings WHERE setting_name = "
+                    "'android_pin_map_landscape'"
+                ).fetchone()
+                if row is None:
+                    return True
+                return str(row[0]) != "0"
+        except sqlite3.Error as exc:
+            logging.error("Failed to load pin map setting: %s", exc)
+            return True
+
+    def on_pin_map_toggled(self, enabled: bool) -> None:
+        """Android: pin the map panel left in tablet landscape, or not."""
+        self.pin_map_landscape = bool(enabled)
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO settings (setting_name, setting_value)
+                    VALUES ('android_pin_map_landscape', ?)
+                    """,
+                    ("1" if enabled else "0",),
+                )
+                conn.commit()
+        except sqlite3.Error as exc:
+            logging.error("Failed to save pin map setting: %s", exc)
+        logging.info(
+            "Android pin map panel in landscape: %s", "on" if enabled else "off"
+        )
+        self._apply_android_layout_mode(force=True)
+        QTimer.singleShot(150, self._update_navigation_sizes)
+        QTimer.singleShot(600, self._update_navigation_sizes)
 
     def setup_keybindings(self) -> None:
         """Set up movement keybindings based on current keybind_config."""
@@ -6544,8 +7210,32 @@ class RBCCommunityMap(QMainWindow):
                 f"QLineEdit, QComboBox, QListWidget, QTextEdit, QSpinBox {{"
                 f" background-color: {field_bg}; color: {text_color}; "
                 f"border: 1px solid {btn_color}; }}"
+                f"QTableWidget, QTableView, QTreeWidget {{"
+                f" background-color: {field_bg}; color: {text_color}; "
+                f"gridline-color: {btn_color}; border: 1px solid {btn_color}; }}"
+                f"QHeaderView::section, QTableCornerButton::section {{"
+                f" background-color: {btn_color}; color: {btn_text}; "
+                f"border: 1px solid {border_h}; padding: 3px; }}"
+                f"QListWidget::item:selected, QTableWidget::item:selected, "
+                f"QTreeWidget::item:selected {{"
+                f" background-color: {btn_color}; color: {btn_text}; }}"
+                f"QAbstractItemView {{ background-color: {field_bg}; "
+                f"color: {text_color}; selection-background-color: {btn_color}; "
+                f"selection-color: {btn_text}; }}"
+                f"QComboBox QAbstractItemView {{ background-color: {field_bg}; "
+                f"color: {text_color}; selection-background-color: {btn_color}; "
+                f"selection-color: {btn_text}; }}"
+                f"QTabWidget::pane {{ border: 1px solid {border_h}; }}"
+                f"QTabBar::tab {{ background-color: {btn_color}; "
+                f"color: {btn_text}; border: 1px solid {border_h}; "
+                f"padding: 5px 8px; }}"
+                f"QTabBar::tab:selected {{ background-color: {acc}; "
+                f"color: {acc_text}; }}"
+                f"QTextEdit {{ selection-background-color: {btn_color}; "
+                f"selection-color: {btn_text}; }}"
             )
             self.setStyleSheet(stylesheet)
+            self._refresh_android_nav_icons()
             logging.debug("Theme applied successfully")
         except Exception as e:
             logging.error(f"Failed to apply theme: {e}")
@@ -6899,26 +7589,40 @@ class RBCCommunityMap(QMainWindow):
         # Browser controls layout
         self.browser_controls_layout = QHBoxLayout()
 
-        # Back button using Qt's built-in style
+        # Back button. On Android the standard dark arrow icon is hard to see
+        # on the dark toolbar, so draw a light arrow in the theme text color
+        # with a larger touch target.
         back_button = QPushButton()
-        back_button.setIcon(
-            self.style().standardIcon(QStyle.StandardPixmap.SP_ArrowBack)
-        )
+        self.back_button = back_button
+        if IS_ANDROID:
+            back_button.setIcon(self._android_nav_icon(False))
+            back_button.setToolTip("Back")
+            back_button.setFixedSize(44, 44)
+        else:
+            back_button.setIcon(
+                self.style().standardIcon(QStyle.StandardPixmap.SP_ArrowBack)
+            )
+            back_button.setFixedSize(30, 30)
         back_button.setCursor(Qt.CursorShape.PointingHandCursor)
         back_button.setIconSize(QSize(30, 30))
-        back_button.setFixedSize(30, 30)
         back_button.setStyleSheet("background-color: transparent; border: none;")
         back_button.clicked.connect(self.website_frame.back)
         self.browser_controls_layout.addWidget(back_button)
 
-        # Forward button using Qt's built-in style
+        # Forward button
         forward_button = QPushButton()
-        forward_button.setIcon(
-            self.style().standardIcon(QStyle.StandardPixmap.SP_ArrowForward)
-        )
+        self.forward_button = forward_button
+        if IS_ANDROID:
+            forward_button.setIcon(self._android_nav_icon(True))
+            forward_button.setToolTip("Forward")
+            forward_button.setFixedSize(44, 44)
+        else:
+            forward_button.setIcon(
+                self.style().standardIcon(QStyle.StandardPixmap.SP_ArrowForward)
+            )
+            forward_button.setFixedSize(30, 30)
         forward_button.setCursor(Qt.CursorShape.PointingHandCursor)
         forward_button.setIconSize(QSize(30, 30))
-        forward_button.setFixedSize(30, 30)
         forward_button.setStyleSheet("background-color: transparent; border: none;")
         forward_button.clicked.connect(self.website_frame.forward)
         self.browser_controls_layout.addWidget(forward_button)
@@ -6929,7 +7633,10 @@ class RBCCommunityMap(QMainWindow):
         )
         refresh_button.setCursor(Qt.CursorShape.PointingHandCursor)
         refresh_button.setIconSize(QSize(30, 30))
-        refresh_button.setFixedSize(30, 30)
+        if IS_ANDROID:
+            refresh_button.setFixedSize(44, 44)
+        else:
+            refresh_button.setFixedSize(30, 30)
         refresh_button.setStyleSheet("background-color: transparent; border: none;")
         refresh_button.clicked.connect(
             lambda: self.website_frame.setUrl(
@@ -6941,10 +7648,21 @@ class RBCCommunityMap(QMainWindow):
         if IS_ANDROID:
             self.mobile_map_button = QPushButton("Map")
             self.mobile_map_button.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.mobile_map_button.setMinimumHeight(44)
             self.mobile_map_button.clicked.connect(self.toggle_mobile_map)
             self.browser_controls_layout.addWidget(self.mobile_map_button)
 
-        self.browser_controls_layout.addStretch(1)
+            # Phones and tablets have no visible menu bar, so a Menu button
+            # opens the same File/Settings/Tools/Resources/Help actions.
+            self.mobile_menu_button = QPushButton("Menu")
+            self.mobile_menu_button.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.mobile_menu_button.setMinimumHeight(44)
+            self.mobile_menu_button.setToolTip("Open the app menu")
+            self.mobile_menu_button.clicked.connect(self.show_mobile_menu)
+            self.browser_controls_layout.addWidget(self.mobile_menu_button)
+
+        if not IS_ANDROID:
+            self.browser_controls_layout.addStretch(1)
 
         # AP and compass container
         ap_compass_container = QWidget()
@@ -6974,8 +7692,23 @@ class RBCCommunityMap(QMainWindow):
         )
         ap_compass_layout.addWidget(self.ap_direction_label)
 
-        self.browser_controls_layout.addWidget(ap_compass_container)
-        self.browser_controls_layout.addStretch(1)
+        if IS_ANDROID:
+            # On Android the compass line gets its own row below the buttons,
+            # so a long direction text cannot push the toolbar past the
+            # screen edge. The label wraps inside the row.
+            self.ap_direction_label.setWordWrap(True)
+            self.ap_direction_label.setSizePolicy(
+                QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+            )
+            ap_compass_container.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+            )
+            mobile_compass_row = QHBoxLayout()
+            mobile_compass_row.setContentsMargins(4, 0, 4, 0)
+            mobile_compass_row.addWidget(ap_compass_container)
+        else:
+            self.browser_controls_layout.addWidget(ap_compass_container)
+            self.browser_controls_layout.addStretch(1)
 
         # Ko-Fi button with a programmatically generated icon
         kofi_button = QPushButton()
@@ -7014,6 +7747,8 @@ class RBCCommunityMap(QMainWindow):
         webview_layout = QVBoxLayout(webview_container)
         webview_layout.setContentsMargins(0, 0, 0, 0)
         webview_layout.addLayout(self.browser_controls_layout)
+        if IS_ANDROID:
+            webview_layout.addLayout(mobile_compass_row)
         webview_layout.addWidget(self.website_frame)
 
         # Main layout for map and controls
@@ -7025,6 +7760,7 @@ class RBCCommunityMap(QMainWindow):
         left_layout = QVBoxLayout()
         left_layout.setContentsMargins(5, 5, 5, 5)
         left_layout.setSpacing(4)
+        self._left_layout = left_layout
         left_frame = QFrame()
         left_frame.setObjectName("leftFrame")
         left_frame.setFrameShape(QFrame.Shape.Box)
@@ -7041,8 +7777,10 @@ class RBCCommunityMap(QMainWindow):
 
         if IS_ANDROID:
             # Phones have no menu bar, so put the way back to the game at the
-            # top of the map panel.
-            mobile_top_bar = QHBoxLayout()
+            # top of the map panel. The whole bar is hidden when the map panel
+            # is pinned beside the game (tablet landscape).
+            self.mobile_game_bar = QWidget()
+            mobile_top_bar = QHBoxLayout(self.mobile_game_bar)
             mobile_top_bar.setContentsMargins(0, 0, 0, 0)
             game_button = QPushButton("← Game")
             game_button.setMinimumHeight(56)
@@ -7051,7 +7789,7 @@ class RBCCommunityMap(QMainWindow):
             )
             game_button.clicked.connect(self.toggle_mobile_map)
             mobile_top_bar.addWidget(game_button)
-            left_layout.addLayout(mobile_top_bar)
+            left_layout.addWidget(self.mobile_game_bar)
 
         # Minimap setup
         minimap_frame = QFrame()
@@ -7083,6 +7821,7 @@ class RBCCommunityMap(QMainWindow):
         )
         info_layout = QVBoxLayout()
         info_layout.setSpacing(5)
+        self._map_info_layout = info_layout
         info_frame.setLayout(info_layout)
         left_layout.addWidget(info_frame)
 
@@ -7150,6 +7889,14 @@ class RBCCommunityMap(QMainWindow):
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
         info_layout.addWidget(self.transit_destination_label)
+        self._map_info_labels = [
+            (self.bank_label, "blue"),
+            (self.transit_label, "red"),
+            (self.tavern_label, "orange"),
+            (self.destination_label, "green"),
+            (self.transit_destination_label, "purple"),
+        ]
+        self._map_label_style = label_style
 
         # ComboBox and Go Button
         combo_go_layout = QHBoxLayout()
@@ -7217,6 +7964,8 @@ class RBCCommunityMap(QMainWindow):
             row_edit.installEventFilter(self)
         self.combo_rows.installEventFilter(self)
 
+        self._map_combos = [self.combo_columns, self.combo_rows]
+
         # Go Button
         go_button = QPushButton("Go")
         if IS_ANDROID:
@@ -7224,6 +7973,9 @@ class RBCCommunityMap(QMainWindow):
         else:
             go_button.setFixedSize(25, 25)
         go_button.clicked.connect(self.go_to_location)
+        self._map_go_button = go_button
+        self._map_action_buttons = []
+        self._map_character_buttons = []
 
         # Layout assembly
         combo_go_layout.addWidget(self.combo_columns)
@@ -7234,6 +7986,7 @@ class RBCCommunityMap(QMainWindow):
         dropdown_label = QLabel("Recenter Minimap to Location")
         dropdown_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         dropdown_label.setStyleSheet("font-size: 12px; padding: 5px;")
+        self._map_dropdown_label = dropdown_label
         left_layout.addWidget(dropdown_label)
 
         left_layout.addLayout(combo_go_layout)
@@ -7242,13 +7995,14 @@ class RBCCommunityMap(QMainWindow):
         # (so a long label like "Set Destination" is not clipped) and uses a
         # slightly smaller point size to fit three-across in the 300px column.
         def _make_action_button(label: str) -> QPushButton:
-            btn = QPushButton(label)
-            btn.setFixedHeight(56 if IS_ANDROID else 25)
-            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            f = btn.font()
-            f.setPointSize(12 if IS_ANDROID else 8)
-            btn.setFont(f)
-            return btn
+            button = QPushButton(label)
+            button.setFixedHeight(56 if IS_ANDROID else 25)
+            button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            button_font = button.font()
+            button_font.setPointSize(12 if IS_ANDROID else 8)
+            button.setFont(button_font)
+            self._map_action_buttons.append(button)
+            return button
 
         zoom_layout = QHBoxLayout()
         zoom_layout.setContentsMargins(0, 0, 0, 0)
@@ -7264,6 +8018,7 @@ class RBCCommunityMap(QMainWindow):
 
         set_destination_button = _make_action_button("Set Destination")
         set_destination_button.clicked.connect(self.open_set_destination_dialog)
+        self._map_set_destination_button = set_destination_button
         zoom_layout.addWidget(set_destination_button)
 
         left_layout.addLayout(zoom_layout)
@@ -7324,6 +8079,7 @@ class RBCCommunityMap(QMainWindow):
                 btn.setSizePolicy(
                     QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
                 )
+            self._map_character_buttons = [new_button, modify_button, delete_button]
         else:
             for btn in (new_button, modify_button, delete_button):
                 btn.setFixedSize(75, 25)
@@ -7337,17 +8093,32 @@ class RBCCommunityMap(QMainWindow):
         # Let the user resize the navigation width while the panel height and
         # browser area follow the window geometry automatically.
         if IS_ANDROID:
-            # Phones have no room for a side-by-side panel: switch between
-            # the game page and the map panel with the Map/Game button. The
-            # map panel scrolls so the full-width map can be larger than the
-            # screen height.
-            self.mobile_stack = QStackedWidget()
-            self.mobile_stack.addWidget(webview_container)
+            # Android uses one splitter for both modes:
+            # - portrait / phone: one child is visible at a time; the Map/Game
+            #   button switches between the game page and the map panel.
+            # - tablet landscape: both are visible, with the map panel pinned
+            #   on the left like the desktop layout.
+            # The map panel scrolls so the full-width map can be larger than
+            # the screen height.
+            self.mobile_webview_container = webview_container
+            self.mobile_splitter = QSplitter(Qt.Orientation.Horizontal)
+            self.mobile_splitter.setChildrenCollapsible(False)
             self.mobile_map_scroll = QScrollArea()
             self.mobile_map_scroll.setWidgetResizable(True)
             self.mobile_map_scroll.setFrameShape(QFrame.Shape.NoFrame)
             self.mobile_map_scroll.setHorizontalScrollBarPolicy(
                 Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+            )
+            # Make the vertical scroll bar easy to see and drag on touch screens.
+            self.mobile_map_scroll.verticalScrollBar().setStyleSheet(
+                "QScrollBar:vertical { width: 12px; background: #3a3a3a;"
+                " margin: 0px; }"
+                "QScrollBar::handle:vertical { background: #c8c8c8;"
+                " min-height: 14px; border-radius: 3px; }"
+                "QScrollBar::add-line:vertical,"
+                " QScrollBar::sub-line:vertical { height: 0px; }"
+                "QScrollBar::add-page:vertical,"
+                " QScrollBar::sub-page:vertical { background: #3a3a3a; }"
             )
             # QtWidgets does not drag-scroll a QScrollArea on touch by itself.
             # QScroller adds finger scrolling so the controls below the map
@@ -7357,10 +8128,24 @@ class RBCCommunityMap(QMainWindow):
                 QScroller.ScrollerGestureType.TouchGesture,
             )
             self.mobile_map_scroll.setWidget(left_frame)
-            self.mobile_stack.addWidget(self.mobile_map_scroll)
-            self.mobile_stack.setCurrentIndex(0)
+            self.mobile_splitter.addWidget(self.mobile_map_scroll)
+            self.mobile_splitter.addWidget(webview_container)
+            self.mobile_splitter.setStretchFactor(0, 0)
+            self.mobile_splitter.setStretchFactor(1, 1)
+            self.mobile_map_scroll.setVisible(False)
+            webview_container.setVisible(True)
             self._mobile_map_visible = False
-            map_layout.addWidget(self.mobile_stack)
+            self._mobile_docked = False
+            self._navigation_resize_timer = QTimer(self)
+            self._navigation_resize_timer.setSingleShot(True)
+            self._navigation_resize_timer.timeout.connect(
+                self._update_navigation_sizes
+            )
+            self.mobile_splitter.splitterMoved.connect(
+                lambda *_args: self._schedule_navigation_resize()
+            )
+            map_layout.addWidget(self.mobile_splitter)
+            QTimer.singleShot(0, self._apply_android_layout_mode)
         else:
             splitter = QSplitter(Qt.Orientation.Horizontal)
             splitter.setChildrenCollapsible(False)
@@ -7420,6 +8205,16 @@ class RBCCommunityMap(QMainWindow):
     # Browser Controls Setup
     # -----------------------
 
+    def exit_application(self) -> None:
+        """Exit the app. On Android closing the window alone is not enough."""
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+        if IS_ANDROID:
+            logging.info("Exit requested; stopping the Android process")
+            QTimer.singleShot(300, lambda: os._exit(0))
+
     def go_back(self):
         """Navigate the web browser back to the previous page."""
         self.website_frame.back()
@@ -7449,7 +8244,7 @@ class RBCCommunityMap(QMainWindow):
         file_menu.addAction(save_app_action)
 
         exit_action = PySide6.QtGui.QAction("Exit", self)
-        exit_action.triggered.connect(self.close)
+        exit_action.triggered.connect(self.exit_application)
         file_menu.addAction(exit_action)
 
         # Settings menu
@@ -7479,30 +8274,56 @@ class RBCCommunityMap(QMainWindow):
         zoom_out_action.triggered.connect(self.zoom_out_browser)
         settings_menu.addAction(zoom_out_action)
 
+        if IS_ANDROID:
+            # Optional: pin the map panel on the left in tablet landscape.
+            self.pin_map_landscape = self.load_pin_map_enabled()
+            self.pin_map_action = PySide6.QtGui.QAction(
+                "Pin Map Panel (Landscape)", self, checkable=True
+            )
+            self.pin_map_action.setChecked(bool(self.pin_map_landscape))
+            self.pin_map_action.toggled.connect(self.on_pin_map_toggled)
+            settings_menu.addAction(self.pin_map_action)
+
         # Keybindings Submenu
         keybindings_menu = settings_menu.addMenu("Keybindings")
 
-        self.keybind_wasd_action = PySide6.QtGui.QAction("WASD", self, checkable=True)
-        self.keybind_wasd_action.triggered.connect(
-            lambda: self.toggle_keybind_config(1)
-        )
+        if IS_ANDROID:
+            # Android has no keyboard: only the on-screen touch pad toggle.
+            self.touch_pad_enabled = self.load_touch_pad_enabled()
+            self.touch_pad_action = PySide6.QtGui.QAction(
+                "On-screen Movement Pad", self, checkable=True
+            )
+            self.touch_pad_action.setChecked(bool(self.touch_pad_enabled))
+            self.touch_pad_action.toggled.connect(self.on_touch_pad_toggled)
+            keybindings_menu.addAction(self.touch_pad_action)
+        else:
+            self.keybind_wasd_action = PySide6.QtGui.QAction(
+                "WASD", self, checkable=True
+            )
+            self.keybind_wasd_action.triggered.connect(
+                lambda: self.toggle_keybind_config(1)
+            )
 
-        self.keybind_arrow_action = PySide6.QtGui.QAction(
-            "Arrow Keys", self, checkable=True
-        )
-        self.keybind_arrow_action.triggered.connect(
-            lambda: self.toggle_keybind_config(2)
-        )
+            self.keybind_arrow_action = PySide6.QtGui.QAction(
+                "Arrow Keys", self, checkable=True
+            )
+            self.keybind_arrow_action.triggered.connect(
+                lambda: self.toggle_keybind_config(2)
+            )
 
-        self.keybind_off_action = PySide6.QtGui.QAction("Off", self, checkable=True)
-        self.keybind_off_action.triggered.connect(lambda: self.toggle_keybind_config(0))
+            self.keybind_off_action = PySide6.QtGui.QAction(
+                "Off", self, checkable=True
+            )
+            self.keybind_off_action.triggered.connect(
+                lambda: self.toggle_keybind_config(0)
+            )
 
-        keybindings_menu.addAction(self.keybind_wasd_action)
-        keybindings_menu.addAction(self.keybind_arrow_action)
-        keybindings_menu.addAction(self.keybind_off_action)
+            keybindings_menu.addAction(self.keybind_wasd_action)
+            keybindings_menu.addAction(self.keybind_arrow_action)
+            keybindings_menu.addAction(self.keybind_off_action)
 
-        # Update checkmark based on current keybind setting
-        self.update_keybind_menu()
+            # Update checkmark based on current keybind setting
+            self.update_keybind_menu()
 
         # Logging Level Submenu
         log_level_menu = settings_menu.addMenu("Logging Level")
@@ -7601,29 +8422,134 @@ class RBCCommunityMap(QMainWindow):
     def zoom_in_browser(self):
         """Zoom in on the web page displayed in the QWebEngineView."""
         self.website_frame.setZoomFactor(self.website_frame.zoomFactor() + 0.1)
+        self.update_web_nav_lines()
 
     def zoom_out_browser(self):
         """Zoom out on the web page displayed in the QWebEngineView."""
         self.website_frame.setZoomFactor(self.website_frame.zoomFactor() - 0.1)
+        self.update_web_nav_lines()
 
     # -----------------------
     # Error Logging
     # -----------------------
 
+    def _android_nav_icon(self, forward: bool) -> PySide6.QtGui.QIcon:
+        """Draw a light Back/Forward arrow in the current theme text color."""
+        size = 30
+        pixmap = PySide6.QtGui.QPixmap(size, size)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        color = getattr(self, "color_mappings", {}).get("text_color")
+        if not isinstance(color, PySide6.QtGui.QColor) or not color.isValid():
+            color = PySide6.QtGui.QColor("#dddddd")
+        painter = PySide6.QtGui.QPainter(pixmap)
+        painter.setRenderHint(PySide6.QtGui.QPainter.RenderHint.Antialiasing)
+        pen = PySide6.QtGui.QPen(color, 3.0)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        if forward:
+            painter.drawLine(6, 15, 24, 15)
+            painter.drawLine(17, 8, 24, 15)
+            painter.drawLine(24, 15, 17, 22)
+        else:
+            painter.drawLine(24, 15, 6, 15)
+            painter.drawLine(13, 8, 6, 15)
+            painter.drawLine(6, 15, 13, 22)
+        painter.end()
+        return PySide6.QtGui.QIcon(pixmap)
+
+    def _refresh_android_nav_icons(self) -> None:
+        """Re-draw the Android Back/Forward arrows after a theme change."""
+        if not IS_ANDROID:
+            return
+        if getattr(self, "back_button", None) is not None:
+            self.back_button.setIcon(self._android_nav_icon(False))
+        if getattr(self, "forward_button", None) is not None:
+            self.forward_button.setIcon(self._android_nav_icon(True))
+
+    @staticmethod
+    def _copy_menu_actions(target: QMenu, source: QMenu) -> None:
+        """Copy the actions of a menu bar menu into a popup QMenu."""
+        for action in source.actions():
+            submenu = action.menu()
+            if submenu is not None:
+                child = QMenu(action.text(), target)
+                RBCCommunityMap._copy_menu_actions(child, submenu)
+                target.addMenu(child)
+            elif action.isSeparator():
+                target.addSeparator()
+            else:
+                target.addAction(action)
+
+    def _build_mobile_menu(self) -> QMenu:
+        """Build the Android popup menu from the hidden menu bar."""
+        menu = QMenu(self)
+        for bar_action in self.menuBar().actions():
+            source = bar_action.menu()
+            if source is None:
+                continue
+            submenu = QMenu(bar_action.text(), menu)
+            self._copy_menu_actions(submenu, source)
+            menu.addMenu(submenu)
+        return menu
+
+    def show_mobile_menu(self) -> None:
+        """Android: open the app menu below the toolbar Menu button."""
+        menu = self._build_mobile_menu()
+        self._mobile_menu = menu
+        button = getattr(self, "mobile_menu_button", None)
+        if button is not None:
+            menu.popup(button.mapToGlobal(button.rect().bottomLeft()))
+        else:
+            menu.popup(self.cursor().pos())
+
+    def _android_tablet_landscape_geometry(self) -> bool:
+        """True on an Android tablet in landscape (pin setting ignored)."""
+        if not IS_ANDROID:
+            return False
+        width, height = self.width(), self.height()
+        return width > height and min(width, height) >= 600
+
+    def _reset_mobile_map_width(self) -> None:
+        """Let the map panel fill its container again."""
+        if not hasattr(self, "mobile_map_scroll"):
+            return
+        self.mobile_map_scroll.setWidgetResizable(True)
+        self.mobile_map_scroll.setAlignment(Qt.AlignmentFlag(0))
+        frame = getattr(self, "left_frame", None)
+        if frame is not None:
+            frame.setMinimumWidth(0)
+            frame.setMaximumWidth(16777215)
+            frame.setMinimumHeight(0)
+            frame.setMaximumHeight(16777215)
+
     def toggle_mobile_map(self):
         """Android: switch between the game page and the map panel."""
-        stack = getattr(self, "mobile_stack", None)
-        if stack is None:
+        if not hasattr(self, "mobile_splitter"):
+            return
+        if getattr(self, "_mobile_docked", False):
+            # Tablet landscape: both pages are always visible.
             return
         if self._mobile_map_visible:
             self._mobile_map_visible = False
-            stack.setCurrentIndex(0)
+            self._mobile_compact_map = False
+            self._reset_mobile_map_width()
+            self._apply_map_panel_compact(False)
+            self.mobile_map_scroll.setVisible(False)
+            self.mobile_webview_container.setVisible(True)
             self.mobile_map_button.setText("Map")
+            QTimer.singleShot(0, self._update_navigation_sizes)
         else:
             self._mobile_map_visible = True
-            stack.setCurrentIndex(1)
-            if hasattr(self, "mobile_map_scroll"):
-                self.mobile_map_scroll.verticalScrollBar().setValue(0)
+            # Tablet landscape: the full-screen map page uses the same narrow,
+            # compact column as the pinned panel (no scrolling).
+            self._mobile_compact_map = self._android_tablet_landscape_geometry()
+            self._apply_map_panel_compact(self._mobile_compact_map)
+            if not self._mobile_compact_map:
+                self._reset_mobile_map_width()
+            self.mobile_map_scroll.setVisible(True)
+            self.mobile_webview_container.setVisible(False)
+            self.mobile_map_scroll.verticalScrollBar().setValue(0)
             self.mobile_map_button.setText("Game")
             # Layout the map page first, then fit the map to the full width.
             QTimer.singleShot(0, self._update_navigation_sizes)
@@ -7724,17 +8650,23 @@ class RBCCommunityMap(QMainWindow):
 
         # Open the ShoppingListTool with the selected character and unified database
         # path
-        self.shopping_list_tool = ShoppingListTool(character_name, DB_PATH)
+        self.shopping_list_tool = ShoppingListTool(
+            character_name,
+            DB_PATH,
+            parent=self,
+            color_mappings=self.color_mappings,
+        )
         self.shopping_list_tool.show()
 
-    @staticmethod
-    def open_damage_calculator_tool():
+    def open_damage_calculator_tool(self):
         """
         Opens the Damage Calculator dialog within RBCCommunityMap.
         """
         # Initialize the DamageCalculator dialog with the SQLite database connection
         connection = sqlite3.connect(DB_PATH)
-        damage_calculator = DamageCalculator(connection)
+        damage_calculator = DamageCalculator(
+            connection, parent=self, color_mappings=self.color_mappings
+        )
 
         # Set the default selection in the combobox to 'No Charisma'
         damage_calculator.charisma_dropdown.setCurrentIndex(
@@ -8177,7 +9109,7 @@ class RBCCommunityMap(QMainWindow):
         Then injects login form to let the server issue a valid IP cookie.
         """
         logging.debug("First-run character creation.")
-        dialog = CharacterDialog(self)
+        dialog = CharacterDialog(self, color_mappings=self.color_mappings)
 
         if dialog.exec():
             name = dialog.name_edit.text()
@@ -8240,7 +9172,9 @@ class RBCCommunityMap(QMainWindow):
         Add a new character, logout current user, log in new character.
         """
         logging.debug("Adding a new character.")
-        dialog = CharacterDialog(self)
+        dialog = CharacterDialog(
+            self, color_mappings=self.color_mappings
+        )
 
         if not dialog.exec():
             return  # User canceled or closed
@@ -8318,7 +9252,9 @@ class RBCCommunityMap(QMainWindow):
             return
 
         logging.debug(f"Modifying character: {name}")
-        dialog = CharacterDialog(self, character)
+        dialog = CharacterDialog(
+            self, character, color_mappings=self.color_mappings
+        )
 
         if not dialog.exec():
             return  # User canceled
@@ -10657,6 +11593,145 @@ class RBCCommunityMap(QMainWindow):
         painter.end()
         self.minimap_label.setPixmap(pixmap)
 
+    def _web_nav_line_color(self, key: str, default: str) -> str:
+        """Return a CSS hex color for a minimap route line."""
+        color = getattr(self, "minimap_route_colors", {}).get(key, default)
+        qcolor = (
+            color
+            if isinstance(color, PySide6.QtGui.QColor)
+            else PySide6.QtGui.QColor(color)
+        )
+        return qcolor.name() if qcolor.isValid() else default
+
+    def get_web_nav_lines(self) -> list[dict]:
+        """Return the minimap route lines in map coordinates for the game page.
+
+        The same lines the minimap draws (nearest tavern/bank/transit and the
+        selected compass route) are sent to the page overlay. Endpoints use
+        the map coordinates of ``draw_minimap``; the page script converts them
+        to the 3x3 grid cells.
+        """
+        lines: list[dict] = []
+        if getattr(self, "character_square", None) is None:
+            return lines
+
+        current_x, current_y = self._route_start()
+
+        def add(key: str, default: str, x1, y1, x2, y2) -> None:
+            lines.append(
+                {
+                    "color": self._web_nav_line_color(key, default),
+                    "x1": int(x1),
+                    "y1": int(y1),
+                    "x2": int(x2),
+                    "y2": int(y2),
+                }
+            )
+
+        nearest_tavern = self.find_nearest_tavern(current_x, current_y)
+        if nearest_tavern:
+            tavern_x, tavern_y = nearest_tavern[0][1]
+            add("tavern", "#ffa500", current_x, current_y, tavern_x, tavern_y)
+
+        nearest_bank = self.find_nearest_bank(current_x, current_y)
+        if nearest_bank:
+            # Bank coordinates are 0-based; drawing adds one (see draw_minimap).
+            add(
+                "bank",
+                "#0000ff",
+                current_x,
+                current_y,
+                nearest_bank[0] + 1,
+                nearest_bank[1] + 1,
+            )
+
+        nearest_transit = self.find_nearest_transit(current_x, current_y)
+        if nearest_transit:
+            transit_x, transit_y = nearest_transit[0][1]
+            add(
+                "transit",
+                "#ff0000",
+                current_x,
+                current_y,
+                transit_x,
+                transit_y,
+            )
+
+        if (
+                self.destination is not None
+                and self.selected_route_path
+                and len(self.selected_route_path) >= 2
+        ):
+            dest_x, dest_y = self.destination
+            if self.selected_route_label == "Direct Route":
+                add(
+                    "direct",
+                    "#008000",
+                    current_x,
+                    current_y,
+                    dest_x,
+                    dest_y,
+                )
+            elif self.selected_route_label == "Transit Route":
+                transit_from = self.find_nearest_transit(current_x, current_y)
+                transit_to = self.find_nearest_transit(dest_x, dest_y)
+                if transit_from and transit_to:
+                    if transit_from[0][1] == transit_to[0][1]:
+                        add(
+                            "transit_route",
+                            "#aa00aa",
+                            current_x,
+                            current_y,
+                            dest_x,
+                            dest_y,
+                        )
+                    else:
+                        from_x, from_y = transit_from[0][1]
+                        to_x, to_y = transit_to[0][1]
+                        add(
+                            "transit_route",
+                            "#aa00aa",
+                            current_x,
+                            current_y,
+                            from_x,
+                            from_y,
+                        )
+                        add(
+                            "transit_route",
+                            "#aa00aa",
+                            to_x,
+                            to_y,
+                            dest_x,
+                            dest_y,
+                        )
+        return lines
+
+    def update_web_nav_lines(self) -> None:
+        """Draw the minimap route lines over the game grid in the web page."""
+        view = getattr(self, "website_frame", None)
+        if view is None:
+            return
+        page = view.page()
+        if page is None:
+            return
+        try:
+            payload = {"lines": self.get_web_nav_lines()}
+            script = f"({WEB_NAV_LINES_JS})({json.dumps(payload)})"
+            page.runJavaScript(script)
+        except Exception as exc:
+            logging.debug("Nav line overlay skipped: %s", exc)
+        if IS_ANDROID:
+            try:
+                pad_payload = {
+                    "enabled": bool(getattr(self, "touch_pad_enabled", False))
+                }
+                pad_script = (
+                    f"({ANDROID_TOUCH_PAD_JS})({json.dumps(pad_payload)})"
+                )
+                page.runJavaScript(pad_script)
+            except Exception as exc:
+                logging.debug("Touch pad overlay skipped: %s", exc)
+
     def update_minimap(self):
         """
         Update the minimap.
@@ -10673,6 +11748,8 @@ class RBCCommunityMap(QMainWindow):
 
                 self.draw_minimap()
                 self.update_info_frame()
+                # Mirror the route lines on the game page (3x3 grid overlay).
+                self.update_web_nav_lines()
 
                 # Only refresh the overlay if it exists AND we're not mid-selection
                 if (
@@ -11354,7 +12431,18 @@ class RBCCommunityMap(QMainWindow):
         credits_dialog = QDialog()
         credits_dialog.setWindowTitle("Credits")
         self.setWindowIcon(APP_ICON)
-        credits_dialog.setFixedSize(650, 400)
+        if IS_ANDROID:
+            screen = QApplication.primaryScreen()
+            if screen is not None:
+                size = screen.availableSize()
+                credits_dialog.setFixedSize(
+                    min(650, max(280, size.width())),
+                    min(400, max(240, size.height())),
+                )
+            else:
+                credits_dialog.setFixedSize(650, 400)
+        else:
+            credits_dialog.setFixedSize(650, 400)
 
         layout = QVBoxLayout(credits_dialog)
         scroll_area = QScrollArea()
@@ -11416,7 +12504,11 @@ class RBCCommunityMap(QMainWindow):
             database_connection = sqlite3.connect(DB_PATH)
 
             # Show the database viewer, passing the new connection
-            self.database_viewer = DatabaseViewer(database_connection)
+            self.database_viewer = DatabaseViewer(
+                database_connection,
+                parent=self,
+                color_mappings=self.color_mappings,
+            )
             self.database_viewer.show()
         except Exception as e:
             logging.error(f"Error opening Database Viewer: {e}")
@@ -11424,7 +12516,9 @@ class RBCCommunityMap(QMainWindow):
 
     def open_log_viewer(self):
         """Display the application log in a separate window."""
-        self.log_viewer = LogViewer(self, LOG_DIR)
+        self.log_viewer = LogViewer(
+            self, LOG_DIR, color_mappings=self.color_mappings
+        )
         self.log_viewer.show()
 
     @staticmethod
@@ -13212,7 +14306,10 @@ class DatabaseViewer(QDialog):
         super().__init__(parent)
         self.setWindowTitle("SQLite Database Viewer")
         self.setWindowIcon(APP_ICON)
-        self.setGeometry(100, 100, 800, 600)
+        if IS_ANDROID:
+            configure_android_dialog(self)
+        else:
+            self.setGeometry(100, 100, 800, 600)
 
         self.db_connection = db_connection
         self.cursor = db_connection.cursor()
@@ -13221,6 +14318,12 @@ class DatabaseViewer(QDialog):
         main_layout = QVBoxLayout(self)
         self.parent_tab_widget = QTabWidget()
         main_layout.addWidget(self.parent_tab_widget)
+        if IS_ANDROID:
+            # Phones and tablets have no window title-bar close control.
+            close_button = QPushButton("Close")
+            close_button.setMinimumHeight(52)
+            close_button.clicked.connect(self.close)
+            main_layout.addWidget(close_button)
 
         if self.color_mappings:
             apply_theme_to_widget(self, self.color_mappings)
@@ -13368,7 +14471,15 @@ class CharacterDialog(QDialog):
 
         button_layout = QHBoxLayout()
         self.ok_button = QPushButton("Save" if self._is_edit else "Add")
-        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button = QPushButton("Close" if IS_ANDROID else "Cancel")
+        if IS_ANDROID:
+            self.ok_button.setMinimumHeight(48)
+            self.cancel_button.setMinimumHeight(48)
+            screen = QApplication.primaryScreen()
+            if screen is not None:
+                self.setMinimumWidth(
+                    min(300, screen.availableSize().width() - 24)
+                )
         button_layout.addWidget(self.ok_button)
         button_layout.addWidget(self.cancel_button)
 
@@ -13444,7 +14555,10 @@ class ThemeCustomizationDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Theme Customization")
         self.setWindowIcon(APP_ICON)
-        self.setMinimumSize(400, 300)
+        if IS_ANDROID:
+            configure_android_dialog(self)
+        else:
+            self.setMinimumSize(400, 300)
 
         self.color_mappings = color_mappings.copy() if color_mappings else {}
         self.changed_minimap_elements: set[str] = set()
@@ -13452,7 +14566,16 @@ class ThemeCustomizationDialog(QDialog):
         # Main layout
         layout = QVBoxLayout(self)
         self.tabs = QTabWidget(self)
-        layout.addWidget(self.tabs)
+        if IS_ANDROID:
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setHorizontalScrollBarPolicy(
+                Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+            )
+            scroll.setWidget(self.tabs)
+            layout.addWidget(scroll)
+        else:
+            layout.addWidget(self.tabs)
 
         # Tabs
         self.ui_tab = QWidget()
@@ -13466,9 +14589,12 @@ class ThemeCustomizationDialog(QDialog):
         # Buttons
         button_layout = QHBoxLayout()
         save_button = QPushButton("Save", self)
-        cancel_button = QPushButton("Cancel", self)
+        cancel_button = QPushButton("Close" if IS_ANDROID else "Cancel", self)
         save_button.clicked.connect(self.accept)
         cancel_button.clicked.connect(self.reject)
+        if IS_ANDROID:
+            save_button.setMinimumHeight(52)
+            cancel_button.setMinimumHeight(52)
         button_layout.addWidget(save_button)
         button_layout.addWidget(cancel_button)
         layout.addLayout(button_layout)
@@ -13593,7 +14719,10 @@ class CSSCustomizationDialog(QDialog):
 
         self.setWindowTitle("CSS Customization")
         self.setWindowIcon(APP_ICON)
-        self.resize(900, 600)
+        if IS_ANDROID:
+            configure_android_dialog(self)
+        else:
+            self.resize(900, 600)
 
         # ---- CSS state ----
         self._original_css = self._load_css_from_db(self.current_profile)
@@ -13617,33 +14746,75 @@ class CSSCustomizationDialog(QDialog):
         layout = QVBoxLayout(self)
 
         # ---- Profile + Mode Bar ----
-        top_bar = QHBoxLayout()
-
-        top_bar.addWidget(QLabel("Profile:"))
-
-        self.profile_dropdown = QComboBox()
-        self._load_profiles()
-        self.profile_dropdown.setCurrentText(self.current_profile)
-        self.profile_dropdown.currentTextChanged.connect(self._on_profile_changed)
-        top_bar.addWidget(self.profile_dropdown)
-
-        new_btn = QPushButton("New")
-        new_btn.clicked.connect(self._create_profile)
-        top_bar.addWidget(new_btn)
-
-        delete_btn = QPushButton("Delete")
-        delete_btn.clicked.connect(self._delete_profile)
-        top_bar.addWidget(delete_btn)
-
-        top_bar.addStretch()
-
         self.mode_selector = QComboBox()
         self.mode_selector.addItems(["Simple", "Advanced"])
         self.mode_selector.currentIndexChanged.connect(self._switch_mode)
-        top_bar.addWidget(QLabel("Mode:"))
-        top_bar.addWidget(self.mode_selector)
 
-        layout.addLayout(top_bar)
+        if IS_ANDROID:
+            # Phones: split the profile row and the mode row so nothing is cut
+            # off at the right edge.
+            profile_row = QHBoxLayout()
+            profile_row.addWidget(QLabel("Profile:"))
+            self.profile_dropdown = QComboBox()
+            self.profile_dropdown.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+            )
+            self.profile_dropdown.setMinimumContentsLength(4)
+            self.profile_dropdown.setMinimumWidth(0)
+            self.profile_dropdown.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+            )
+            self._load_profiles()
+            self.profile_dropdown.setCurrentText(self.current_profile)
+            self.profile_dropdown.currentTextChanged.connect(
+                self._on_profile_changed
+            )
+            profile_row.addWidget(self.profile_dropdown, 1)
+            new_btn = QPushButton("New")
+            new_btn.clicked.connect(self._create_profile)
+            new_btn.setMinimumHeight(48)
+            profile_row.addWidget(new_btn)
+            delete_btn = QPushButton("Delete")
+            delete_btn.clicked.connect(self._delete_profile)
+            delete_btn.setMinimumHeight(48)
+            profile_row.addWidget(delete_btn)
+            layout.addLayout(profile_row)
+
+            mode_row = QHBoxLayout()
+            mode_row.addWidget(QLabel("Mode:"))
+            self.mode_selector.setMinimumHeight(48)
+            self.mode_selector.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+            )
+            mode_row.addWidget(self.mode_selector, 1)
+            layout.addLayout(mode_row)
+        else:
+            top_bar = QHBoxLayout()
+
+            top_bar.addWidget(QLabel("Profile:"))
+
+            self.profile_dropdown = QComboBox()
+            self._load_profiles()
+            self.profile_dropdown.setCurrentText(self.current_profile)
+            self.profile_dropdown.currentTextChanged.connect(
+                self._on_profile_changed
+            )
+            top_bar.addWidget(self.profile_dropdown)
+
+            new_btn = QPushButton("New")
+            new_btn.clicked.connect(self._create_profile)
+            top_bar.addWidget(new_btn)
+
+            delete_btn = QPushButton("Delete")
+            delete_btn.clicked.connect(self._delete_profile)
+            top_bar.addWidget(delete_btn)
+
+            top_bar.addStretch()
+
+            top_bar.addWidget(QLabel("Mode:"))
+            top_bar.addWidget(self.mode_selector)
+
+            layout.addLayout(top_bar)
 
         # ---- Editor Stack ----
         self.editor_stack = QStackedWidget()
@@ -13660,27 +14831,39 @@ class CSSCustomizationDialog(QDialog):
         layout.addWidget(self.editor_stack)
 
         # ---- Buttons ----
-        button_bar = QHBoxLayout()
-
         load_btn = QPushButton("Load .css")
         load_btn.clicked.connect(self._load_css_file)
-        button_bar.addWidget(load_btn)
 
         save_btn = QPushButton("Save .css")
         save_btn.clicked.connect(self._save_css_file)
-        button_bar.addWidget(save_btn)
-
-        button_bar.addStretch()
 
         apply_btn = QPushButton("Apply")
         apply_btn.clicked.connect(self._apply_changes)
-        button_bar.addWidget(apply_btn)
 
-        cancel_btn = QPushButton("Cancel")
+        cancel_btn = QPushButton("Close" if IS_ANDROID else "Cancel")
         cancel_btn.clicked.connect(self.reject)
-        button_bar.addWidget(cancel_btn)
 
-        layout.addLayout(button_bar)
+        if IS_ANDROID:
+            # Phones: two rows of two buttons so all buttons stay on screen.
+            button_bar = QGridLayout()
+            for btn in (load_btn, save_btn, apply_btn, cancel_btn):
+                btn.setMinimumHeight(52)
+                btn.setSizePolicy(
+                    QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+                )
+            button_bar.addWidget(load_btn, 0, 0)
+            button_bar.addWidget(save_btn, 0, 1)
+            button_bar.addWidget(apply_btn, 1, 0)
+            button_bar.addWidget(cancel_btn, 1, 1)
+            layout.addLayout(button_bar)
+        else:
+            button_bar = QHBoxLayout()
+            button_bar.addWidget(load_btn)
+            button_bar.addWidget(save_btn)
+            button_bar.addStretch()
+            button_bar.addWidget(apply_btn)
+            button_bar.addWidget(cancel_btn)
+            layout.addLayout(button_bar)
 
         # Start in Simple Mode
         self._switch_mode(self.SIMPLE)
@@ -14128,7 +15311,7 @@ class SetDestinationDialog(QDialog):
         set_btn = QPushButton("Set")
         clear_btn = QPushButton("Clear")
         update_btn = QPushButton("Update Data")
-        cancel_btn = QPushButton("Cancel")
+        cancel_btn = QPushButton("Close" if IS_ANDROID else "Cancel")
 
         set_btn.clicked.connect(self.set_destination)
         clear_btn.clicked.connect(self.clear_destination)
@@ -14971,7 +16154,10 @@ class ShoppingListTool(QDialog):
         super().__init__(parent)
 
         self.setWindowTitle("Shopping List Tool")
-        self.setGeometry(100, 100, 700, 500)
+        if IS_ANDROID:
+            configure_android_dialog(self)
+        else:
+            self.setGeometry(100, 100, 700, 500)
 
         self.character_name = character_name
         self.db_path = db_path
@@ -15018,8 +16204,6 @@ class ShoppingListTool(QDialog):
         main_layout = QVBoxLayout(self)
 
         # ---- Filters ----
-        filter_row = QHBoxLayout()
-
         self.shop_combobox = QComboBox()
         self.charisma_combobox = QComboBox()
         self.charisma_combobox.addItems([
@@ -15029,13 +16213,31 @@ class ShoppingListTool(QDialog):
             "Charisma 3"
         ])
 
-        filter_row.addWidget(QLabel("Select Shop:"))
-        filter_row.addWidget(self.shop_combobox)
-        filter_row.addSpacing(20)
-        filter_row.addWidget(QLabel("Charisma Level:"))
-        filter_row.addWidget(self.charisma_combobox)
-
-        main_layout.addLayout(filter_row)
+        if IS_ANDROID:
+            # Phones: stack the two filter fields so the row fits the screen.
+            filter_row = QGridLayout()
+            for combo in (self.shop_combobox, self.charisma_combobox):
+                combo.setMinimumWidth(0)
+                combo.setSizeAdjustPolicy(
+                    QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+                )
+                combo.setMinimumContentsLength(6)
+                combo.setSizePolicy(
+                    QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+                )
+            filter_row.addWidget(QLabel("Select Shop:"), 0, 0)
+            filter_row.addWidget(self.shop_combobox, 0, 1)
+            filter_row.addWidget(QLabel("Charisma Level:"), 1, 0)
+            filter_row.addWidget(self.charisma_combobox, 1, 1)
+            main_layout.addLayout(filter_row)
+        else:
+            filter_row = QHBoxLayout()
+            filter_row.addWidget(QLabel("Select Shop:"))
+            filter_row.addWidget(self.shop_combobox)
+            filter_row.addSpacing(20)
+            filter_row.addWidget(QLabel("Charisma Level:"))
+            filter_row.addWidget(self.charisma_combobox)
+            main_layout.addLayout(filter_row)
 
         # ---- Lists ----
         list_row = QHBoxLayout()
@@ -15065,6 +16267,13 @@ class ShoppingListTool(QDialog):
         main_layout.addSpacing(10)
         main_layout.addWidget(self.total_label)
         main_layout.addWidget(self.shop_countdown_label)
+
+        if IS_ANDROID:
+            # Phones and tablets have no window title-bar close control.
+            close_button = QPushButton("Close")
+            close_button.setMinimumHeight(52)
+            close_button.clicked.connect(self.close)
+            main_layout.addWidget(close_button)
 
         # ---- Signals ----
         self.add_item_button.clicked.connect(self.add_item)
@@ -15405,7 +16614,10 @@ class DamageCalculator(QDialog):
 
         self.setWindowTitle("Damage Calculator")
         self.setWindowIcon(APP_ICON)
-        self.setMinimumWidth(450)
+        if IS_ANDROID:
+            configure_android_dialog(self)
+        else:
+            self.setMinimumWidth(450)
 
         self._build_ui()
         self._load_valid_shops()
@@ -15463,7 +16675,25 @@ class DamageCalculator(QDialog):
         # ---- Controls ----
         self.calc_button = QPushButton("Calculate")
         self.calc_button.clicked.connect(self.calculate_damage)
-        layout.addWidget(self.calc_button)
+
+        if IS_ANDROID:
+            # Phones: Calculate and Close side by side, large enough to tap.
+            controls_row = QHBoxLayout()
+            self.calc_button.setMinimumHeight(52)
+            self.calc_button.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+            )
+            close_button = QPushButton("Close")
+            close_button.setMinimumHeight(52)
+            close_button.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+            )
+            close_button.clicked.connect(self.reject)
+            controls_row.addWidget(self.calc_button)
+            controls_row.addWidget(close_button)
+            layout.addLayout(controls_row)
+        else:
+            layout.addWidget(self.calc_button)
 
         self.setLayout(layout)
 
@@ -15671,7 +16901,10 @@ class PowersDialog(QDialog):
 
         self.setWindowTitle("Powers Information")
         self.setWindowIcon(APP_ICON)
-        self.setMinimumSize(600, 400)
+        if IS_ANDROID:
+            configure_android_dialog(self)
+        else:
+            self.setMinimumSize(600, 400)
 
         self._open_db()
         self._build_ui()
@@ -15705,11 +16938,17 @@ class PowersDialog(QDialog):
     # =====================================================
 
     def _build_ui(self) -> None:
-        main_layout = QHBoxLayout(self)
+        if IS_ANDROID:
+            # Phones: stack the power list above the details panel.
+            main_layout = QVBoxLayout(self)
+        else:
+            main_layout = QHBoxLayout(self)
 
         # ---- Power list ----
         self.powers_list = QListWidget()
         self.powers_list.itemClicked.connect(self.load_power_info)
+        if IS_ANDROID:
+            self.powers_list.setMaximumHeight(130)
         main_layout.addWidget(self.powers_list)
 
         # ---- Details panel ----
@@ -15731,7 +16970,26 @@ class PowersDialog(QDialog):
         self.set_destination_button = QPushButton("Set Destination")
         self.set_destination_button.setEnabled(False)
         self.set_destination_button.clicked.connect(self.set_destination)
-        self.details_panel.addWidget(self.set_destination_button)
+
+        if IS_ANDROID:
+            # Phones: Set Destination and Close share a row; both are large
+            # enough to tap and the Close button is always visible.
+            buttons_row = QHBoxLayout()
+            self.set_destination_button.setMinimumHeight(52)
+            self.set_destination_button.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+            )
+            close_button = QPushButton("Close")
+            close_button.setMinimumHeight(52)
+            close_button.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+            )
+            close_button.clicked.connect(self.reject)
+            buttons_row.addWidget(self.set_destination_button)
+            buttons_row.addWidget(close_button)
+            self.details_panel.addLayout(buttons_row)
+        else:
+            self.details_panel.addWidget(self.set_destination_button)
 
         main_layout.addLayout(self.details_panel)
         self.setLayout(main_layout)
@@ -15747,6 +17005,10 @@ class PowersDialog(QDialog):
         widget = widget_type(self)
         if isinstance(widget, QTextEdit):
             widget.setReadOnly(True)
+            if IS_ANDROID:
+                widget.setMaximumHeight(110)
+        elif isinstance(widget, QLabel) and IS_ANDROID:
+            widget.setWordWrap(True)
         self.details_panel.addWidget(label)
         self.details_panel.addWidget(widget)
         return widget
@@ -16061,16 +17323,26 @@ class LogViewer(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Log Viewer")
         self.setWindowIcon(APP_ICON)
-        self.resize(900, 600)
+        if IS_ANDROID:
+            configure_android_dialog(self)
+        else:
+            self.resize(900, 600)
 
         self.color_mappings = color_mappings or {}
         self.log_directory = log_directory
         self.current_log_lines = []
 
         # Layouts
-        main_layout = QHBoxLayout(self)
-        left_layout = QVBoxLayout()
-        right_layout = QVBoxLayout()
+        if IS_ANDROID:
+            # Phones: log list on top, log text below, so the Close button
+            # stays inside the screen.
+            main_layout = QVBoxLayout(self)
+            left_layout = QVBoxLayout()
+            right_layout = QVBoxLayout()
+        else:
+            main_layout = QHBoxLayout(self)
+            left_layout = QVBoxLayout()
+            right_layout = QVBoxLayout()
 
         # File List
         self.log_list = QListWidget()
@@ -16100,9 +17372,15 @@ class LogViewer(QDialog):
             cb.stateChanged.connect(self.apply_filter)
 
         filter_box = QGroupBox("Log Level Filters")
-        filter_layout = QHBoxLayout()
-        for cb in self.levels.values():
-            filter_layout.addWidget(cb)
+        if IS_ANDROID:
+            # Five checkboxes in one row are wider than a phone screen.
+            filter_layout = QGridLayout()
+            for idx, cb in enumerate(self.levels.values()):
+                filter_layout.addWidget(cb, idx // 3, idx % 3)
+        else:
+            filter_layout = QHBoxLayout()
+            for cb in self.levels.values():
+                filter_layout.addWidget(cb)
         filter_box.setLayout(filter_layout)
 
         # Buttons
@@ -16124,8 +17402,21 @@ class LogViewer(QDialog):
         right_layout.addLayout(button_layout)
 
         # Final Layout
-        main_layout.addLayout(left_layout, 2)
-        main_layout.addLayout(right_layout, 5)
+        if IS_ANDROID:
+            self.log_list.setMaximumHeight(130)
+            delete_button.setMinimumHeight(52)
+            close_button.setMinimumHeight(52)
+            delete_button.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+            )
+            close_button.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+            )
+            main_layout.addLayout(left_layout)
+            main_layout.addLayout(right_layout, 1)
+        else:
+            main_layout.addLayout(left_layout, 2)
+            main_layout.addLayout(right_layout, 5)
 
         # Apply theme if provided
         if self.color_mappings:
@@ -16263,7 +17554,10 @@ class DiscordServerDialog(QDialog):
         self.color_mappings = color_mappings or {}
 
         self.setWindowTitle("Community Discord Servers")
-        self.setMinimumSize(400, 300)
+        if IS_ANDROID:
+            configure_android_dialog(self)
+        else:
+            self.setMinimumSize(400, 300)
         self.setWindowIcon(APP_ICON)
 
         self._build_ui()
@@ -16289,6 +17583,8 @@ class DiscordServerDialog(QDialog):
 
         close_btn = QPushButton("Close")
         close_btn.clicked.connect(self.close)
+        if IS_ANDROID:
+            close_btn.setMinimumHeight(52)
         self.layout.addWidget(close_btn)
 
     # =====================================================
@@ -16655,7 +17951,7 @@ def main() -> None:
     images_dir = APP_DIR / "images"
 
     app_icon = PySide6.QtGui.QIcon(str(images_dir / "favicon.ico"))
-    app.setWindowIcon(app_icon)
+    QApplication.setWindowIcon(app_icon)
 
     splash = SplashScreen(str(images_dir / "loading.png"))
     splash.show()
@@ -16664,10 +17960,15 @@ def main() -> None:
     try:
         main_window = RBCCommunityMap(splash=splash)
         if IS_ANDROID:
-            main_window.showMaximized()
+            # The show call is queued in _finalize_setup(). Close the splash
+            # from the event loop after it. splash.finish() pumps events inside
+            # this Python call (GIL held), which can deadlock the same way.
+            QMetaObject.invokeMethod(
+                splash, "close", Qt.ConnectionType.QueuedConnection
+            )
         else:
             main_window.show()
-        splash.finish(main_window)
+            splash.finish(main_window)
     except Exception as exc:
         logging.critical("Fatal startup error", exc_info=exc)
         splash.close()

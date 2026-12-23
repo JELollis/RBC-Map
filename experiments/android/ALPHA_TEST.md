@@ -36,7 +36,7 @@ This is an alpha test build. It is not on Google Play.
 - First start and start after a reboot or an app update.
 - Log in with your own character. Check that coins, AP and your location show
   in the map panel.
-- Set a destination and check the route line and compass text.
+- Set a destination and check the route line and compass text. The route lines must show on the minimap and over the 3x3 grid on the game page.
 - Rotate the device. Check that both the game page and the map panel still
   fit the screen.
 - On a tablet or a Samsung DeX window, resize the window.
@@ -47,8 +47,9 @@ This is an alpha test build. It is not on Google Play.
 
 - HttpOnly login cookies (such as the game `ip` cookie) cannot be read by the
   app, so the password from the Android Keystore is used to log in again.
-- The in-page map overlay is not part of this alpha. The map is a separate
-  panel, opened with the **Map** button.
+- The full in-page map panel is not part of this alpha. The map is a
+  separate panel, opened with the **Map** button. Route lines are drawn over
+  the 3x3 grid on the game page.
 - Auto-update is not part of this alpha. Install new APKs by hand.
 - The game website must be reachable from the device. The map data update
   uses the same network connection.

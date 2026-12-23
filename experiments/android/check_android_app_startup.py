@@ -75,7 +75,11 @@ except Exception as exc:  # pragma: no cover - diagnostic
 report("window constructs", True, type(window).__name__)
 report("shim web engine view used", isinstance(window.website_frame, mod.QWebEngineView))
 report("mobile map button exists", hasattr(window, "mobile_map_button"))
-report("mobile stack starts on game page", window.mobile_stack.currentIndex() == 0)
+report(
+    "mobile layout starts on game page",
+    not window.mobile_webview_container.isHidden()
+    and window.mobile_map_scroll.isHidden(),
+)
 loaded: list[bool] = []
 window.website_frame.loadFinished.connect(lambda ok: loaded.append(ok))
 window.show()
@@ -95,13 +99,15 @@ def check_after_load() -> None:
     window.toggle_mobile_map()
     report(
         "mobile map switch",
-        window.mobile_stack.currentIndex() == 1,
+        window.mobile_map_scroll.isVisible()
+        and not window.mobile_webview_container.isVisible(),
         window.mobile_map_button.text(),
     )
     window.toggle_mobile_map()
     report(
         "mobile game switch",
-        window.mobile_stack.currentIndex() == 0,
+        window.mobile_webview_container.isVisible()
+        and not window.mobile_map_scroll.isVisible(),
         window.mobile_map_button.text(),
     )
     ok = all(results)
