@@ -20,6 +20,14 @@
 # Sensitive or secret keys
 /secret.key
 /fernet_key.py
+# Signatures, keystores and private keys
+*.idsig
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
 
 # Database dumps and related
 /MySQL Dump/
@@ -44,7 +52,13 @@ qodana.yaml
 *.json
 
 # IntelliJ IDEA and similar
-*/.idea
+.idea/
+*/.idea/
+.vscode/
+.vs/
+/**/.idea/
+/**/.vscode/
+*.iml
 /scratch.py
 /RBC Community Map.exe
 /shop_move_timestamp.txt
