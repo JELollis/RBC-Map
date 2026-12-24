@@ -1,5 +1,9 @@
 # Windows Android Studio emulator test - handoff
 
+## Known-good comparison builds · 2026-12-24
+
+Use x86_64 `c57aec4a` for emulator comparisons against the community arm64 alpha `060a3283`. Both are signed 0.1.0 builds. The [test matrix](TEST_MATRIX.md) records the full hashes and launcher difference. Record first launch separately from relaunch.
+
 Status: complete (2026-12-23). The Windows emulator tests for APIs 29-36 are
 done. Results and findings are in `experiments/android/TEST_MATRIX.md` under
 "Alpha app emulator test record (Windows, 2026-12-23)". Keep this guide for

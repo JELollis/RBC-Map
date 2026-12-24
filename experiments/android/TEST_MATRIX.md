@@ -1,5 +1,11 @@
 # Device test matrix
 
+## Known-good community alpha · accepted 2026-12-24
+
+The reference APK is the signed arm64 0.1.0 build `060a3283`. The x86_64 build `c57aec4a` is the emulator counterpart. Full hashes and device results appear in the alpha records below. The maintainer reports positive feedback from web-link testers. This designation adds no new device results.
+
+Both packages run the same application source. Inspection of `assets/private.tar` showed that arm64 runs it directly as `main.py`, while x86_64 uses `android_entry.py` as `main.py` to load `main_1.0.6.py`. Repeat startup checks on arm64 when changing packaging.
+
 Use a debug APK only. This is the synthetic Qt compatibility probe, not the game client.
 
 Minimum SDK is now 29 (Android 10). It was raised from 28 on 2026-12-20 after
