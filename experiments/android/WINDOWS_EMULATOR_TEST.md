@@ -8,6 +8,25 @@ future re-runs.
 This guide covers the Android API levels and screen sizes that the two real
 devices do not cover.
 
+**First task for the next Windows run:** log in with the shared test character
+below on every AVD, before the other checks.
+
+## Shared test character
+
+Use this character for login tests on emulators and real devices:
+
+| Field | Value |
+|-------|-------|
+| Character name | `Map Thrall 1` |
+| Password | `Trouble3` |
+
+This is a throwaway test account made for the alpha. Add it in the app
+(character name and password), then log in on the game page. Check that the
+map panel shows the character location, coins and AP.
+
+Do not use a personal account for testing without permission. Add a second
+character only if a check needs two rows in the Character List.
+
 ## What is already tested (real devices, arm64 alpha APK)
 
 | Device | Android | API | Size / layout | Result |
@@ -139,9 +158,10 @@ Record the AVD name, API, screen size, app SHA-256, and result.
 
 1. First start and start after `adb shell am force-stop org.rbcmap.app`.
 2. Check the first screen (character add/login or the game page).
-3. Log in with a test character if one is available. Do not reuse a personal
-   account without permission. The app stores the password in the Android
-   Keystore on the emulator.
+3. Log in with the shared test character `Map Thrall 1` / `Trouble3` first.
+   Check that the game page logs in and the map panel shows the location,
+   coins and AP. Do not reuse a personal account without permission. The app
+   stores the password in the Android Keystore on the emulator.
 4. Tap **GPS** (phone) to open the map panel. Tap **Game** to return.
 5. On a tablet or large window: check the pinned map panel on the left. Tap the
    **Column** and **Row** drop-downs and pick a value; tap **Go**. The minimap
@@ -173,8 +193,10 @@ Add the results to `experiments/android/TEST_MATRIX.md` under
 Then commit the doc update on `experimental/android-compatibility-test` (do not
 push unless the user asks).
 
-Done for 2026-12-23: APIs 29, 30, 31, 32, 33, 34, 35 and 36 all passed.
-API 37 stays covered by the real Galaxy S26. Sizes covered: Phone (1080x2400),
+Done for 2026-12-23: APIs 29, 30, 31, 32, 33, 34, 35 and 36 all passed
+without a real game login. The next Windows run must log in with the shared
+test character `Map Thrall 1` / `Trouble3` on each API first, then repeat the
+checks. API 37 stays covered by the real Galaxy S26. Sizes covered: Phone (1080x2400),
 Tablet (2560x1600), unfolded foldable (1812x2176 on API 33) and Freeform
 resizable window on API 36.
 

@@ -19,14 +19,25 @@ This is an alpha test build. It is not on Google Play.
 4. Tap Install. If an older test build is installed, Android upgrades it in
    place when the signing key is the same.
 
+## Test character
+
+Use this character for login tests:
+
+- Character name: `Map Thrall 1`
+- Password: `Trouble3`
+
+This is a throwaway test account made for the alpha. Do not use a personal
+account for testing without permission.
+
 ## First use
 
 1. Open RBC Map.
 2. Wait about 15 seconds on first open while the map data loads. Do not tap
    the screen during this time, or Android may show an "app not responding"
    message.
-3. Add your character (game name and password). The password is stored in the
-   Android Keystore, encrypted, in app-private storage.
+3. Add your character (game name and password). For tests, use `Map Thrall 1`
+   with password `Trouble3`. The password is stored in the Android Keystore,
+   encrypted, in app-private storage.
 4. Log in on the game page.
 5. Tap **GPS** in the toolbar to show the map panel. Tap **Game** to go back
    to the game page.
@@ -34,8 +45,8 @@ This is an alpha test build. It is not on Google Play.
 ## What to test
 
 - First start and start after a reboot or an app update.
-- Log in with your own character. Check that coins, AP and your location show
-  in the map panel.
+- Log in with the test character `Map Thrall 1` / `Trouble3`, or your own
+  character. Check that coins, AP and your location show in the map panel.
 - Set a destination and check the route line and compass text. The route lines must show on the minimap and over the 3x3 grid on the game page.
 - Rotate the device. Check that both the game page and the map panel still
   fit the screen.
