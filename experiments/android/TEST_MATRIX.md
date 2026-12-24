@@ -396,14 +396,67 @@ restored to `accelerometer_rotation 1`, `user_rotation 0`, `wm user-rotation
 free`), theme/CSS dialogs, and the On-screen Movement Pad toggle. Check these
 on an emulator or at the next device pass.
 
-Remaining Android API and size coverage (APIs 29, 30, 31, 32, 34, 35, 36 and
-Foldable / Freeform sizes) needs emulators. The Linux host has 9 GB RAM, 16 GB
-disk free, only an API 37 Play Store x86_64 image, and the alpha APK is
-arm64-only; the emulator tests are handed to the Windows iteration. See
-`WINDOWS_EMULATOR_TEST.md` for the exact steps, AVD table, and checklist.
+Android API and size coverage for APIs 29, 30, 31, 32, 34, 35, 36 and the
+Foldable / Freeform sizes was done on Windows emulators; see "Alpha app
+emulator test record (Windows, 2026-12-23)" below. The Linux host could not
+run these emulators (9 GB RAM, 16 GB disk free, only API 37 Play Store
+x86_64 image, arm64-only alpha APK). The steps are in
+`WINDOWS_EMULATOR_TEST.md`.
 
 x86_64 alpha APK for emulators (same source, `verify_apk.sh` passed, minSdk 29,
 targetSdk 36): `experiments/android/RBCMap-0.1.0-x86_64-alpha.apk`, SHA-256
 `c57aec4abbaf53e8aae97874cc71f9a48cdcb827666de70d5a009da8e22f7fed`. Copy on the
-ISO share: `software/Android Packages/RBCMap-0.1.0-x86_64-alpha.apk`. It has
-not been run on an emulator yet; the Windows iteration does that.
+ISO share: `software/Android Packages/RBCMap-0.1.0-x86_64-alpha.apk`. It was
+tested on Windows emulators; see the emulator test record below.
+
+## Alpha app emulator test record (Windows, 2026-12-23)
+
+APK: `experiments/android/RBCMap-0.1.0-x86_64-alpha.apk`, 171,404,823 bytes,
+SHA-256 `c57aec4abbaf53e8aae97874cc71f9a48cdcb827666de70d5a009da8e22f7fed`
+(same source as the arm64 alpha `060a3283...`). Checked on Windows with
+`aapt` and `apksigner`: package `org.rbcmap.app` 0.1.0, minSdk 29, targetSdk 36,
+native-code x86_64, v3 signature, CN=RBC Map Alpha
+(`a3946b314c299a9e833a1fcc102a2acd3fe930a7b24a498e41f7425ebe468c2a`).
+
+Host: Windows PC (46 GB RAM), Android emulator 37.3.10.0 with WHPX.
+`cmdline-tools` (sdkmanager/avdmanager) was installed into the Android SDK and
+the `google_apis;x86_64` system images for APIs 29-36 were installed. AVDs were
+created with `avdmanager` and run one at a time, headless (`-no-window -no-boot-anim
+-no-audio -memory 3072 -gpu swiftshader_indirect`). API 37 has no `google_apis`
+x86_64 image (only Play Store), so API 37 stays covered by the real S26.
+
+| API | Android | AVD | Size | APK SHA-256 (first 12) | Result | Notes |
+|-----|---------|-----|------|------------------------|--------|-------|
+| 29 | 10 | rbc_api29_phone | Phone 1080x2400 @420 | c57aec4abbaf | PASS | Launch, first-run dialog, Contribute prompt, GPS map page, route lines, info bars, Column/Row drop-downs (no keyboard), Zoom/Set Dest. buttons, Menu (File/Settings/Tools/Resources/Help), File > Exit closes the app, relaunch OK. No crash/ANR. |
+| 30 | 11 | rbc_api30_phone | Phone 1080x2400 @420 | c57aec4abbaf | PASS | Launch, dialog, map page, Column > Cedar, Row > 15th, Go recentered to Cedar & 15th, route line redrawn. No crash/ANR. |
+| 31 | 12 | rbc_api31_tablet | Tablet 2560x1600 @320 | c57aec4abbaf | PASS | Pinned sidebar map (Bank/Transit/Tavern/No Destination, Character List, movement pad). Column/Row/Go recentered. Rotate to portrait: sidebar hides, toolbar shows GPS/Menu, map page opens in portrait. Rotate back keeps state. File > Exit closes the app; relaunch OK. No crash/ANR. |
+| 32 | 12L | rbc_api32_phone | Phone 1080x2400 @420 | c57aec4abbaf | PASS | Launch, dialog, Contribute dialog fills the screen, map page, "<- Game" returns, Menu opens. |
+| 33 | 13 | rbc_api33_fold | 2560x1600 @320 with taskbar; then unfolded foldable override 1812x2176 @420 | c57aec4abbaf | PASS with UI input issue | Launch OK. In landscape with the taskbar (desktop-style window) adb taps on the first-run dialog buttons missed: taps focused the Name/Password fields and opened the soft keyboard. After rotating to portrait the dialog Close and Contribute No taps worked and GPS opened the map page. Unfolded 1812x2176 @420 (690x829 dp) uses the compact layout: toolbar GPS/Menu, movement pad, no pinned sidebar. No crash/ANR. |
+| 34 | 14 | rbc_api34_phone | Phone 1080x2400 @420 | c57aec4abbaf | PASS (second launch) | First launch after install: process died about 7 s after start (logcat: "ActivityThread: ApplicationInfo updating for org.rbcmap.app", activity destroyed, "Destroy: end of app", SIG 9). No FATAL/crash. Second launch: launch, dialog, Contribute dialog wider than the screen (right edge clipped), map page, "<- Game", Menu. No crash/ANR. |
+| 35 | 15 | rbc_api35_fold | Large 2560x1600 @320 | c57aec4abbaf | PASS with UI input issue | First launch after install died the same way as API 34. Second launch OK: pinned sidebar, route lines, game page, first-run dialog, movement pad. adb taps on the dialog's Close button focused the Password field and opened the soft keyboard; the dialog could not be dismissed with adb taps. No crash/ANR. |
+| 36 | 16 | rbc_api36_resize | Tablet 2560x1600 @320 + freeform | c57aec4abbaf | PASS | First launch OK: pinned sidebar, map, game page, dialog, movement pad, "Initial data update completed". Freeform (`settings put global enable_freeform_support 1`, `force_resizable_activities 1`, `am start --windowingMode 5`): window 776x1380 px (388x690 dp) shows the compact layout, no sidebar; in that small window the first-run dialog is wider than the window and Close is off-window. Resize to 2200x1250 px (1100x625 dp): pinned sidebar with map, route lines and scrollable Character List; dialog fits. Resize to 800x1300 px (400x650 dp): compact layout. App stayed alive through all resizes; no crash/ANR. |
+
+Findings for the Linux build:
+
+1. Android 14 and 15 (API 34, 35) emulators: the first launch right after
+   installing the x86_64 alpha exits ~7 s after start. Logcat shows
+   `ActivityThread: ApplicationInfo updating for org.rbcmap.app, new timestamp`,
+   the activity is destroyed, then `Destroy : end of app` and
+   `Process : Sending signal. PID: ... SIG: 9`. No `FATAL EXCEPTION`, no ANR.
+   The second launch starts normally. APIs 29, 30, 31, 32, 33 and 36 did not
+   show this. Check what happens on Android 14/15 real devices after an
+   install/update (the app exits instead of letting Android recreate the
+   activity).
+2. Soft keyboard + first-run dialog: on API 33 (taskbar mode), API 35 and
+   API 36 large-screen images, tapping the dialog's Close/Add buttons put focus
+   in the Name/Password field and opened the soft keyboard; the dialog stayed
+   open. Worked on API 31 tablet, API 29/30/32/34 phones. On phones the
+   Contribute dialog is wider than the screen in portrait (known issue).
+3. API 33/35 AVDs: the `pixel_fold` device profile failed to start ("requires
+   foldable feature"); the AVDs were created from that profile and then switched
+   to the `medium_tablet` device profile. The unfolded foldable size was tested
+   with `wm size 1812x2176` and `wm density 420` on API 33.
+4. `am task resize` takes five numbers: `am task resize <taskId> <l> <t> <r> <b>`.
+5. Emulator limits: the API 29 phone showed a transient duplicate of the login
+   form at the bottom-left after returning from the map page to the game page;
+   it cleared on the next redraw and did not repeat on API 30.

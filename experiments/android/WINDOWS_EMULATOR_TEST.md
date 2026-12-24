@@ -1,7 +1,12 @@
 # Windows Android Studio emulator test - handoff
 
-Use this guide in the Windows iteration. It covers the Android API levels and
-screen sizes that the two real devices do not cover.
+Status: complete (2026-12-23). The Windows emulator tests for APIs 29-36 are
+done. Results and findings are in `experiments/android/TEST_MATRIX.md` under
+"Alpha app emulator test record (Windows, 2026-12-23)". Keep this guide for
+future re-runs.
+
+This guide covers the Android API levels and screen sizes that the two real
+devices do not cover.
 
 ## What is already tested (real devices, arm64 alpha APK)
 
@@ -9,6 +14,10 @@ screen sizes that the two real devices do not cover.
 |--------|---------|-----|---------------|--------|
 | Galaxy Tab S6 (`R52N90Q1XCD`) | 13 | 33 | Tablet, 2560x1600 landscape, pinned sidebar | Pass on 2026-12-23 |
 | Galaxy S26 (`192.168.0.158`) | 17 | 37 | Phone, 1080x2340 portrait | Earlier alpha build passed. The 2026-12-23 rebuild is installed. The phone was locked (PIN screen) at the end of the session, so the new build was not retested. Unlock the phone and do a short test. |
+
+Windows emulator results (2026-12-23, x86_64 alpha APK): APIs 29, 30, 31, 32,
+33, 34, 35 and 36 pass. See `TEST_MATRIX.md` for one row per AVD and the open
+issues.
 
 Do not repeat API 33 tablet and API 37 phone on emulators unless you want extra
 coverage.
@@ -163,6 +172,23 @@ Add the results to `experiments/android/TEST_MATRIX.md` under
 
 Then commit the doc update on `experimental/android-compatibility-test` (do not
 push unless the user asks).
+
+Done for 2026-12-23: APIs 29, 30, 31, 32, 33, 34, 35 and 36 all passed.
+API 37 stays covered by the real Galaxy S26. Sizes covered: Phone (1080x2400),
+Tablet (2560x1600), unfolded foldable (1812x2176 on API 33) and Freeform
+resizable window on API 36.
+
+Open issues from the Windows run (see `TEST_MATRIX.md` findings):
+
+1. API 34 and 35 first launch after install exits about 7 s after start
+   (Android destroys and recreates the activity; no crash). Check real
+   Android 14/15 devices on install/update. Second launch works.
+2. First-run dialog on large screens: adb taps on Close/Add open the soft
+   keyboard instead and the dialog stays open. Contribute dialog on phones is
+   wider than the screen. The dialog is also wider than a 388 dp freeform
+   window, so Close is off-window.
+3. API 33/35 AVDs could not use the `pixel_fold` profile; they used
+   `medium_tablet` plus `wm size`/`wm density` for the unfolded size.
 
 ## Notes and known limits
 
